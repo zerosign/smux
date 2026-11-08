@@ -1384,4 +1384,42 @@ mod tests {
         assert_eq!(dispatcher.grid.cells[1].codepoint, 0);
     }
 
+    #[test]
+    fn test_vte_sgr_empty_param_reset_and_bce() {
+        let mut grid = PaneGrid::new(40, 20, -1);
+        let mut scrollback = Buffer::new(100, 40).unwrap();
+        let mut viewport = Viewport::new(0, 0, 40, 20);
+        let mut status = PaneRecordStore::new();
+
+        let mut parser = vte::Parser::new();
+        let mut dispatcher = VteDispatcher {
+            grid: &mut grid,
+            scrollback: &mut scrollback,
+            viewport: &mut viewport,
+            status_store: &mut status,
+        };
+
+        // 1. Set TrueColor BG (e.g. #27272E) and reverse video
+        parser.advance(&mut dispatcher, b"\x1b[7;48;2;39;39;46m");
+        assert_eq!(dispatcher.grid.pen.attr & 4, 4);
+        assert_eq!(dispatcher.grid.pen.bg, (39 << 24) | (39 << 16) | (46 << 8) | 0xFF);
+
+        // 2. Erase line (EL 0) should erase with active pen bg (BCE)
+        parser.advance(&mut dispatcher, b"\x1b[K");
+        let erased_cell = dispatcher.grid.cells[0];
+        assert_eq!(erased_cell.bg_color, (39 << 24) | (39 << 16) | (46 << 8) | 0xFF);
+
+        // 3. Reset via empty \x1b[m (omitted parameter)
+        parser.advance(&mut dispatcher, b"\x1b[m");
+        assert_eq!(dispatcher.grid.pen, Pen::DEFAULT);
+        assert_eq!(dispatcher.grid.pen.bg, 0x00000000);
+        assert_eq!(dispatcher.grid.pen.attr, 0);
+
+        // 4. Following EL should erase with default background (0)
+        dispatcher.grid.cursor_col = 5;
+        parser.advance(&mut dispatcher, b"\x1b[K");
+        let reset_cell = dispatcher.grid.cells[5];
+        assert_eq!(reset_cell.bg_color, 0x00000000);
+    }
+
 }
