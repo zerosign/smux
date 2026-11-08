@@ -30,6 +30,7 @@ pub struct Pen {
     pub fg: u32,
     pub bg: u32,
     pub attr: u16,
+    pub ascii_template: TerminalCell,
 }
 
 impl Pen {
@@ -37,7 +38,32 @@ impl Pen {
         fg: color::DEFAULT_FG,
         bg: color::DEFAULT_BG,
         attr: 0,
+        ascii_template: TerminalCell {
+            codepoint: 0,
+            attr: 0,
+            width: 1,
+            flags: 0,
+            fg_color: color::DEFAULT_FG,
+            bg_color: color::DEFAULT_BG,
+        },
     };
+
+    #[inline(always)]
+    pub fn update_template(&mut self) {
+        self.ascii_template = TerminalCell {
+            codepoint: 0,
+            attr: self.attr,
+            width: 1,
+            flags: 0,
+            fg_color: self.fg,
+            bg_color: self.bg,
+        };
+    }
+
+    #[inline(always)]
+    pub fn matches(&self, fg: u32, bg: u32, attr: u16) -> bool {
+        self.fg == fg && self.bg == bg && self.attr == attr
+    }
 
     #[inline(always)]
     pub fn update_attributes(&mut self, cell: &TerminalCell, out: &mut FrameBuffer) {

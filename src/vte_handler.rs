@@ -119,6 +119,10 @@ pub struct PaneGrid {
     pub saved_cursor_pos: (usize, usize),
     pub row_offset: usize,
     pub sync_output: bool,
+    pub is_ascii_active: bool,
+    pub fast_ascii_eligible: bool,
+    pub has_wide_chars: bool,
+    pub wide_row_mask: [u64; 4],
 }
 
 impl PaneGrid {
@@ -150,6 +154,54 @@ impl PaneGrid {
             saved_cursor_pos: (0, 0),
             row_offset: 0,
             sync_output: false,
+            is_ascii_active: true,
+            fast_ascii_eligible: true,
+            has_wide_chars: false,
+            wide_row_mask: [0; 4],
+        }
+    }
+
+    #[inline(always)]
+    pub fn update_fast_ascii_flag(&mut self) {
+        let is_ascii_cs = if self.active_charset == 0 {
+            self.g0_charset == Charset::Ascii
+        } else {
+            self.g1_charset == Charset::Ascii
+        };
+        self.is_ascii_active = is_ascii_cs;
+        self.fast_ascii_eligible = is_ascii_cs && !self.insert_mode;
+    }
+
+    #[inline(always)]
+    pub fn mark_row_wide(&mut self, row: usize) {
+        self.has_wide_chars = true;
+        if row < 256 {
+            self.wide_row_mask[row / 64] |= 1 << (row % 64);
+        }
+    }
+
+    #[inline(always)]
+    pub fn clear_all_wide(&mut self) {
+        self.has_wide_chars = false;
+        self.wide_row_mask = [0; 4];
+    }
+
+    #[inline(always)]
+    pub fn clear_row_wide(&mut self, row: usize) {
+        if row < 256 {
+            self.wide_row_mask[row / 64] &= !(1 << (row % 64));
+        }
+    }
+
+    #[inline(always)]
+    pub fn is_row_wide(&self, row: usize) -> bool {
+        if !self.has_wide_chars {
+            return false;
+        }
+        if row < 256 {
+            (self.wide_row_mask[row / 64] & (1 << (row % 64))) != 0
+        } else {
+            true
         }
     }
 
@@ -211,6 +263,7 @@ impl PaneGrid {
         self.cursor_col = self.cursor_col.min(new_w.saturating_sub(1));
         self.cursor_row = self.cursor_row.min(new_h.saturating_sub(1));
         self.row_offset = 0;
+        self.clear_all_wide();
     }
 
     pub fn reset_to_initial_state(&mut self, viewport: &mut Viewport) {
@@ -239,6 +292,8 @@ impl PaneGrid {
         self.bracketed_paste = false;
         self.focus_reporting = false;
         self.insert_mode = false;
+        self.update_fast_ascii_flag();
+        self.clear_all_wide();
         viewport.damage.mark_all(self.height);
     }
 
@@ -417,18 +472,60 @@ impl<'a> VteDispatcher<'a> {
     pub fn print(&mut self, c: char) {
         self.print_char(c);
     }
+
+    #[inline(always)]
+    pub fn sync_cursor(&mut self) {
+        self.viewport.cursor_col = self.grid.cursor_col as u16;
+        self.viewport.cursor_row = self.grid.cursor_row as u16;
+    }
+
+    pub fn set_dec_mode(&mut self, mode: u16, enable: bool) {
+        match mode {
+            1 => self.grid.cursor_key_mode = enable,
+            7 => self.grid.auto_wrap = enable,
+            25 => self.grid.cursor_style.visible = enable,
+            1000 | 1002 | 1003 | 1006 => self.grid.mouse_reporting = enable,
+            1004 => self.grid.focus_reporting = enable,
+            2004 => self.grid.bracketed_paste = enable,
+            2026 => self.grid.sync_output = enable,
+            1049 | 1047 | 47 => {
+                if enable {
+                    if !self.grid.alternate_screen {
+                        self.grid.normalize_rows();
+                        self.grid.saved_primary_cells = Some(self.grid.cells.clone());
+                        self.grid.saved_cursor_pos = (self.grid.cursor_col, self.grid.cursor_row);
+                        for c in &mut self.grid.cells {
+                            *c = TerminalCell::default();
+                        }
+                        self.grid.row_offset = 0;
+                        self.grid.alternate_screen = true;
+                        self.grid.clear_all_wide();
+                        self.viewport.damage.mark_all(self.grid.height);
+                    }
+                } else if self.grid.alternate_screen {
+                    if let Some(saved) = self.grid.saved_primary_cells.take() {
+                        let copy_len = self.grid.cells.len().min(saved.len());
+                        self.grid.cells[..copy_len].copy_from_slice(&saved[..copy_len]);
+                        self.grid.cursor_col = self.grid.saved_cursor_pos.0.min(self.grid.width.saturating_sub(1));
+                        self.grid.cursor_row = self.grid.saved_cursor_pos.1.min(self.grid.height.saturating_sub(1));
+                        self.sync_cursor();
+                    }
+                    self.grid.row_offset = 0;
+                    self.grid.alternate_screen = false;
+                    self.grid.clear_all_wide();
+                    self.viewport.damage.mark_all(self.grid.height);
+                }
+            }
+            _ => {}
+        }
+        self.sync_cursor();
+    }
 }
 
 impl<'a> TerminalHandler for VteDispatcher<'a> {
     #[inline(always)]
     fn print_ascii_run(&mut self, mut text: &[u8]) {
-        let is_ascii_cs = if self.grid.active_charset == 0 {
-            self.grid.g0_charset == Charset::Ascii
-        } else {
-            self.grid.g1_charset == Charset::Ascii
-        };
-
-        if !is_ascii_cs || self.grid.insert_mode {
+        if !self.grid.fast_ascii_eligible {
             for &b in text {
                 self.print_char(b as char);
             }
@@ -464,56 +561,36 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             let end_idx = start_idx + to_write;
 
             if end_idx <= self.grid.cells.len() {
-                let pen_attr = self.grid.pen.attr;
-                let pen_fg = self.grid.pen.fg;
-                let pen_bg = self.grid.pen.bg;
-
-                // Quick scan: check if the overwrite range contains or borders any wide characters
-                let mut has_wide = false;
-                if (start_idx > 0 && self.grid.cells[start_idx].flags == 1)
-                    || (end_idx < self.grid.cells.len() && self.grid.cells[end_idx - 1].width == 2)
-                {
-                    has_wide = true;
-                } else {
-                    for c in &self.grid.cells[start_idx..end_idx] {
-                        if c.flags != 0 || c.width > 1 {
-                            has_wide = true;
-                            break;
-                        }
+                // Ahead-of-time check: does this row contain any wide characters?
+                let has_wide = self.grid.is_row_wide(cur_row) && {
+                    if (start_idx > 0 && self.grid.cells[start_idx].flags == 1)
+                        || (end_idx < self.grid.cells.len() && self.grid.cells[end_idx - 1].width == 2)
+                    {
+                        true
+                    } else {
+                        self.grid.cells[start_idx..end_idx].iter().any(|c| c.flags != 0 || c.width > 1)
                     }
-                }
+                };
 
                 if !has_wide {
-                    // Vectorized fast-path: contiguous 16-byte stores with zero per-cell branching
-                    let template = TerminalCell {
-                        codepoint: 0,
-                        attr: pen_attr,
-                        width: 1,
-                        flags: 0,
-                        fg_color: pen_fg,
-                        bg_color: pen_bg,
-                    };
+                    // Vectorized fast-path: template pre-computed ahead-of-time in Pen
+                    let mut cell = self.grid.pen.ascii_template;
                     for (offset, &b) in chunk.iter().enumerate() {
-                        let mut cell = template;
                         cell.codepoint = b as u32;
                         self.grid.cells[start_idx + offset] = cell;
                     }
                 } else {
                     // Safe fallback for wide-character overwrites
+                    let template = self.grid.pen.ascii_template;
                     for (offset, &b) in chunk.iter().enumerate() {
                         let cell_idx = start_idx + offset;
                         if self.grid.cells[cell_idx].flags == 1 && (self.grid.cursor_col + offset) > 0 {
                             self.grid.cells[cell_idx - 1] = TerminalCell::default();
                         }
                         let was_wide = self.grid.cells[cell_idx].width == 2;
-                        self.grid.cells[cell_idx] = TerminalCell {
-                            codepoint: b as u32,
-                            attr: pen_attr,
-                            width: 1,
-                            flags: 0,
-                            fg_color: pen_fg,
-                            bg_color: pen_bg,
-                        };
+                        let mut cell = template;
+                        cell.codepoint = b as u32;
+                        self.grid.cells[cell_idx] = cell;
                         if was_wide && cell_idx + 1 < self.grid.cells.len() {
                             self.grid.cells[cell_idx + 1] = TerminalCell::default();
                         }
@@ -530,18 +607,10 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
 
     #[inline(always)]
     fn print_char(&mut self, c: char) {
-        let is_ascii_cs = if self.grid.active_charset == 0 {
-            self.grid.g0_charset == Charset::Ascii
-        } else {
-            self.grid.g1_charset == Charset::Ascii
-        };
-
         let cp = c as u32;
         // Fast-path: Standard 7-bit ASCII character in normal mode
-        if cp >= 0x20
-            && cp <= 0x7E
-            && is_ascii_cs
-            && !self.grid.insert_mode
+        if self.grid.fast_ascii_eligible
+            && (cp.wrapping_sub(0x20) <= (0x7E - 0x20))
             && self.grid.cursor_row < self.grid.height
             && self.grid.cursor_col + 1 < self.grid.width
         {
@@ -551,14 +620,9 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                 let prev_flags = self.grid.cells[idx].flags;
                 let prev_width = self.grid.cells[idx].width;
                 if prev_flags == 0 && prev_width <= 1 {
-                    self.grid.cells[idx] = TerminalCell {
-                        codepoint: cp,
-                        attr: self.grid.pen.attr,
-                        width: 1,
-                        flags: 0,
-                        fg_color: self.grid.pen.fg,
-                        bg_color: self.grid.pen.bg,
-                    };
+                    let mut cell = self.grid.pen.ascii_template;
+                    cell.codepoint = cp;
+                    self.grid.cells[idx] = cell;
                     self.viewport.damage.mark_row(self.grid.cursor_row);
                     self.grid.cursor_col += 1;
                     self.viewport.cursor_col = self.grid.cursor_col as u16;
@@ -628,6 +692,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             self.grid.cells[idx] = cell;
 
             if char_w == 2 {
+                self.grid.mark_row_wide(self.grid.cursor_row);
                 if idx + 1 < self.grid.cells.len() {
                     let mut spacer = TerminalCell::new(' ', self.grid.pen.fg, self.grid.pen.bg);
                     spacer.attr = self.grid.pen.attr;
@@ -675,9 +740,11 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             }
             b'\x0e' => {
                 self.grid.active_charset = 1; // Shift Out (SO) -> Switch to G1
+                self.grid.update_fast_ascii_flag();
             }
             b'\x0f' => {
                 self.grid.active_charset = 0; // Shift In (SI) -> Switch to G0
+                self.grid.update_fast_ascii_flag();
             }
             b'\x07' => {} // Bell
             _ => {}
@@ -712,6 +779,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             }
             _ => {}
         }
+        self.sync_cursor();
     }
 
     fn apc_dispatch(&mut self, payload: &[u8]) {
@@ -1048,6 +1116,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                 if !any {
                     self.grid.pen = Pen::DEFAULT;
                 }
+                self.grid.pen.update_template();
             }
             // Primary / Secondary Device Attributes (DA1 / DA2)
             b'c' => {
@@ -1100,76 +1169,28 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             // Mode Set/Reset (DECSET / DECRST)
             b'h' if is_private => {
                 for idx in 0..params.len() {
-                    let param = params.values[idx];
-                    match param {
-                        1 => self.grid.cursor_key_mode = true,
-                        7 => self.grid.auto_wrap = true,
-                        25 => self.grid.cursor_style.visible = true,
-                        1000 | 1002 | 1003 | 1006 => self.grid.mouse_reporting = true,
-                        1004 => self.grid.focus_reporting = true,
-                        2004 => self.grid.bracketed_paste = true,
-                        2026 => self.grid.sync_output = true,
-                        1049 | 1047 | 47 => {
-                            if !self.grid.alternate_screen {
-                                self.grid.normalize_rows();
-                                self.grid.saved_primary_cells = Some(self.grid.cells.clone());
-                                self.grid.saved_cursor_pos = (self.grid.cursor_col, self.grid.cursor_row);
-                                for c in &mut self.grid.cells {
-                                    *c = TerminalCell::default();
-                                }
-                                self.grid.row_offset = 0;
-                                self.grid.alternate_screen = true;
-                                self.viewport.damage.mark_all(self.grid.height);
-                            }
-                        }
-                        _ => {}
-                    }
+                    self.set_dec_mode(params.values[idx], true);
                 }
             }
             b'l' if is_private => {
                 for idx in 0..params.len() {
-                    let param = params.values[idx];
-                    match param {
-                        1 => self.grid.cursor_key_mode = false,
-                        7 => self.grid.auto_wrap = false,
-                        25 => self.grid.cursor_style.visible = false,
-                        1000 | 1002 | 1003 | 1006 => self.grid.mouse_reporting = false,
-                        1004 => self.grid.focus_reporting = false,
-                        2004 => self.grid.bracketed_paste = false,
-                        2026 => self.grid.sync_output = false,
-                        1049 | 1047 | 47 => {
-                            if self.grid.alternate_screen {
-                                if let Some(saved) = self.grid.saved_primary_cells.take() {
-                                    let copy_len = self.grid.cells.len().min(saved.len());
-                                    self.grid.cells[..copy_len].copy_from_slice(&saved[..copy_len]);
-                                    self.grid.cursor_col = self.grid.saved_cursor_pos.0.min(self.grid.width.saturating_sub(1));
-                                    self.grid.cursor_row = self.grid.saved_cursor_pos.1.min(self.grid.height.saturating_sub(1));
-                                    self.viewport.cursor_col = self.grid.cursor_col as u16;
-                                    self.viewport.cursor_row = self.grid.cursor_row as u16;
-                                }
-                                self.grid.row_offset = 0;
-                                self.grid.alternate_screen = false;
-                                self.viewport.damage.mark_all(self.grid.height);
-                            }
-                        }
-                        _ => {}
-                    }
+                    self.set_dec_mode(params.values[idx], false);
                 }
             }
             // Standard Modes (SM / RM)
             b'h' if !is_private => {
                 for idx in 0..params.len() {
-                    let param = params.values[idx];
-                    if param == 4 {
+                    if params.values[idx] == 4 {
                         self.grid.insert_mode = true;
+                        self.grid.update_fast_ascii_flag();
                     }
                 }
             }
             b'l' if !is_private => {
                 for idx in 0..params.len() {
-                    let param = params.values[idx];
-                    if param == 4 {
+                    if params.values[idx] == 4 {
                         self.grid.insert_mode = false;
+                        self.grid.update_fast_ascii_flag();
                     }
                 }
             }
@@ -1229,9 +1250,11 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                 self.grid.bracketed_paste = false;
                 self.grid.focus_reporting = false;
                 self.grid.insert_mode = false;
+                self.grid.update_fast_ascii_flag();
             }
             _ => {}
         }
+        self.sync_cursor();
     }
 
     fn esc_dispatch(&mut self, intermediates: &[u8], byte: u8) {
@@ -1240,6 +1263,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                 b'0' => self.grid.g0_charset = Charset::DecSpecialGraphics,
                 _ => self.grid.g0_charset = Charset::Ascii,
             }
+            self.grid.update_fast_ascii_flag();
             return;
         }
 
@@ -1248,6 +1272,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                 b'0' => self.grid.g1_charset = Charset::DecSpecialGraphics,
                 _ => self.grid.g1_charset = Charset::Ascii,
             }
+            self.grid.update_fast_ascii_flag();
             return;
         }
 
@@ -1310,6 +1335,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             }
             _ => {}
         }
+        self.sync_cursor();
     }
 }
 

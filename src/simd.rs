@@ -46,15 +46,15 @@ pub fn diff_and_render_rows(
                     col += 1;
                     continue;
                 }
-                frame.pen.sync(
-                    front[cur_idx].fg_color,
-                    front[cur_idx].bg_color,
-                    front[cur_idx].attr,
-                    frame.buf,
-                );
+                let cell_fg = front[cur_idx].fg_color;
+                let cell_bg = front[cur_idx].bg_color;
+                let cell_attr = front[cur_idx].attr;
+                if !frame.pen.matches(cell_fg, cell_bg, cell_attr) {
+                    frame.pen.sync(cell_fg, cell_bg, cell_attr, frame.buf);
+                }
                 let cp = front[cur_idx].codepoint;
                 // Direct ASCII fast-path: bypass char validation and utf8 encoding for standard 7-bit characters
-                if cp >= 32 && cp <= 126 {
+                if cp.wrapping_sub(32) <= (126 - 32) {
                     frame.buf.push(cp as u8);
                 } else if cp != 0 && cp != 32 {
                     if let Some(ch) = char::from_u32(cp) {
