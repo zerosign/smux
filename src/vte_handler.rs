@@ -93,6 +93,15 @@ pub fn map_dec_special_graphics(c: char) -> char {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct SavedPrimaryGrid {
+    pub cells: Vec<TerminalCell>,
+    pub width: usize,
+    pub height: usize,
+    pub cursor_col: usize,
+    pub cursor_row: usize,
+}
+
 pub struct PaneGrid {
     pub cells: Vec<TerminalCell>,
     pub width: usize,
@@ -115,7 +124,7 @@ pub struct PaneGrid {
     pub bracketed_paste: bool,
     pub focus_reporting: bool,
     pub insert_mode: bool,
-    pub saved_primary_cells: Option<Vec<TerminalCell>>,
+    pub saved_primary: Option<SavedPrimaryGrid>,
     pub saved_cursor_pos: (usize, usize),
     pub row_offset: usize,
     pub sync_output: bool,
@@ -150,7 +159,7 @@ impl PaneGrid {
             bracketed_paste: false,
             focus_reporting: false,
             insert_mode: false,
-            saved_primary_cells: None,
+            saved_primary: None,
             saved_cursor_pos: (0, 0),
             row_offset: 0,
             sync_output: false,
@@ -264,6 +273,26 @@ impl PaneGrid {
         self.cursor_row = self.cursor_row.min(new_h.saturating_sub(1));
         self.row_offset = 0;
         self.clear_all_wide();
+
+        // Also resize saved primary buffer if currently in alternate screen
+        if let Some(ref mut primary) = self.saved_primary {
+            let mut new_primary = vec![TerminalCell::default(); new_w * new_h];
+            let p_copy_w = primary.width.min(new_w);
+            let p_copy_h = primary.height.min(new_h);
+
+            for r in 0..p_copy_h {
+                let src_start = r * primary.width;
+                let dst_start = r * new_w;
+                new_primary[dst_start..dst_start + p_copy_w]
+                    .copy_from_slice(&primary.cells[src_start..src_start + p_copy_w]);
+            }
+
+            primary.cells = new_primary;
+            primary.width = new_w;
+            primary.height = new_h;
+            primary.cursor_col = primary.cursor_col.min(new_w.saturating_sub(1));
+            primary.cursor_row = primary.cursor_row.min(new_h.saturating_sub(1));
+        }
     }
 
     pub fn reset_to_initial_state(&mut self, viewport: &mut Viewport) {
@@ -275,7 +304,7 @@ impl PaneGrid {
         viewport.cursor_row = 0;
         self.saved_cursor_pos = (0, 0);
         self.alternate_screen = false;
-        self.saved_primary_cells = None;
+        self.saved_primary = None;
         self.row_offset = 0;
         self.sync_output = false;
         for c in &mut self.cells {
@@ -492,22 +521,40 @@ impl<'a> VteDispatcher<'a> {
                 if enable {
                     if !self.grid.alternate_screen {
                         self.grid.normalize_rows();
-                        self.grid.saved_primary_cells = Some(self.grid.cells.clone());
-                        self.grid.saved_cursor_pos = (self.grid.cursor_col, self.grid.cursor_row);
+                        self.grid.saved_primary = Some(SavedPrimaryGrid {
+                            cells: self.grid.cells.clone(),
+                            width: self.grid.width,
+                            height: self.grid.height,
+                            cursor_col: self.grid.cursor_col,
+                            cursor_row: self.grid.cursor_row,
+                        });
                         for c in &mut self.grid.cells {
                             *c = TerminalCell::default();
                         }
+                        self.grid.cursor_col = 0;
+                        self.grid.cursor_row = 0;
                         self.grid.row_offset = 0;
                         self.grid.alternate_screen = true;
                         self.grid.clear_all_wide();
                         self.viewport.damage.mark_all(self.grid.height);
                     }
                 } else if self.grid.alternate_screen {
-                    if let Some(saved) = self.grid.saved_primary_cells.take() {
-                        let copy_len = self.grid.cells.len().min(saved.len());
-                        self.grid.cells[..copy_len].copy_from_slice(&saved[..copy_len]);
-                        self.grid.cursor_col = self.grid.saved_cursor_pos.0.min(self.grid.width.saturating_sub(1));
-                        self.grid.cursor_row = self.grid.saved_cursor_pos.1.min(self.grid.height.saturating_sub(1));
+                    if let Some(primary) = self.grid.saved_primary.take() {
+                        let target_w = self.grid.width;
+                        let target_h = self.grid.height;
+                        for c in &mut self.grid.cells {
+                            *c = TerminalCell::default();
+                        }
+                        let copy_w = primary.width.min(target_w);
+                        let copy_h = primary.height.min(target_h);
+                        for r in 0..copy_h {
+                            let src_start = r * primary.width;
+                            let dst_start = r * target_w;
+                            self.grid.cells[dst_start..dst_start + copy_w]
+                                .copy_from_slice(&primary.cells[src_start..src_start + copy_w]);
+                        }
+                        self.grid.cursor_col = primary.cursor_col.min(target_w.saturating_sub(1));
+                        self.grid.cursor_row = primary.cursor_row.min(target_h.saturating_sub(1));
                         self.sync_cursor();
                     }
                     self.grid.row_offset = 0;
@@ -1632,6 +1679,59 @@ mod tests {
         assert_eq!(dispatcher.grid.scroll_top, 0);
         assert_eq!(dispatcher.grid.scroll_bottom, 19);
         assert!(!dispatcher.grid.cursor_key_mode);
+    }
+
+    #[test]
+    fn test_alternate_screen_resize_and_restore_cleanliness() {
+        let mut grid = PaneGrid::new(40, 20, -1);
+        let mut scrollback = Buffer::new(100, 40).unwrap();
+        let mut viewport = Viewport::new(0, 0, 40, 20);
+        let mut status = PaneRecordStore::new();
+
+        let mut parser = SmuxParser::new();
+        let mut dispatcher = VteDispatcher {
+            grid: &mut grid,
+            scrollback: &mut scrollback,
+            viewport: &mut viewport,
+            status_store: &mut status,
+        };
+
+        // 1. Write in primary screen
+        parser.advance(&mut dispatcher, b"PrimaryLine1\r\nPrimaryLine2");
+        assert_eq!(dispatcher.grid.cells[0].codepoint, 'P' as u32);
+        assert_eq!(dispatcher.grid.cells[40].codepoint, 'P' as u32);
+
+        // 2. Switch to alternate screen (?1049h)
+        parser.advance(&mut dispatcher, b"\x1b[?1049h");
+        assert!(dispatcher.grid.alternate_screen);
+        assert_eq!(dispatcher.grid.cells[0].codepoint, 0);
+
+        // 3. Write in alternate screen (simulate nvtop/btop)
+        parser.advance(&mut dispatcher, b"NvtopGraphLine");
+        assert_eq!(dispatcher.grid.cells[0].codepoint, 'N' as u32);
+
+        // 4. Resize while in alternate screen from 40x20 to 60x30
+        dispatcher.grid.resize(60, 30);
+        assert_eq!(dispatcher.grid.width, 60);
+        assert_eq!(dispatcher.grid.height, 30);
+
+        // 5. Exit alternate screen (?1049l)
+        parser.advance(&mut dispatcher, b"\x1b[?1049l");
+        assert!(!dispatcher.grid.alternate_screen);
+
+        // 6. Verify 2D coordinate preservation without memory skew:
+        // Row 0 col 0 should be 'P', row 1 col 0 should be 'P' (at index 1 * 60 = 60, NOT skewed at 40!)
+        assert_eq!(dispatcher.grid.cells[0].codepoint, 'P' as u32);
+        assert_eq!(dispatcher.grid.cells[60].codepoint, 'P' as u32);
+        assert_eq!(dispatcher.grid.cells[11].codepoint, '1' as u32);
+        assert_eq!(dispatcher.grid.cells[60 + 11].codepoint, '2' as u32);
+
+        // 7. Verify trailing cells are completely cleared to default (no nvtop graph leftovers)
+        for r in 2..30 {
+            for c in 0..60 {
+                assert_eq!(dispatcher.grid.cells[r * 60 + c].codepoint, 0, "Row {} col {} should be clean default", r, c);
+            }
+        }
     }
 
     #[test]
