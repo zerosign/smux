@@ -356,6 +356,22 @@ fn parse_sgr_color<'a, I>(p: &[u16], p_iter: &mut I) -> Option<u32>
 where
     I: Iterator<Item = &'a [u16]>,
 {
+    // 1. Colon-separated syntax (subparameters in p):
+    // e.g. 38:2::r:g:b (len 6), 38:2:r:g:b (len 5), 38:5:idx (len 3)
+    if p.len() >= 5 && p.get(1) == Some(&2) {
+        let (r, g, b) = if p.len() == 5 {
+            (p[2] as u32, p[3] as u32, p[4] as u32)
+        } else {
+            // p[2] is color space ID (usually 0 or omitted in 38:2::r:g:b)
+            (p[3] as u32, p[4] as u32, p[5] as u32)
+        };
+        return Some((r.min(255) << 24) | (g.min(255) << 16) | (b.min(255) << 8) | 0xFF);
+    } else if p.len() >= 3 && p.get(1) == Some(&5) {
+        return Some(xterm_256_to_rgb(p[2] as u8));
+    }
+
+    // 2. Semicolon-separated syntax (next parameters in p_iter):
+    // e.g. 38;2;r;g;b or 38;5;idx
     let mode = p_iter.next()?.first().copied()?;
     match mode {
         2 => {
@@ -1422,4 +1438,39 @@ mod tests {
         assert_eq!(reset_cell.bg_color, 0x00000000);
     }
 
+    #[test]
+    fn test_vte_truecolor_colon_and_semicolon_syntax() {
+        let mut grid = PaneGrid::new(40, 20, -1);
+        let mut scrollback = Buffer::new(100, 40).unwrap();
+        let mut viewport = Viewport::new(0, 0, 40, 20);
+        let mut status = PaneRecordStore::new();
+
+        let mut parser = vte::Parser::new();
+        let mut dispatcher = VteDispatcher {
+            grid: &mut grid,
+            scrollback: &mut scrollback,
+            viewport: &mut viewport,
+            status_store: &mut status,
+        };
+
+        // 1. Semicolon TrueColor FG (38;2;r;g;b)
+        parser.advance(&mut dispatcher, b"\x1b[38;2;100;150;200m");
+        assert_eq!(dispatcher.grid.pen.fg, (100 << 24) | (150 << 16) | (200 << 8) | 0xFF);
+
+        // 2. Colon TrueColor FG with empty color space: 38:2::r:g:b (ITU T.416)
+        parser.advance(&mut dispatcher, b"\x1b[38:2::10:20:30m");
+        assert_eq!(dispatcher.grid.pen.fg, (10 << 24) | (20 << 16) | (30 << 8) | 0xFF);
+
+        // 3. Colon TrueColor FG without color space: 38:2:r:g:b
+        parser.advance(&mut dispatcher, b"\x1b[38:2:50:60:70m");
+        assert_eq!(dispatcher.grid.pen.fg, (50 << 24) | (60 << 16) | (70 << 8) | 0xFF);
+
+        // 4. Colon TrueColor BG: 48:2::r:g:b
+        parser.advance(&mut dispatcher, b"\x1b[48:2::80:90:100m");
+        assert_eq!(dispatcher.grid.pen.bg, (80 << 24) | (90 << 16) | (100 << 8) | 0xFF);
+
+        // 5. Colon 256-color FG: 38:5:idx
+        parser.advance(&mut dispatcher, b"\x1b[38:5:196m");
+        assert_eq!(dispatcher.grid.pen.fg, xterm_256_to_rgb(196));
+    }
 }

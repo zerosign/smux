@@ -69,7 +69,8 @@ pub fn spawn_login_shell(
                 std::env::set_var("SMUX_PANE_ID", pane_id.to_string());
                 std::env::set_var("SMUX_TAB_ID", tab_id.to_string());
                 std::env::set_var("TERM", "xterm-256color");
-                            }
+                std::env::set_var("COLORTERM", "truecolor");
+            }
 
             let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
             let c_shell = std::ffi::CString::new(shell.clone()).unwrap();
