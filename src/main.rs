@@ -312,8 +312,10 @@ fn main() -> io::Result<()> {
             }
 
             if is_scrolled {
-                let active_tab = &mut session.tabs[session.active_tab_idx];
-                if let Some(pane) = active_tab.panes.get_mut(&active_tab.active_pane_id) {
+                let mut copied_text = None;
+                {
+                    let active_tab = &mut session.tabs[session.active_tab_idx];
+                    if let Some(pane) = active_tab.panes.get_mut(&active_tab.active_pane_id) {
                     // Check if search prompt is active in copy mode
                     let is_searching = pane.copy_mode.as_ref().map_or(false, |cm| cm.search_input.is_some());
                     if is_searching {
@@ -456,23 +458,23 @@ fn main() -> io::Result<()> {
                                     cm.selection_anchor.map(|anchor| (anchor, (cm.cursor_col, cm.cursor_row)))
                                 });
                                 if let Some((anchor, target)) = selection {
-                                    let selected_cells = pane.extract_selected_cells(anchor, target);
-                                    if !selected_cells.is_empty() {
-                                        let text = crate::copy_mode::extract_text_from_cells(&selected_cells);
-                                        session.clipboard_buffer = text.clone();
-                                        let osc52 = crate::clipboard::make_osc_52_wayland(&text);
-                                        let _ = session.host_stdout.flush(&crate::sink::FrameBuffer::from_bytes(osc52.as_bytes()));
+                                    let text = pane.extract_selected_text(anchor, target);
+                                    if !text.is_empty() {
+                                        copied_text = Some(text);
                                     }
                                 }
                                 pane.exit_scrollback();
                                 session.needs_render = true;
-                                return Ok(PostAction::Continue);
                             }
                             _ => {}
                         }
                     }
-                    return Ok(PostAction::Continue);
                 }
+                }
+                if let Some(text) = copied_text {
+                    session.copy_text_to_clipboard(&text);
+                }
+                return Ok(PostAction::Continue);
             }
 
             // Intercept Arrow keys when Prefix is active for directional pane navigation

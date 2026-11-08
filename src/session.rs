@@ -96,6 +96,61 @@ impl Pane {
         self.viewport.damage.mark_all(self.viewport.height as usize);
     }
 
+    pub fn extract_selected_text(
+        &self,
+        start: (usize, usize),
+        end: (usize, usize),
+    ) -> String {
+        let (p1, p2) = if start.1 < end.1 || (start.1 == end.1 && start.0 <= end.0) {
+            (start, end)
+        } else {
+            (end, start)
+        };
+
+        let mut lines = Vec::new();
+        let scroll_offset = self.viewport.scroll_offset;
+
+        for row in p1.1..=p2.1 {
+            let col_start = if row == p1.1 { p1.0 } else { 0 };
+            let row_cells: &[TerminalCell] = if scroll_offset == 0 {
+                if row < self.grid.height {
+                    self.grid.row_cells(row)
+                } else {
+                    &[]
+                }
+            } else {
+                let head = self.buffer.head();
+                let vh = self.viewport.height as usize;
+                let start_line = head.saturating_sub(vh + scroll_offset);
+                let line_idx = start_line + row;
+                if line_idx < head {
+                    self.buffer.get_line(line_idx)
+                } else {
+                    let grid_row = line_idx - head;
+                    if grid_row < self.grid.height {
+                        self.grid.row_cells(grid_row)
+                    } else {
+                        &[]
+                    }
+                }
+            };
+
+            let col_end = if row == p2.1 {
+                (p2.0 + 1).min(row_cells.len())
+            } else {
+                row_cells.len()
+            };
+
+            if col_start < col_end && col_start < row_cells.len() {
+                let slice = &row_cells[col_start..col_end];
+                lines.push(crate::copy_mode::extract_text_from_cells(slice));
+            } else {
+                lines.push(String::new());
+            }
+        }
+        lines.join("\n")
+    }
+
     pub fn extract_selected_cells(
         &self,
         start: (usize, usize),
@@ -108,19 +163,41 @@ impl Pane {
         };
 
         let mut res = Vec::new();
-        let head = self.buffer.head();
-        let vh = self.viewport.height as usize;
-        let base_line = head.saturating_sub(vh + self.viewport.scroll_offset);
+        let scroll_offset = self.viewport.scroll_offset;
 
         for row in p1.1..=p2.1 {
-            let line_idx = base_line + row;
-            if line_idx < head {
-                let line = self.buffer.get_line(line_idx);
-                let col_start = if row == p1.1 { p1.0 } else { 0 };
-                let col_end = if row == p2.1 { (p2.0 + 1).min(line.len()) } else { line.len() };
-                if col_start < col_end && col_start < line.len() {
-                    res.extend_from_slice(&line[col_start..col_end]);
+            let col_start = if row == p1.1 { p1.0 } else { 0 };
+            let row_cells: &[TerminalCell] = if scroll_offset == 0 {
+                if row < self.grid.height {
+                    self.grid.row_cells(row)
+                } else {
+                    &[]
                 }
+            } else {
+                let head = self.buffer.head();
+                let vh = self.viewport.height as usize;
+                let start_line = head.saturating_sub(vh + scroll_offset);
+                let line_idx = start_line + row;
+                if line_idx < head {
+                    self.buffer.get_line(line_idx)
+                } else {
+                    let grid_row = line_idx - head;
+                    if grid_row < self.grid.height {
+                        self.grid.row_cells(grid_row)
+                    } else {
+                        &[]
+                    }
+                }
+            };
+
+            let col_end = if row == p2.1 {
+                (p2.0 + 1).min(row_cells.len())
+            } else {
+                row_cells.len()
+            };
+
+            if col_start < col_end && col_start < row_cells.len() {
+                res.extend_from_slice(&row_cells[col_start..col_end]);
             }
         }
         res
@@ -281,6 +358,16 @@ impl Session {
 
         crate::log!("Created new tab id {} (idx {})", new_tab_id, tab_idx);
         Ok(new_tab_id)
+    }
+
+    pub fn copy_text_to_clipboard(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.clipboard_buffer = text.to_string();
+        crate::clipboard::copy_to_wayland_pipe_fallback(text);
+        let osc52 = crate::clipboard::make_osc_52_wayland(text);
+        let _ = self.host_stdout.flush(&crate::sink::FrameBuffer::from_bytes(osc52.as_bytes()));
     }
 
     pub fn force_redraw_screen(&mut self) {
@@ -891,42 +978,56 @@ impl Session {
                 }
             }
             MouseEventKind::Press(MouseButton::Left) => {
-                if pane.viewport.scroll_offset > 0 {
-                    let local_col = (col.saturating_sub(pane_cx)).saturating_sub(1) as usize;
-                    let local_row = (row.saturating_sub(pane_cy)).saturating_sub(1) as usize;
-                    if let Some(cm) = &mut pane.copy_mode {
-                        cm.cursor_col = local_col;
-                        cm.cursor_row = local_row;
-                        cm.start_selection();
-                        self.needs_render = true;
-                    }
+                let local_col = (col.saturating_sub(pane_cx)).saturating_sub(1) as usize;
+                let local_row = (row.saturating_sub(pane_cy)).saturating_sub(1) as usize;
+                if pane.copy_mode.is_none() {
+                    pane.copy_mode = Some(CopyModeState::new(local_col, local_row));
                 }
+                if let Some(cm) = &mut pane.copy_mode {
+                    cm.cursor_col = local_col;
+                    cm.cursor_row = local_row;
+                    cm.start_selection();
+                }
+                pane.viewport.damage.mark_all(pane.viewport.height as usize);
+                self.needs_render = true;
             }
             MouseEventKind::Drag(MouseButton::Left) => {
+                let local_col = (col.saturating_sub(pane_cx)).saturating_sub(1) as usize;
+                let local_row = (row.saturating_sub(pane_cy)).saturating_sub(1) as usize;
+                if pane.copy_mode.is_none() {
+                    pane.copy_mode = Some(CopyModeState::new(local_col, local_row));
+                }
                 if let Some(cm) = &mut pane.copy_mode {
-                    let local_col = (col - pane.viewport.x).saturating_sub(1) as usize;
-                    let local_row = (row - pane.viewport.y).saturating_sub(1) as usize;
                     cm.cursor_col = local_col;
                     cm.cursor_row = local_row;
                     if cm.selection_anchor.is_none() {
                         cm.start_selection();
                     }
-                    pane.viewport.damage.mark_all(pane.viewport.height as usize);
-                    self.needs_render = true;
                 }
+                pane.viewport.damage.mark_all(pane.viewport.height as usize);
+                self.needs_render = true;
             }
             MouseEventKind::Release(MouseButton::Left) => {
                 let selection = pane.copy_mode.as_ref().and_then(|cm| {
                     cm.selection_anchor.map(|anchor| (anchor, (cm.cursor_col, cm.cursor_row)))
                 });
+                let is_live = pane.viewport.scroll_offset == 0;
+                let mut copied_text = None;
                 if let Some((anchor, target)) = selection {
-                    let selected_cells = pane.extract_selected_cells(anchor, target);
-                    if !selected_cells.is_empty() {
-                        let text = crate::copy_mode::extract_text_from_cells(&selected_cells);
-                        self.clipboard_buffer = text.clone();
-                        let osc52 = crate::clipboard::make_osc_52_wayland(&text);
-                        let _ = self.host_stdout.flush(&FrameBuffer::from_bytes(osc52.as_bytes()));
+                    if anchor != target {
+                        let text = pane.extract_selected_text(anchor, target);
+                        if !text.is_empty() {
+                            copied_text = Some(text);
+                        }
                     }
+                }
+                if is_live {
+                    pane.copy_mode = None;
+                    pane.viewport.damage.mark_all(pane.viewport.height as usize);
+                    self.needs_render = true;
+                }
+                if let Some(text) = copied_text {
+                    self.copy_text_to_clipboard(&text);
                 }
             }
             _ => {}
@@ -1103,6 +1204,39 @@ impl Session {
                     self.compositor.damage.mark_row(screen_r);
                 }
                 pane.viewport.damage.clear();
+            }
+
+            // Apply visual selection highlight if copy mode has an active selection
+            if let Some(ref cm) = pane.copy_mode {
+                if let Some(anchor) = cm.selection_anchor {
+                    let target = (cm.cursor_col, cm.cursor_row);
+                    let (p1, p2) = if anchor.1 < target.1 || (anchor.1 == target.1 && anchor.0 <= target.0) {
+                        (anchor, target)
+                    } else {
+                        (target, anchor)
+                    };
+                    for r in p1.1..=p2.1 {
+                        if r >= inner_h {
+                            break;
+                        }
+                        let screen_r = inner_y + r;
+                        if screen_r >= self.screen_rows as usize {
+                            break;
+                        }
+                        let c_start = if r == p1.1 { p1.0 } else { 0 };
+                        let c_end = if r == p2.1 { (p2.0 + 1).min(inner_w) } else { inner_w };
+                        let front_row = self.compositor.front_row_mut(screen_r);
+                        for c in c_start..c_end {
+                            let sc = inner_x + c;
+                            if sc < self.screen_cols as usize {
+                                front_row[sc].attr |= 4; // reverse video
+                                front_row[sc].bg_color = 0x283457FF; // TokyoNight selection blue
+                                front_row[sc].fg_color = 0xFFFFFFFF;
+                            }
+                        }
+                        self.compositor.damage.mark_row(screen_r);
+                    }
+                }
             }
         }
 
@@ -1995,5 +2129,105 @@ mod tests {
 
         assert_eq!(row5[pane1_x].codepoint, 'A' as u32, "Pane 1 cell must be 'A', not blank");
         assert_eq!(row5[pane2_x].codepoint, 'B' as u32, "Pane 2 cell must be 'B', not blank");
+    }
+
+    #[test]
+    fn test_extract_selected_text_live_and_scrollback() {
+        use nix::unistd::pipe;
+        let (pty_r, pty_w) = pipe().unwrap();
+        let _keep_pty_alive = pty_r;
+        let mut pane = Pane::new(1, pty_w, Viewport::new(0, 0, 80, 24), 1000).unwrap();
+
+        // Write "hello world" into row 0
+        for (i, ch) in "hello world".chars().enumerate() {
+            pane.grid.row_cells_mut(0)[i] = TerminalCell::new(ch, 0xFFFFFFFF, 0x00000000);
+        }
+        // Write "foo bar baz" into row 1
+        for (i, ch) in "foo bar baz".chars().enumerate() {
+            pane.grid.row_cells_mut(1)[i] = TerminalCell::new(ch, 0xFFFFFFFF, 0x00000000);
+        }
+
+        // Live selection (scroll_offset == 0)
+        let single_line = pane.extract_selected_text((0, 0), (4, 0));
+        assert_eq!(single_line, "hello");
+
+        let multi_line = pane.extract_selected_text((6, 0), (6, 1));
+        assert_eq!(multi_line, "world\nfoo bar");
+
+        // Now test scrollback (scroll_offset > 0)
+        let mut line0 = vec![TerminalCell::default(); 80];
+        for (i, ch) in "scrollback line 0".chars().enumerate() {
+            line0[i] = TerminalCell::new(ch, 0xFFFFFFFF, 0x00000000);
+        }
+        let mut line1 = vec![TerminalCell::default(); 80];
+        for (i, ch) in "scrollback line 1".chars().enumerate() {
+            line1[i] = TerminalCell::new(ch, 0xFFFFFFFF, 0x00000000);
+        }
+        pane.buffer.append_line(&line0);
+        pane.buffer.append_line(&line1);
+        pane.viewport.scroll_offset = 2; // scroll back 2 lines
+
+        // line_idx = head (2) - (vh (24) + scroll_offset (2)) + row ...
+        // Let's scroll such that start_line maps to line 0:
+        // head = 2. max_scroll = 2.
+        // If scroll_offset = 2, start_line = 0. row 0 -> line 0, row 1 -> line 1.
+        let scroll_text = pane.extract_selected_text((0, 0), (9, 0));
+        assert_eq!(scroll_text, "scrollback");
+    }
+
+    #[test]
+    fn test_mouse_drag_selection_and_copy() {
+        use nix::unistd::pipe;
+        use calloop::EventLoop;
+
+        let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
+        let loop_handle = event_loop.handle();
+        let (stdout_r, stdout_w) = pipe().unwrap();
+        let _keep_stdout_alive = stdout_r;
+
+        let mut session = Session::new(loop_handle, stdout_w, 80, 24, String::new());
+        let (pty_r, pty_w) = pipe().unwrap();
+        let _keep_pty_alive = pty_r;
+
+        let viewport = Viewport::new(0, 1, 80, 23);
+        let pane_id = session.add_pane(pty_w, viewport).unwrap();
+
+        // Write "rust-musl-static" into row 0
+        {
+            let active_tab = &mut session.tabs[session.active_tab_idx];
+            let pane = active_tab.panes.get_mut(&pane_id).unwrap();
+            for (i, ch) in "rust-musl-static".chars().enumerate() {
+                pane.grid.row_cells_mut(0)[i] = TerminalCell::new(ch, 0xFFFFFFFF, 0x00000000);
+            }
+        }
+
+        // Mouse Press at col=1, row=2 (1-based: col=1 is index 0, row=2 is viewport.y (1) + 1 = row 0)
+        session.handle_mouse_event(&MouseEvent {
+            kind: MouseEventKind::Press(MouseButton::Left),
+            col: 1,
+            row: 2,
+        });
+
+        // Mouse Drag to col=9, row=2 ("rust-musl")
+        session.handle_mouse_event(&MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            col: 9,
+            row: 2,
+        });
+
+        // Verify visual highlight during drag
+        assert!(session.render_frame().is_ok());
+        let row1 = session.compositor.front_row(1); // row 0 in pane is row 1 on screen
+        assert_eq!(row1[0].bg_color, 0x283457FF);
+        assert_eq!(row1[8].bg_color, 0x283457FF);
+
+        // Mouse Release
+        session.handle_mouse_event(&MouseEvent {
+            kind: MouseEventKind::Release(MouseButton::Left),
+            col: 9,
+            row: 2,
+        });
+
+        assert_eq!(session.clipboard_buffer, "rust-musl");
     }
 }
