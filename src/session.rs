@@ -1299,4 +1299,66 @@ mod tests {
         assert_eq!(pane.viewport.height, 49); // 50 - 1 (tab bar)
     }
 
+    #[test]
+    fn test_multipane_content_margins_and_cursor_bounds() {
+        let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
+        let loop_handle = event_loop.handle();
+        let (stdout_r, stdout_w) = pipe().unwrap();
+        let _keep_stdout_alive = stdout_r;
+
+        let mut session = Session::new(loop_handle, stdout_w, 120, 40, String::new());
+        let (pty_r1, pty_w1) = pipe().unwrap();
+        let _keep_pty_alive1 = pty_r1;
+
+        let viewport1 = Viewport::new(0, 0, 120, 39);
+        let pane1_id = session.add_pane(pty_w1, viewport1).unwrap();
+
+        // Initially single pane: content fills full viewport
+        {
+            let active_tab = &session.tabs[session.active_tab_idx];
+            let pane1 = active_tab.panes.get(&pane1_id).unwrap();
+            let (cw, ch) = pane1.content_size(true);
+            assert_eq!(cw, 120);
+            assert_eq!(ch, 39);
+            assert_eq!(pane1.content_origin(true), (0, 0));
+        }
+
+        // Split vertically with second pane
+        let (pty_r2, pty_w2) = pipe().unwrap();
+        let _keep_pty_alive2 = pty_r2;
+        let pane2_id = session.split_active_pane(SplitAxis::Vertical, pty_w2).unwrap();
+
+        {
+            let active_tab = &session.tabs[session.active_tab_idx];
+            assert_eq!(active_tab.panes.len(), 2);
+            let pane1 = active_tab.panes.get(&pane1_id).unwrap();
+            let pane2 = active_tab.panes.get(&pane2_id).unwrap();
+
+            // Multi-pane content sizes must subtract 2 for border box
+            let (cw1, ch1) = pane1.content_size(false);
+            let (cw2, ch2) = pane2.content_size(false);
+
+            assert_eq!(cw1, pane1.viewport.width - 2);
+            assert_eq!(ch1, pane1.viewport.height - 2);
+            assert_eq!(pane1.grid.width, cw1 as usize);
+            assert_eq!(pane1.grid.height, ch1 as usize);
+
+            assert_eq!(cw2, pane2.viewport.width - 2);
+            assert_eq!(ch2, pane2.viewport.height - 2);
+            assert_eq!(pane2.grid.width, cw2 as usize);
+            assert_eq!(pane2.grid.height, ch2 as usize);
+
+            // Origins must be inset by +1,+1
+            assert_eq!(pane1.content_origin(false), (pane1.viewport.x + 1, pane1.viewport.y + 1));
+            assert_eq!(pane2.content_origin(false), (pane2.viewport.x + 1, pane2.viewport.y + 1));
+
+            // Cursor clamp test: Even at bottom row of grid, cursor cannot land on border or tab bar
+            let (_base_x2, base_y2) = pane2.content_origin(false);
+            let max_r2 = ch2.saturating_sub(1);
+            let phys_cursor_row = base_y2 + max_r2;
+            let bottom_border_row = pane2.viewport.y + pane2.viewport.height - 1;
+            assert!(phys_cursor_row < bottom_border_row, "Cursor at bottom of pane must sit inside the box, above the bottom border");
+            assert_eq!(phys_cursor_row, bottom_border_row - 1);
+        }
+    }
 }
