@@ -53,24 +53,13 @@ impl Pane {
     }
 
     #[inline(always)]
-    pub fn content_size(&self, is_single_pane: bool) -> (u16, u16) {
-        if is_single_pane {
-            (self.viewport.width.max(1), self.viewport.height.max(1))
-        } else {
-            (
-                self.viewport.width.saturating_sub(2).max(1),
-                self.viewport.height.saturating_sub(2).max(1),
-            )
-        }
+    pub fn content_size(&self, _is_single_pane: bool) -> (u16, u16) {
+        (self.viewport.width.max(1), self.viewport.height.max(1))
     }
 
     #[inline(always)]
-    pub fn content_origin(&self, is_single_pane: bool) -> (u16, u16) {
-        if is_single_pane {
-            (self.viewport.x, self.viewport.y)
-        } else {
-            (self.viewport.x + 1, self.viewport.y + 1)
-        }
+    pub fn content_origin(&self, _is_single_pane: bool) -> (u16, u16) {
+        (self.viewport.x, self.viewport.y)
     }
 
     pub fn scroll_up(&mut self, lines: usize) {
@@ -341,11 +330,11 @@ impl Session {
 
         let available_h = new_rows.saturating_sub(1); // 1 row reserved for Tab Bar
         let base_y = if self.tab_bar.position == TabBarPosition::Top { 1 } else { 0 };
+        let new_bounds = Rect::new(0, base_y, new_cols, available_h);
 
         for tab in &mut self.tabs {
-            let total_panes = tab.panes.len();
-            if total_panes == 1 || tab.zoomed_pane.is_some() {
-                let active_id = tab.zoomed_pane.unwrap_or(tab.active_pane_id);
+            tab.bsp_arena.compute_layout(new_bounds);
+            if let Some(active_id) = tab.zoomed_pane {
                 if let Some(pane) = tab.panes.get_mut(&active_id) {
                     pane.viewport.x = 0;
                     pane.viewport.y = base_y;
@@ -353,8 +342,6 @@ impl Session {
                     pane.viewport.height = available_h;
                     pane.grid.resize(new_cols as usize, available_h as usize);
                     pane.viewport.damage.mark_all(available_h as usize);
-
-                    // Propagate TIOCSWINSZ to child PTY so child process receives SIGWINCH
                     let child_ws = nix::pty::Winsize {
                         ws_row: available_h,
                         ws_col: new_cols,
@@ -365,13 +352,22 @@ impl Session {
                         let _ = tiocswinsz(pane.pty_master.as_raw_fd(), &child_ws);
                     }
                 }
-            } else if total_panes > 1 {
+            } else {
                 tab.apply_layout_and_notify_children();
             }
         }
 
         self.compositor.damage.mark_all(new_rows as usize);
         self.needs_render = true;
+    }
+
+    pub fn active_pane_size(&self) -> (u16, u16) {
+        let active_tab = &self.tabs[self.active_tab_idx];
+        if let Some(pane) = active_tab.panes.get(&active_tab.active_pane_id) {
+            (pane.viewport.width, pane.viewport.height)
+        } else {
+            (self.screen_cols, self.screen_rows.saturating_sub(1))
+        }
     }
 
     pub fn add_pane(&mut self, pty_master: OwnedFd, viewport: Viewport) -> io::Result<u32> {
@@ -468,6 +464,14 @@ impl Session {
         active_tab.active_pane_id = new_pane_id;
         active_tab.apply_layout_and_notify_children();
 
+        // Clear entire composite front buffer so prior contents outside new split rects don't bleed through
+        for r in 0..self.screen_rows as usize {
+            let row = self.compositor.front_row_mut(r);
+            for cell in row.iter_mut() {
+                *cell = TerminalCell::default();
+            }
+        }
+        self.compositor.damage.mark_all(self.screen_rows as usize);
         self.needs_render = true;
 
         Ok(new_pane_id)
@@ -899,17 +903,6 @@ impl Session {
             let (inner_x, inner_y) = pane.content_origin(is_single_pane);
             let (inner_w, inner_h) = pane.content_size(is_single_pane);
 
-            if !is_single_pane {
-                let is_active = pane_id == active_pane_id;
-                self.compositor.draw_box_border(
-                    pane.viewport.x,
-                    pane.viewport.y,
-                    pane.viewport.width,
-                    pane.viewport.height,
-                    is_active,
-                );
-            }
-
             let inner_x = inner_x as usize;
             let inner_y = inner_y as usize;
             let inner_w = inner_w as usize;
@@ -983,6 +976,10 @@ impl Session {
                 }
                 pane.viewport.damage.clear();
             }
+        }
+
+        if !is_single_pane {
+            self.compositor.draw_split_dividers(&active_tab.bsp_arena, active_pane_id);
         }
 
         // 3. Differential scan and escape sequence emission
@@ -1112,7 +1109,7 @@ impl Session {
                 format!(r#"{{"status":"ok","panes":[{}]}}"#, list.join(","))
             }
             "split-pane" => {
-                let axis = if parts.get(1) == Some(&"-h") {
+                let axis = if parts.get(1) == Some(&"-v") {
                     SplitAxis::Horizontal
                 } else {
                     SplitAxis::Vertical
@@ -1120,10 +1117,10 @@ impl Session {
                 let active_tab = &self.tabs[self.active_tab_idx];
                 let new_pane_id = self.next_pane_id;
                 let tab_id = active_tab.id;
-                let (w, h) = (self.screen_cols, self.screen_rows.saturating_sub(1));
+                let (active_w, active_h) = self.active_pane_size();
                 let (split_w, split_h) = match axis {
-                    SplitAxis::Vertical => (w / 2, h),
-                    SplitAxis::Horizontal => (w, h / 2),
+                    SplitAxis::Vertical => ((active_w.saturating_sub(1) / 2).max(1), active_h),
+                    SplitAxis::Horizontal => (active_w, (active_h.saturating_sub(1) / 2).max(1)),
                 };
                 match crate::pty::open_nonblocking_pty(split_w, split_h) {
                     Ok(pair) => {
@@ -1345,7 +1342,7 @@ mod tests {
             assert_eq!(pane1.content_origin(true), (0, 0));
         }
 
-        // Split vertically with second pane
+        // Split vertically with second pane (tmux style: side-by-side with single divider)
         let (pty_r2, pty_w2) = pipe().unwrap();
         let _keep_pty_alive2 = pty_r2;
         let pane2_id = session.split_active_pane(SplitAxis::Vertical, pty_w2).unwrap();
@@ -1356,31 +1353,200 @@ mod tests {
             let pane1 = active_tab.panes.get(&pane1_id).unwrap();
             let pane2 = active_tab.panes.get(&pane2_id).unwrap();
 
-            // Multi-pane content sizes must subtract 2 for border box
+            // Tmux style: panes fill their entire viewport edge-to-edge without box insets
             let (cw1, ch1) = pane1.content_size(false);
             let (cw2, ch2) = pane2.content_size(false);
 
-            assert_eq!(cw1, pane1.viewport.width - 2);
-            assert_eq!(ch1, pane1.viewport.height - 2);
+            assert_eq!(cw1, pane1.viewport.width);
+            assert_eq!(ch1, pane1.viewport.height);
             assert_eq!(pane1.grid.width, cw1 as usize);
             assert_eq!(pane1.grid.height, ch1 as usize);
 
-            assert_eq!(cw2, pane2.viewport.width - 2);
-            assert_eq!(ch2, pane2.viewport.height - 2);
+            assert_eq!(cw2, pane2.viewport.width);
+            assert_eq!(ch2, pane2.viewport.height);
             assert_eq!(pane2.grid.width, cw2 as usize);
             assert_eq!(pane2.grid.height, ch2 as usize);
 
-            // Origins must be inset by +1,+1
-            assert_eq!(pane1.content_origin(false), (pane1.viewport.x + 1, pane1.viewport.y + 1));
-            assert_eq!(pane2.content_origin(false), (pane2.viewport.x + 1, pane2.viewport.y + 1));
+            // Origins are exactly at viewport origin without 1-cell box margin insets
+            assert_eq!(pane1.content_origin(false), (pane1.viewport.x, pane1.viewport.y));
+            assert_eq!(pane2.content_origin(false), (pane2.viewport.x, pane2.viewport.y));
 
-            // Cursor clamp test: Even at bottom row of grid, cursor cannot land on border or tab bar
-            let (_base_x2, base_y2) = pane2.content_origin(false);
-            let max_r2 = ch2.saturating_sub(1);
-            let phys_cursor_row = base_y2 + max_r2;
-            let bottom_border_row = pane2.viewport.y + pane2.viewport.height - 1;
-            assert!(phys_cursor_row < bottom_border_row, "Cursor at bottom of pane must sit inside the box, above the bottom border");
-            assert_eq!(phys_cursor_row, bottom_border_row - 1);
+            // Sum of widths plus single divider column must equal original 120
+            assert_eq!(pane1.viewport.width + 1 + pane2.viewport.width, 120);
+            assert_eq!(pane1.viewport.height, 39);
+            assert_eq!(pane2.viewport.height, 39);
+        }
+    }
+
+    #[test]
+    fn test_split_and_vsplit_sizing_and_dividers() {
+        let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
+        let loop_handle = event_loop.handle();
+        let (stdout_r, stdout_w) = pipe().unwrap();
+        let _keep_stdout_alive = stdout_r;
+
+        let mut session = Session::new(loop_handle, stdout_w, 120, 40, String::new());
+        let (pty_r1, pty_w1) = pipe().unwrap();
+        let _keep_pty_alive1 = pty_r1;
+
+        let viewport1 = Viewport::new(0, 0, 120, 39);
+        let pane1_id = session.add_pane(pty_w1, viewport1).unwrap();
+
+        // 1. Vertical split (vsplit: Left & Right)
+        let (pty_r2, pty_w2) = pipe().unwrap();
+        let _keep_pty_alive2 = pty_r2;
+        let pane2_id = session.split_active_pane(SplitAxis::Vertical, pty_w2).unwrap();
+
+        {
+            let active_tab = &session.tabs[session.active_tab_idx];
+            let p1 = active_tab.panes.get(&pane1_id).unwrap();
+            let p2 = active_tab.panes.get(&pane2_id).unwrap();
+
+            // Total width 120: 60 (left at x=0..60) + 1 (divider at x=60) + 59 (right at x=61..120)
+            assert_eq!(p1.viewport.x, 0);
+            assert_eq!(p1.viewport.width, 60);
+            assert_eq!(p1.viewport.height, 39);
+
+            assert_eq!(p2.viewport.x, 61);
+            assert_eq!(p2.viewport.width, 59);
+            assert_eq!(p2.viewport.height, 39);
+        }
+
+        // Render frame and verify divider at column 60
+        session.render_frame().unwrap();
+        for r in 0..39 {
+            let row = session.compositor.front_row_mut(r);
+            assert_eq!(row[60].codepoint, '│' as u32, "Row {r} at col 60 should have vertical divider");
+            // Verify left edge (0) and right edge (119) do NOT have box borders
+            assert_ne!(row[0].codepoint, '│' as u32);
+            assert_ne!(row[119].codepoint, '│' as u32);
+        }
+
+        // 2. Horizontal split (split: Top & Bottom on active pane 2)
+        let (pty_r3, pty_w3) = pipe().unwrap();
+        let _keep_pty_alive3 = pty_r3;
+        let pane3_id = session.split_active_pane(SplitAxis::Horizontal, pty_w3).unwrap();
+
+        {
+            let active_tab = &session.tabs[session.active_tab_idx];
+            let p1 = active_tab.panes.get(&pane1_id).unwrap();
+            let p2 = active_tab.panes.get(&pane2_id).unwrap();
+            let p3 = active_tab.panes.get(&pane3_id).unwrap();
+
+            // Left pane remains 60x39
+            assert_eq!(p1.viewport.x, 0);
+            assert_eq!(p1.viewport.width, 60);
+            assert_eq!(p1.viewport.height, 39);
+
+            // Right side (width 59, height 39) is split horizontally into 19 (top) + 1 (divider at y=19) + 19 (bottom at y=20)
+            assert_eq!(p2.viewport.x, 61);
+            assert_eq!(p2.viewport.y, 0);
+            assert_eq!(p2.viewport.width, 59);
+            assert_eq!(p2.viewport.height, 19);
+
+            assert_eq!(p3.viewport.x, 61);
+            assert_eq!(p3.viewport.y, 20);
+            assert_eq!(p3.viewport.width, 59);
+            assert_eq!(p3.viewport.height, 19);
+        }
+
+        // Render frame and verify dividers and intersection
+        session.render_frame().unwrap();
+        // Horizontal divider across pane 2 and 3
+        let row19 = session.compositor.front_row_mut(19);
+        for c in 61..120 {
+            assert_eq!(row19[c].codepoint, '─' as u32, "Col {c} on row 19 should have horizontal divider");
+        }
+        // Vertical divider still present at col 60
+        let row10 = session.compositor.front_row_mut(10);
+        assert_eq!(row10[60].codepoint, '│' as u32);
+    }
+
+    #[test]
+    fn test_resize_before_and_after_panel_split() {
+        let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
+        let loop_handle = event_loop.handle();
+        let (stdout_r, stdout_w) = pipe().unwrap();
+        let _keep_stdout_alive = stdout_r;
+
+        // 1. Initial window launched with fallback dimensions (e.g. 80x24)
+        let mut session = Session::new(loop_handle, stdout_w, 80, 24, String::new());
+        let (pty_r1, pty_w1) = pipe().unwrap();
+        let _keep_pty_alive1 = pty_r1;
+
+        let viewport1 = Viewport::new(0, 0, 80, 23);
+        let pane1_id = session.add_pane(pty_w1, viewport1).unwrap();
+
+        // 2. Terminal emulator window configures and resizes to 160x50 (like foot Wayland mapping)
+        session.handle_resize(160, 50);
+
+        // Verify single pane expanded to 160x49
+        {
+            let active_tab = &session.tabs[session.active_tab_idx];
+            let p1 = active_tab.panes.get(&pane1_id).unwrap();
+            assert_eq!(p1.viewport.width, 160);
+            assert_eq!(p1.viewport.height, 49);
+            assert_eq!(p1.grid.width, 160);
+            assert_eq!(p1.grid.height, 49);
+        }
+
+        // 3. Now split vertically: MUST use updated 160 width, NOT old 80 width!
+        let (pty_r2, pty_w2) = pipe().unwrap();
+        let _keep_pty_alive2 = pty_r2;
+        let pane2_id = session.split_active_pane(SplitAxis::Vertical, pty_w2).unwrap();
+
+        {
+            let active_tab = &session.tabs[session.active_tab_idx];
+            let p1 = active_tab.panes.get(&pane1_id).unwrap();
+            let p2 = active_tab.panes.get(&pane2_id).unwrap();
+
+            // 160 total width: 80 (left) + 1 (divider at x=80) + 79 (right at x=81)
+            assert_eq!(p1.viewport.width, 80, "Pane 1 must use the 160-width geometry, not old 80");
+            assert_eq!(p2.viewport.width, 79, "Pane 2 must use the 160-width geometry, not old 80");
+            assert_eq!(p1.viewport.height, 49);
+            assert_eq!(p2.viewport.height, 49);
+
+            assert_eq!(p1.grid.width, 80);
+            assert_eq!(p2.grid.width, 79);
+            assert_eq!(p1.grid.height, 49);
+            assert_eq!(p2.grid.height, 49);
+        }
+
+        // 4. Resize again while split: 200x60
+        session.handle_resize(200, 60);
+
+        {
+            let active_tab = &session.tabs[session.active_tab_idx];
+            let p1 = active_tab.panes.get(&pane1_id).unwrap();
+            let p2 = active_tab.panes.get(&pane2_id).unwrap();
+
+            // 200 total width: 100 + 1 + 99
+            assert_eq!(p1.viewport.width, 100);
+            assert_eq!(p2.viewport.width, 99);
+            assert_eq!(p1.viewport.height, 59);
+            assert_eq!(p2.viewport.height, 59);
+
+            assert_eq!(p1.grid.width, 100);
+            assert_eq!(p2.grid.width, 99);
+            assert_eq!(p1.grid.height, 59);
+            assert_eq!(p2.grid.height, 59);
+        }
+
+        // 5. Horizontal split on active pane: MUST use updated 59 height, NOT old 49 or 23!
+        let (pty_r3, pty_w3) = pipe().unwrap();
+        let _keep_pty_alive3 = pty_r3;
+        let pane3_id = session.split_active_pane(SplitAxis::Horizontal, pty_w3).unwrap();
+
+        {
+            let active_tab = &session.tabs[session.active_tab_idx];
+            let p2 = active_tab.panes.get(&pane2_id).unwrap();
+            let p3 = active_tab.panes.get(&pane3_id).unwrap();
+
+            // Height 59: 29 (top) + 1 (divider at y=29) + 29 (bottom at y=30)
+            assert_eq!(p2.viewport.height, 29);
+            assert_eq!(p3.viewport.height, 29);
+            assert_eq!(p2.grid.height, 29);
+            assert_eq!(p3.grid.height, 29);
         }
     }
 }

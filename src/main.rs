@@ -436,7 +436,10 @@ fn main() -> io::Result<()> {
 
                             match action {
                                 Action::SplitVertical => {
-                                    if let Ok(pair) = open_nonblocking_pty(cols / 2, rows / 2) {
+                                    let (active_w, active_h) = session.active_pane_size();
+                                    let split_w = (active_w.saturating_sub(1) / 2).max(1);
+                                    let split_h = active_h;
+                                    if let Ok(pair) = open_nonblocking_pty(split_w, split_h) {
                                         let active_tab = &session.tabs[session.active_tab_idx];
                                         let new_id = session.next_pane_id;
                                         let _ = spawn_login_shell(
@@ -449,7 +452,10 @@ fn main() -> io::Result<()> {
                                     }
                                 }
                                 Action::SplitHorizontal => {
-                                    if let Ok(pair) = open_nonblocking_pty(cols, rows / 2) {
+                                    let (active_w, active_h) = session.active_pane_size();
+                                    let split_w = active_w;
+                                    let split_h = (active_h.saturating_sub(1) / 2).max(1);
+                                    if let Ok(pair) = open_nonblocking_pty(split_w, split_h) {
                                         let active_tab = &session.tabs[session.active_tab_idx];
                                         let new_id = session.next_pane_id;
                                         let _ = spawn_login_shell(

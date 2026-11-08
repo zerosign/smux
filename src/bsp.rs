@@ -132,6 +132,19 @@ impl BspArena {
         })
     }
 
+    pub fn contains_pane(&self, curr: NodeId, target_pane_id: u32) -> bool {
+        if curr >= self.nodes.len() {
+            return false;
+        }
+        match &self.nodes[curr] {
+            BspNode::Empty => false,
+            BspNode::Leaf { pane_id, .. } => *pane_id == target_pane_id,
+            BspNode::Split { left, right, .. } => {
+                self.contains_pane(*left, target_pane_id) || self.contains_pane(*right, target_pane_id)
+            }
+        }
+    }
+
     pub fn split_pane(
         &mut self,
         target_pane_id: u32,

@@ -1,3 +1,4 @@
+use crate::bsp::{BspArena, BspNode, NodeId, NULL_NODE, SplitAxis};
 use crate::cell::TerminalCell;
 use crate::damage::DamageTracker;
 
@@ -71,48 +72,87 @@ impl Compositor {
         &mut self.back[start..start + self.cols]
     }
 
-    pub fn draw_box_border(&mut self, x: u16, y: u16, width: u16, height: u16, is_active: bool) {
-        let x0 = x as usize;
-        let y0 = y as usize;
-        let w = width as usize;
-        let h = height as usize;
-
-        if w < 2 || h < 2 || x0 + w > self.cols || y0 + h > self.rows {
+    pub fn draw_split_dividers(&mut self, bsp: &BspArena, active_pane_id: u32) {
+        if bsp.root == NULL_NODE {
             return;
         }
+        self.draw_split_node(bsp, bsp.root, active_pane_id);
+    }
 
-        // Active pane gets clean bright green border (tmux style), inactive gets muted dark gray
-        let fg = if is_active {
-            0x50FA7BFF
-        } else {
-            0x555555FF
-        };
-        let bg = 0x00000000;
-
-        // Top border
-        let top_row = self.front_row_mut(y0);
-        top_row[x0] = TerminalCell::new('┌', fg, bg);
-        for col in x0 + 1..x0 + w - 1 {
-            top_row[col] = TerminalCell::new('─', fg, bg);
+    fn draw_split_node(&mut self, bsp: &BspArena, node_id: NodeId, active_pane_id: u32) {
+        if node_id >= bsp.nodes.len() {
+            return;
         }
-        top_row[x0 + w - 1] = TerminalCell::new('┐', fg, bg);
-        self.damage.mark_row(y0);
+        match &bsp.nodes[node_id] {
+            BspNode::Empty | BspNode::Leaf { .. } => {}
+            BspNode::Split {
+                axis,
+                left,
+                right,
+                rect,
+                ..
+            } => {
+                let left_id = *left;
+                let right_id = *right;
+                let split_axis = *axis;
+                let split_rect = *rect;
 
-        // Sides
-        for row in y0 + 1..y0 + h - 1 {
-            let r = self.front_row_mut(row);
-            r[x0] = TerminalCell::new('│', fg, bg);
-            r[x0 + w - 1] = TerminalCell::new('│', fg, bg);
-            self.damage.mark_row(row);
-        }
+                let left_rect = bsp.nodes[left_id].rect();
+                let is_active = bsp.contains_pane(left_id, active_pane_id)
+                    || bsp.contains_pane(right_id, active_pane_id);
+                let fg = if is_active {
+                    0x50FA7BFF // Bright green (tmux active pane border style)
+                } else {
+                    0x555555FF // Muted dark gray
+                };
+                let bg = 0x00000000;
 
-        // Bottom border
-        let bottom_row = self.front_row_mut(y0 + h - 1);
-        bottom_row[x0] = TerminalCell::new('└', fg, bg);
-        for col in x0 + 1..x0 + w - 1 {
-            bottom_row[col] = TerminalCell::new('─', fg, bg);
+                let screen_cols = self.cols;
+                let screen_rows = self.rows;
+
+                match split_axis {
+                    SplitAxis::Vertical => {
+                        let col = (left_rect.x + left_rect.width) as usize;
+                        let y_start = split_rect.y as usize;
+                        let y_end = (split_rect.y + split_rect.height) as usize;
+                        if col < screen_cols {
+                            for r in y_start..y_end.min(screen_rows) {
+                                let row = self.front_row_mut(r);
+                                let current_ch = row[col].codepoint;
+                                let ch = if current_ch == '─' as u32 {
+                                    '┼'
+                                } else {
+                                    '│'
+                                };
+                                row[col] = TerminalCell::new(ch, fg, bg);
+                                self.damage.mark_row(r);
+                            }
+                        }
+                    }
+                    SplitAxis::Horizontal => {
+                        let row_idx = (left_rect.y + left_rect.height) as usize;
+                        let x_start = split_rect.x as usize;
+                        let x_end = (split_rect.x + split_rect.width) as usize;
+                        if row_idx < screen_rows {
+                            let end_col = x_end.min(screen_cols);
+                            let row = self.front_row_mut(row_idx);
+                            for c in x_start..end_col {
+                                let current_ch = row[c].codepoint;
+                                let ch = if current_ch == '│' as u32 {
+                                    '┼'
+                                } else {
+                                    '─'
+                                };
+                                row[c] = TerminalCell::new(ch, fg, bg);
+                            }
+                            self.damage.mark_row(row_idx);
+                        }
+                    }
+                }
+
+                self.draw_split_node(bsp, left_id, active_pane_id);
+                self.draw_split_node(bsp, right_id, active_pane_id);
+            }
         }
-        bottom_row[x0 + w - 1] = TerminalCell::new('┘', fg, bg);
-        self.damage.mark_row(y0 + h - 1);
     }
 }
