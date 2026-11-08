@@ -1,0 +1,360 @@
+use std::collections::HashMap;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProgramState {
+    Idle,
+    Working { progress: Option<u8> },
+    Done,
+    Blocked { kind: Option<BlockedKind>, progress: Option<u8> },
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockedKind {
+    Permission,
+    Question,
+    Auth,
+}
+
+impl BlockedKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            BlockedKind::Permission => "permission",
+            BlockedKind::Question => "question",
+            BlockedKind::Auth => "auth",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgramRecord {
+    pub id: String, // Empty string = root record
+    pub state: ProgramState,
+    pub app: Option<String>,
+    pub title: Option<String>,
+    pub msg: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PaneRecordStore {
+    pub root: Option<ProgramRecord>,
+    pub sub_records: HashMap<String, ProgramRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Osc7501Command {
+    FeatureQuery,
+    Report(ProgramRecord),
+    Clear { id: Option<String> },
+}
+
+impl PaneRecordStore {
+    pub fn new() -> Self {
+        Self {
+            root: None,
+            sub_records: HashMap::new(),
+        }
+    }
+
+    pub fn apply(&mut self, cmd: Osc7501Command) {
+        match cmd {
+            Osc7501Command::FeatureQuery => {}
+            Osc7501Command::Clear { id } => match id {
+                None => {
+                    self.root = None;
+                    self.sub_records.clear();
+                }
+                Some(prefix) => {
+                    if prefix.is_empty() {
+                        self.root = None;
+                    } else {
+                        self.sub_records.retain(|k, _| !k.starts_with(&prefix));
+                    }
+                }
+            },
+            Osc7501Command::Report(record) => {
+                if record.id.is_empty() {
+                    self.root = Some(record);
+                } else {
+                    if self.sub_records.len() >= 64 {
+                        if let Some(first_key) = self.sub_records.keys().next().cloned() {
+                            self.sub_records.remove(&first_key);
+                        }
+                    }
+                    self.sub_records.insert(record.id.clone(), record);
+                }
+            }
+        }
+    }
+
+    pub fn urgency_score(state: ProgramState) -> u8 {
+        match state {
+            ProgramState::Blocked { .. } => 5,
+            ProgramState::Error => 4,
+            ProgramState::Done => 3,
+            ProgramState::Working { .. } => 2,
+            ProgramState::Idle => 1,
+        }
+    }
+
+    pub fn most_urgent_state(&self) -> Option<ProgramState> {
+        let mut best: Option<ProgramState> = self.root.as_ref().map(|r| r.state);
+        for rec in self.sub_records.values() {
+            if let Some(curr) = best {
+                if Self::urgency_score(rec.state) > Self::urgency_score(curr) {
+                    best = Some(rec.state);
+                }
+            } else {
+                best = Some(rec.state);
+            }
+        }
+        best
+    }
+
+    pub fn on_shell_prompt_or_exit(&mut self) {
+        if let Some(r) = &self.root {
+            match r.state {
+                ProgramState::Working { .. } | ProgramState::Blocked { .. } => {
+                    self.root = None;
+                }
+                _ => {}
+            }
+        }
+        self.sub_records.retain(|_, r| match r.state {
+            ProgramState::Done | ProgramState::Error => true,
+            _ => false,
+        });
+    }
+
+    pub fn on_full_reset(&mut self) {
+        self.root = None;
+        self.sub_records.clear();
+    }
+
+    pub fn format_status_badge(&self) -> Option<String> {
+        let state = self.most_urgent_state()?;
+        let s = match state {
+            ProgramState::Working { progress } => {
+                if let Some(p) = progress {
+                    format!("working {}%", p)
+                } else {
+                    "working".to_string()
+                }
+            }
+            ProgramState::Blocked { kind, .. } => {
+                if let Some(k) = kind {
+                    format!("!blocked: {}", k.as_str())
+                } else {
+                    "!blocked".to_string()
+                }
+            }
+            ProgramState::Done => "done".to_string(),
+            ProgramState::Error => "error".to_string(),
+            ProgramState::Idle => return None,
+        };
+        Some(s)
+    }
+}
+
+pub fn parse_osc_7501(payload: &[u8]) -> Option<Osc7501Command> {
+    if payload.is_empty() || payload.len() > 4096 {
+        return None;
+    }
+
+    let s = std::str::from_utf8(payload).ok()?.trim();
+    if s == "?" {
+        return Some(Osc7501Command::FeatureQuery);
+    }
+
+    let mut state_str: Option<&str> = None;
+    let mut id_str: Option<&str> = None;
+    let mut kind_str: Option<&str> = None;
+    let mut progress_val: Option<u8> = None;
+    let mut app_str: Option<&str> = None;
+    let mut title_str: Option<String> = None;
+    let mut msg_str: Option<String> = None;
+
+    for pair in s.split(':') {
+        let pair = pair.trim();
+        if pair.is_empty() {
+            continue;
+        }
+        let Some((key, val)) = pair.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let val = val.trim();
+        if key.len() > 16 {
+            continue;
+        }
+
+        match key {
+            "state" => state_str = Some(val),
+            "id" => {
+                if val.len() <= 128 && validate_id(val) {
+                    id_str = Some(val);
+                } else {
+                    return None;
+                }
+            }
+            "kind" => kind_str = Some(val),
+            "progress" => {
+                if let Ok(p) = val.parse::<u8>() {
+                    if p <= 100 {
+                        progress_val = Some(p);
+                    }
+                }
+            }
+            "app" => {
+                if val.len() <= 32
+                    && val
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '+' || c == '-')
+                {
+                    app_str = Some(val);
+                }
+            }
+            "title" => {
+                if val.len() <= 256 {
+                    let decoded = decode_base64_safe(val, 192)?;
+                    title_str = Some(decoded);
+                } else {
+                    return None;
+                }
+            }
+            "msg" => {
+                if val.len() <= 2732 {
+                    let decoded = decode_base64_safe(val, 2048)?;
+                    msg_str = Some(decoded);
+                } else {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let state = state_str?;
+    if state == "clear" {
+        return Some(Osc7501Command::Clear {
+            id: id_str.map(str::to_string),
+        });
+    }
+
+    let parsed_state = match state {
+        "idle" => ProgramState::Idle,
+        "working" => ProgramState::Working { progress: progress_val },
+        "done" => ProgramState::Done,
+        "error" => ProgramState::Error,
+        "blocked" => {
+            let kind = match kind_str {
+                Some("permission") => Some(BlockedKind::Permission),
+                Some("question") => Some(BlockedKind::Question),
+                Some("auth") => Some(BlockedKind::Auth),
+                _ => None,
+            };
+            ProgramState::Blocked { kind, progress: progress_val }
+        }
+        _ => return None,
+    };
+
+    Some(Osc7501Command::Report(ProgramRecord {
+        id: id_str.unwrap_or("").to_string(),
+        state: parsed_state,
+        app: app_str.map(str::to_string),
+        title: title_str,
+        msg: msg_str,
+    }))
+}
+
+fn decode_base64_safe(encoded: &str, max_decoded_len: usize) -> Option<String> {
+    let bytes = decode_base64_bytes(encoded.as_bytes())?;
+    if bytes.len() > max_decoded_len {
+        return None;
+    }
+    let s = String::from_utf8(bytes).ok()?;
+    for c in s.chars() {
+        let u = c as u32;
+        if (u <= 0x1F) || (u == 0x7F) || (0x80..=0x9F).contains(&u) {
+            return None;
+        }
+    }
+    Some(s)
+}
+
+fn decode_base64_bytes(input: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity((input.len() * 3) / 4);
+    let mut buf = 0u32;
+    let mut bits = 0;
+
+    for &b in input {
+        if b == b'=' {
+            break;
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b' ' | b'\r' | b'\n' | b'\t' => continue,
+            _ => return None,
+        } as u32;
+
+        buf = (buf << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+            buf &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
+}
+
+fn validate_id(id: &str) -> bool {
+    let segments: Vec<&str> = id.split('/').collect();
+    if segments.is_empty() || segments.len() > 8 {
+        return false;
+    }
+    for seg in segments {
+        if seg.is_empty() || seg.len() > 32 {
+            return false;
+        }
+        if !seg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '+' || c == '-')
+        {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_osc_7501_rfc_terraform() {
+        let terraform_payload = b"state=blocked:kind=permission:app=terraform:msg=QXBwbHkgMyB0byBhZGQsIDEgdG8gY2hhbmdlLCAwIHRvIGRlc3Ryb3k/";
+        let cmd = parse_osc_7501(terraform_payload).unwrap();
+        match cmd {
+            Osc7501Command::Report(rec) => {
+                assert_eq!(rec.app.as_deref(), Some("terraform"));
+                assert_eq!(
+                    rec.state,
+                    ProgramState::Blocked {
+                        kind: Some(BlockedKind::Permission),
+                        progress: None
+                    }
+                );
+                assert_eq!(
+                    rec.msg.as_deref(),
+                    Some("Apply 3 to add, 1 to change, 0 to destroy?")
+                );
+            }
+            _ => panic!("Expected Report"),
+        }
+    }
+}

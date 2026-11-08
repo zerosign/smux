@@ -1,0 +1,365 @@
+pub type NodeId = usize;
+pub const NULL_NODE: NodeId = usize::MAX;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rect {
+    pub x: u16,
+    pub y: u16,
+    pub width: u16,
+    pub height: u16,
+}
+
+impl Rect {
+    pub const fn new(x: u16, y: u16, width: u16, height: u16) -> Self {
+        Self { x, y, width, height }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitAxis {
+    Horizontal, // Split vertically into Top and Bottom (horizontal split line)
+    Vertical,   // Split horizontally into Left and Right (vertical split line)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum BspNode {
+    Empty,
+    Leaf {
+        pane_id: u32,
+        parent: NodeId,
+        rect: Rect,
+    },
+    Split {
+        axis: SplitAxis,
+        ratio: f32,
+        parent: NodeId,
+        left: NodeId,
+        right: NodeId,
+        rect: Rect,
+    },
+}
+
+impl BspNode {
+    pub fn parent(&self) -> NodeId {
+        match self {
+            BspNode::Empty => NULL_NODE,
+            BspNode::Leaf { parent, .. } => *parent,
+            BspNode::Split { parent, .. } => *parent,
+        }
+    }
+
+    pub fn set_parent(&mut self, new_parent: NodeId) {
+        match self {
+            BspNode::Empty => {}
+            BspNode::Leaf { parent, .. } => *parent = new_parent,
+            BspNode::Split { parent, .. } => *parent = new_parent,
+        }
+    }
+
+    pub fn rect(&self) -> Rect {
+        match self {
+            BspNode::Empty => Rect::new(0, 0, 0, 0),
+            BspNode::Leaf { rect, .. } => *rect,
+            BspNode::Split { rect, .. } => *rect,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BspError {
+    TargetNotFound(u32),
+    PaneTooSmall { axis: SplitAxis, available: u16 },
+}
+
+impl std::fmt::Display for BspError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BspError::TargetNotFound(id) => write!(f, "Target pane {id} not found"),
+            BspError::PaneTooSmall { axis, available } => {
+                write!(f, "Pane space {available} too small to split along {axis:?}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for BspError {}
+
+#[derive(Debug, Clone)]
+pub struct BspArena {
+    pub root: NodeId,
+    pub nodes: Vec<BspNode>,
+    pub free_list: Vec<NodeId>,
+}
+
+impl BspArena {
+    pub fn empty() -> Self {
+        Self {
+            root: NULL_NODE,
+            nodes: Vec::new(),
+            free_list: Vec::new(),
+        }
+    }
+
+    pub fn new(pane_id: u32, rect: Rect) -> Self {
+        let mut arena = Self::empty();
+        arena.root = arena.alloc_node(BspNode::Leaf {
+            pane_id,
+            parent: NULL_NODE,
+            rect,
+        });
+        arena
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.root == NULL_NODE
+    }
+
+    fn alloc_node(&mut self, node: BspNode) -> NodeId {
+        if let Some(id) = self.free_list.pop() {
+            self.nodes[id] = node;
+            id
+        } else {
+            let id = self.nodes.len();
+            self.nodes.push(node);
+            id
+        }
+    }
+
+    pub fn find_leaf(&self, pane_id: u32) -> Option<NodeId> {
+        self.nodes.iter().position(|n| match n {
+            BspNode::Leaf { pane_id: p, .. } => *p == pane_id,
+            _ => false,
+        })
+    }
+
+    pub fn split_pane(
+        &mut self,
+        target_pane_id: u32,
+        new_pane_id: u32,
+        axis: SplitAxis,
+        ratio: f32,
+    ) -> Result<(Rect, Rect), BspError> {
+        let leaf_idx = self
+            .find_leaf(target_pane_id)
+            .ok_or(BspError::TargetNotFound(target_pane_id))?;
+        let (old_parent, old_rect) = match &self.nodes[leaf_idx] {
+            BspNode::Leaf { parent, rect, .. } => (*parent, *rect),
+            _ => unreachable!(),
+        };
+
+        // Split rect
+        let (rect1, rect2) = match axis {
+            SplitAxis::Horizontal => {
+                let available = old_rect.height.saturating_sub(1);
+                if available < 2 {
+                    return Err(BspError::PaneTooSmall { axis, available });
+                }
+                let h1 = ((available as f32) * ratio).round().max(1.0) as u16;
+                let h2 = available.saturating_sub(h1);
+                (
+                    Rect::new(old_rect.x, old_rect.y, old_rect.width, h1),
+                    Rect::new(old_rect.x, old_rect.y + h1 + 1, old_rect.width, h2),
+                )
+            }
+            SplitAxis::Vertical => {
+                let available = old_rect.width.saturating_sub(1);
+                if available < 2 {
+                    return Err(BspError::PaneTooSmall { axis, available });
+                }
+                let w1 = ((available as f32) * ratio).round().max(1.0) as u16;
+                let w2 = available.saturating_sub(w1);
+                (
+                    Rect::new(old_rect.x, old_rect.y, w1, old_rect.height),
+                    Rect::new(old_rect.x + w1 + 1, old_rect.y, w2, old_rect.height),
+                )
+            }
+        };
+
+        let left_idx = self.alloc_node(BspNode::Leaf {
+            pane_id: target_pane_id,
+            parent: leaf_idx,
+            rect: rect1,
+        });
+
+        let right_idx = self.alloc_node(BspNode::Leaf {
+            pane_id: new_pane_id,
+            parent: leaf_idx,
+            rect: rect2,
+        });
+
+        self.nodes[leaf_idx] = BspNode::Split {
+            axis,
+            ratio,
+            parent: old_parent,
+            left: left_idx,
+            right: right_idx,
+            rect: old_rect,
+        };
+
+        Ok((rect1, rect2))
+    }
+
+    pub fn remove_pane(&mut self, target_pane_id: u32) -> Option<u32> {
+        let leaf_idx = self.find_leaf(target_pane_id)?;
+        let parent_idx = self.nodes[leaf_idx].parent();
+
+        if parent_idx == NULL_NODE {
+            // Target was the only pane (root)
+            self.nodes[leaf_idx] = BspNode::Empty;
+            self.free_list.push(leaf_idx);
+            self.root = NULL_NODE;
+            return None;
+        }
+
+        let parent_node = self.nodes[parent_idx].clone();
+        let (sibling_idx, parent_rect, grand_parent) = match parent_node {
+            BspNode::Split { left, right, rect, parent, .. } => {
+                let sib = if left == leaf_idx { right } else { left };
+                (sib, rect, parent)
+            }
+            _ => unreachable!(),
+        };
+
+        // Collapse: Replace parent split node with sibling node
+        let mut sibling_node = self.nodes[sibling_idx].clone();
+        sibling_node.set_parent(grand_parent);
+
+        // If sibling was a Split node, update its children's parent pointers to parent_idx
+        if let BspNode::Split { left, right, .. } = &sibling_node {
+            let left_id = *left;
+            let right_id = *right;
+            self.nodes[left_id].set_parent(parent_idx);
+            self.nodes[right_id].set_parent(parent_idx);
+        }
+
+        self.nodes[parent_idx] = sibling_node;
+        self.nodes[leaf_idx] = BspNode::Empty;
+        self.nodes[sibling_idx] = BspNode::Empty;
+        self.free_list.push(leaf_idx);
+        self.free_list.push(sibling_idx);
+
+        // Recompute bounds for the collapsed subtree
+        self.compute_node_layout(parent_idx, parent_rect);
+
+        // Return the surviving sibling pane_id to receive active focus
+        self.find_first_leaf_pane(parent_idx)
+    }
+
+    pub fn compute_layout(&mut self, bounds: Rect) {
+        if self.root != NULL_NODE {
+            self.compute_node_layout(self.root, bounds);
+        }
+    }
+
+    fn compute_node_layout(&mut self, node_idx: NodeId, bounds: Rect) {
+        if node_idx >= self.nodes.len() {
+            return;
+        }
+        match self.nodes[node_idx] {
+            BspNode::Empty => {}
+            BspNode::Leaf { pane_id, parent, .. } => {
+                self.nodes[node_idx] = BspNode::Leaf {
+                    pane_id,
+                    parent,
+                    rect: bounds,
+                };
+            }
+            BspNode::Split { axis, ratio, parent, left, right, .. } => {
+                let (rect1, rect2) = match axis {
+                    SplitAxis::Horizontal => {
+                        let available = bounds.height.saturating_sub(1);
+                        let h1 = ((available as f32) * ratio).round().max(1.0) as u16;
+                        let h2 = available.saturating_sub(h1);
+                        (
+                            Rect::new(bounds.x, bounds.y, bounds.width, h1),
+                            Rect::new(bounds.x, bounds.y + h1 + 1, bounds.width, h2),
+                        )
+                    }
+                    SplitAxis::Vertical => {
+                        let available = bounds.width.saturating_sub(1);
+                        let w1 = ((available as f32) * ratio).round().max(1.0) as u16;
+                        let w2 = available.saturating_sub(w1);
+                        (
+                            Rect::new(bounds.x, bounds.y, w1, bounds.height),
+                            Rect::new(bounds.x + w1 + 1, bounds.y, w2, bounds.height),
+                        )
+                    }
+                };
+                self.nodes[node_idx] = BspNode::Split {
+                    axis,
+                    ratio,
+                    parent,
+                    left,
+                    right,
+                    rect: bounds,
+                };
+                self.compute_node_layout(left, rect1);
+                self.compute_node_layout(right, rect2);
+            }
+        }
+    }
+
+    pub fn find_first_leaf_pane(&self, curr: NodeId) -> Option<u32> {
+        if curr >= self.nodes.len() {
+            return None;
+        }
+        match &self.nodes[curr] {
+            BspNode::Empty => None,
+            BspNode::Leaf { pane_id, .. } => Some(*pane_id),
+            BspNode::Split { left, .. } => self.find_first_leaf_pane(*left),
+        }
+    }
+
+    pub fn collect_leaf_rects(&self) -> Vec<(u32, Rect)> {
+        let mut results = Vec::new();
+        if self.root != NULL_NODE {
+            self.collect_leaf_rects_helper(self.root, &mut results);
+        }
+        results
+    }
+
+    fn collect_leaf_rects_helper(&self, curr: NodeId, results: &mut Vec<(u32, Rect)>) {
+        if curr >= self.nodes.len() {
+            return;
+        }
+        match &self.nodes[curr] {
+            BspNode::Empty => {}
+            BspNode::Leaf { pane_id, rect, .. } => {
+                results.push((*pane_id, *rect));
+            }
+            BspNode::Split { left, right, .. } => {
+                self.collect_leaf_rects_helper(*left, results);
+                self.collect_leaf_rects_helper(*right, results);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_bsp_arena_index_split_and_pruning() {
+        let mut arena = BspArena::new(1, Rect::new(0, 0, 120, 40));
+        assert_eq!(arena.collect_leaf_rects(), vec![(1, Rect::new(0, 0, 120, 40))]);
+
+        let (r1, r2) = arena.split_pane(1, 2, SplitAxis::Horizontal, 0.5).unwrap();
+        assert_eq!(r1, Rect::new(0, 0, 120, 20));
+        assert_eq!(r2, Rect::new(0, 21, 120, 19));
+
+        let (r2_new, r3) = arena.split_pane(2, 3, SplitAxis::Vertical, 0.5).unwrap();
+        assert_eq!(r2_new, Rect::new(0, 21, 60, 19));
+        assert_eq!(r3, Rect::new(61, 21, 59, 19));
+
+        let active = arena.remove_pane(3);
+        assert_eq!(active, Some(2));
+
+        let rects_after_p3 = arena.collect_leaf_rects();
+        assert_eq!(rects_after_p3[1], (2, Rect::new(0, 21, 120, 19)));
+
+        let active2 = arena.remove_pane(2);
+        assert_eq!(active2, Some(1));
+        assert_eq!(arena.collect_leaf_rects(), vec![(1, Rect::new(0, 0, 120, 40))]);
+    }
+}

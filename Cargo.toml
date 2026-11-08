@@ -1,0 +1,45 @@
+[package]
+name = "smux"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+bytemuck = { version = "1.25.2", features = ["derive"] }
+calloop = { version = "0.14.5", features = ["signals", "nix"] }
+vte = "0.14"
+unicode-width = "0.2"
+nix = { path = "../nix", features = [
+    "mman",
+    "event",
+    "signal",
+    "term",
+    "poll",
+    "fs",
+    "process",
+    "uio",
+    "resource",
+    "ioctl",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+[profile.profiling]
+inherits = "release"
+opt-level = 2
+debug = true
+split-debuginfo = "unpacked"
+debug-assertions = false
+overflow-checks = false
+lto = false
+codegen-units = 1
+strip = "none"
+rustflags = [
+    "-C", "target-cpu=native",
+    "-C", "force-frame-pointers=yes",
+    "-C", "debuginfo=2",
+]

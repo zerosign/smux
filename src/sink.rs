@@ -1,0 +1,232 @@
+use std::io::{self, IoSlice};
+use std::os::fd::OwnedFd;
+use nix::sys::uio::writev;
+
+use crate::cursor::{CursorStyle, PhysicalCursor};
+use crate::pen::Pen;
+
+pub struct FrameBuffer {
+    buf: Vec<u8>,
+}
+
+impl FrameBuffer {
+    pub fn with_capacity(cap: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(cap),
+        }
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        Self {
+            buf: bytes.to_vec(),
+        }
+    }
+
+    #[inline(always)]
+    pub fn clear(&mut self) {
+        self.buf.clear();
+    }
+
+    #[inline(always)]
+    pub fn write_str(&mut self, s: &str) {
+        self.buf.extend_from_slice(s.as_bytes());
+    }
+
+    #[inline(always)]
+    pub fn write_fmt(&mut self, args: std::fmt::Arguments) {
+        use std::io::Write;
+        let _ = self.buf.write_fmt(args);
+    }
+
+    #[inline(always)]
+    pub fn push(&mut self, b: u8) {
+        self.buf.push(b);
+    }
+
+    #[inline(always)]
+    pub fn write_cursor_move(&mut self, row: u16, col: u16) {
+        self.buf.extend_from_slice(b"\x1b[");
+        push_u16_ascii(&mut self.buf, row);
+        self.buf.push(b';');
+        push_u16_ascii(&mut self.buf, col);
+        self.buf.push(b'H');
+    }
+
+    #[inline(always)]
+    pub fn write_rgb_fg(&mut self, r: u32, g: u32, b: u32) {
+        self.buf.extend_from_slice(b"\x1b[38;2;");
+        push_u8_ascii(&mut self.buf, r);
+        self.buf.push(b';');
+        push_u8_ascii(&mut self.buf, g);
+        self.buf.push(b';');
+        push_u8_ascii(&mut self.buf, b);
+        self.buf.push(b'm');
+    }
+
+    #[inline(always)]
+    pub fn write_rgb_bg(&mut self, r: u32, g: u32, b: u32) {
+        self.buf.extend_from_slice(b"\x1b[48;2;");
+        push_u8_ascii(&mut self.buf, r);
+        self.buf.push(b';');
+        push_u8_ascii(&mut self.buf, g);
+        self.buf.push(b';');
+        push_u8_ascii(&mut self.buf, b);
+        self.buf.push(b'm');
+    }
+
+
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+
+    #[inline(always)]
+    pub fn as_slice(&self) -> &[u8] {
+        &self.buf
+    }
+
+    #[inline(always)]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.buf
+    }
+}
+
+pub struct FrameScope<'a> {
+    pub buf: &'a mut FrameBuffer,
+    pub cursor: &'a mut PhysicalCursor,
+    pub pen: &'a mut Pen,
+    finished: bool,
+}
+
+impl<'a> FrameScope<'a> {
+    pub fn begin(
+        buf: &'a mut FrameBuffer,
+        cursor: &'a mut PhysicalCursor,
+        pen: &'a mut Pen,
+    ) -> Self {
+        buf.clear();
+        buf.write_str("\x1b[?2026h\x1b[?25l"); // Begin Mode 2026 Synchronous Update & Hide cursor during frame redraw
+        cursor.visible = false;
+
+        Self {
+            buf,
+            cursor,
+            pen,
+            finished: false,
+        }
+    }
+
+    pub fn finish(
+        mut self,
+        target_cursor_col: u16,
+        target_cursor_row: u16,
+        target_style: CursorStyle,
+    ) {
+        self.finish_internal(target_cursor_col, target_cursor_row, target_style);
+    }
+
+    fn finish_internal(
+        &mut self,
+        target_cursor_col: u16,
+        target_cursor_row: u16,
+        target_style: CursorStyle,
+    ) {
+        if self.finished {
+            return;
+        }
+
+        self.cursor.move_to(target_cursor_col, target_cursor_row, self.buf);
+        self.cursor.sync_style(target_style, self.buf);
+        self.buf.write_str("\x1b[?2026l"); // End Mode 2026 Synchronous Update
+
+        self.finished = true;
+    }
+}
+
+impl<'a> Drop for FrameScope<'a> {
+    fn drop(&mut self) {
+        self.finish_internal(0, 0, CursorStyle::DEFAULT);
+    }
+}
+
+#[inline(always)]
+fn push_u16_ascii(buf: &mut Vec<u8>, mut n: u16) {
+    if n >= 10000 {
+        buf.push(b'0' + (n / 10000) as u8);
+        n %= 10000;
+        buf.push(b'0' + (n / 1000) as u8);
+        n %= 1000;
+        buf.push(b'0' + (n / 100) as u8);
+        n %= 100;
+        buf.push(b'0' + (n / 10) as u8);
+        buf.push(b'0' + (n % 10) as u8);
+    } else if n >= 1000 {
+        buf.push(b'0' + (n / 1000) as u8);
+        n %= 1000;
+        buf.push(b'0' + (n / 100) as u8);
+        n %= 100;
+        buf.push(b'0' + (n / 10) as u8);
+        buf.push(b'0' + (n % 10) as u8);
+    } else if n >= 100 {
+        buf.push(b'0' + (n / 100) as u8);
+        n %= 100;
+        buf.push(b'0' + (n / 10) as u8);
+        buf.push(b'0' + (n % 10) as u8);
+    } else if n >= 10 {
+        buf.push(b'0' + (n / 10) as u8);
+        buf.push(b'0' + (n % 10) as u8);
+    } else {
+        buf.push(b'0' + n as u8);
+    }
+}
+
+#[inline(always)]
+fn push_u8_ascii(buf: &mut Vec<u8>, mut n: u32) {
+    if n >= 100 {
+        buf.push(b'0' + (n / 100) as u8);
+        n %= 100;
+        buf.push(b'0' + (n / 10) as u8);
+        buf.push(b'0' + (n % 10) as u8);
+    } else if n >= 10 {
+        buf.push(b'0' + (n / 10) as u8);
+        buf.push(b'0' + (n % 10) as u8);
+    } else {
+        buf.push(b'0' + n as u8);
+    }
+}
+
+pub struct HostStdout {
+    fd: OwnedFd,
+}
+
+impl HostStdout {
+    pub fn new(fd: OwnedFd) -> Self {
+        Self { fd }
+    }
+
+    pub fn flush(&mut self, buf: &FrameBuffer) -> io::Result<usize> {
+        let mut bytes = buf.as_bytes();
+        let total = bytes.len();
+        while !bytes.is_empty() {
+            let slices = [IoSlice::new(bytes)];
+            match writev(&self.fd, &slices) {
+                Ok(0) => break,
+                Ok(n) => bytes = &bytes[n..],
+                Err(nix::errno::Errno::EAGAIN) | Err(nix::errno::Errno::EINTR) => {
+                    use std::os::fd::AsRawFd;
+                    let mut pollfd = [nix::poll::PollFd::new(
+                        unsafe { std::os::fd::BorrowedFd::borrow_raw(self.fd.as_raw_fd()) },
+                        nix::poll::PollFlags::POLLOUT,
+                    )];
+                    let _ = nix::poll::poll(&mut pollfd, nix::poll::PollTimeout::from(10u16));
+                }
+                Err(e) => return Err(io::Error::from_raw_os_error(e as i32)),
+            }
+        }
+        Ok(total - bytes.len())
+    }
+
+    pub fn flush_frame(&mut self, frame: &FrameBuffer) -> io::Result<usize> {
+        self.flush(frame)
+    }
+}

@@ -1,0 +1,1302 @@
+use std::collections::HashMap;
+use std::io;
+use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
+
+use calloop::generic::Generic;
+use calloop::{Interest, LoopHandle, Mode, PostAction, RegistrationToken};
+
+use crate::bsp::{BspArena, Rect, SplitAxis};
+use crate::cell::TerminalCell;
+use crate::compositor::{Compositor, Viewport};
+use crate::copy_mode::CopyModeState;
+use crate::cursor::{CursorShape, CursorStyle, PhysicalCursor};
+use crate::mouse::{virtualize_mouse_for_pane, MouseButton, MouseEvent, MouseEventKind};
+use crate::osc_7501::PaneRecordStore;
+use crate::pen::Pen;
+use crate::ring::Buffer;
+use crate::simd::diff_and_render_rows;
+use crate::sink::{FrameBuffer, FrameScope, HostStdout};
+use crate::tabbar::{TabBar, TabBarAction, TabBarPosition};
+use crate::vte_handler::{PaneGrid, VteDispatcher};
+
+nix::ioctl_write_ptr_bad!(tiocswinsz, nix::libc::TIOCSWINSZ, nix::pty::Winsize);
+
+pub struct Pane {
+    pub id: u32,
+    pub pty_master: OwnedFd,
+    pub token: Option<RegistrationToken>,
+    pub buffer: Buffer,
+    pub viewport: Viewport,
+    pub program_status: PaneRecordStore,
+    pub copy_mode: Option<CopyModeState>,
+    pub grid: PaneGrid,
+    pub parser: vte::Parser,
+}
+
+impl Pane {
+    pub fn new(id: u32, pty_master: OwnedFd, viewport: Viewport, scrollback_limit: usize) -> io::Result<Self> {
+        let buffer = Buffer::new(scrollback_limit, viewport.width as usize)?;
+        let pty_raw_fd = pty_master.as_raw_fd();
+        let grid = PaneGrid::new(viewport.width as usize, viewport.height as usize, pty_raw_fd);
+        let parser = vte::Parser::new();
+        Ok(Self {
+            id,
+            pty_master,
+            token: None,
+            buffer,
+            viewport,
+            program_status: PaneRecordStore::new(),
+            copy_mode: None,
+            grid,
+            parser,
+        })
+    }
+
+    #[inline(always)]
+    pub fn content_size(&self, is_single_pane: bool) -> (u16, u16) {
+        if is_single_pane {
+            (self.viewport.width.max(1), self.viewport.height.max(1))
+        } else {
+            (
+                self.viewport.width.saturating_sub(2).max(1),
+                self.viewport.height.saturating_sub(2).max(1),
+            )
+        }
+    }
+
+    #[inline(always)]
+    pub fn content_origin(&self, is_single_pane: bool) -> (u16, u16) {
+        if is_single_pane {
+            (self.viewport.x, self.viewport.y)
+        } else {
+            (self.viewport.x + 1, self.viewport.y + 1)
+        }
+    }
+
+    pub fn scroll_up(&mut self, lines: usize) {
+        if self.copy_mode.is_none() {
+            self.copy_mode = Some(CopyModeState::new(
+                self.viewport.cursor_col as usize,
+                self.viewport.cursor_row as usize,
+            ));
+        }
+        let head = self.buffer.head();
+        let max_scroll = head.saturating_sub(self.grid.height);
+        self.viewport.scroll_offset = (self.viewport.scroll_offset + lines).min(max_scroll);
+        if let Some(cm) = &mut self.copy_mode {
+            cm.scroll_offset = self.viewport.scroll_offset;
+        }
+        self.viewport.damage.mark_all(self.grid.height);
+    }
+
+    pub fn scroll_down(&mut self, lines: usize) {
+        self.viewport.scroll_offset = self.viewport.scroll_offset.saturating_sub(lines);
+        if let Some(cm) = &mut self.copy_mode {
+            cm.scroll_offset = self.viewport.scroll_offset;
+        }
+        if self.viewport.scroll_offset == 0 {
+            self.copy_mode = None;
+        }
+        self.viewport.damage.mark_all(self.viewport.height as usize);
+    }
+
+    pub fn exit_scrollback(&mut self) {
+        self.viewport.scroll_offset = 0;
+        self.copy_mode = None;
+        self.viewport.damage.mark_all(self.viewport.height as usize);
+    }
+
+    pub fn extract_selected_cells(
+        &self,
+        start: (usize, usize),
+        end: (usize, usize),
+    ) -> Vec<TerminalCell> {
+        let (p1, p2) = if start.1 < end.1 || (start.1 == end.1 && start.0 <= end.0) {
+            (start, end)
+        } else {
+            (end, start)
+        };
+
+        let mut res = Vec::new();
+        let head = self.buffer.head();
+        let vh = self.viewport.height as usize;
+        let base_line = head.saturating_sub(vh + self.viewport.scroll_offset);
+
+        for row in p1.1..=p2.1 {
+            let line_idx = base_line + row;
+            if line_idx < head {
+                let line = self.buffer.get_line(line_idx);
+                let col_start = if row == p1.1 { p1.0 } else { 0 };
+                let col_end = if row == p2.1 { (p2.0 + 1).min(line.len()) } else { line.len() };
+                if col_start < col_end && col_start < line.len() {
+                    res.extend_from_slice(&line[col_start..col_end]);
+                }
+            }
+        }
+        res
+    }
+}
+
+pub struct Tab {
+    pub id: u32,
+    pub title: String,
+    pub panes: HashMap<u32, Pane>,
+    pub active_pane_id: u32,
+    pub bsp_arena: BspArena,
+    pub zoomed_pane: Option<u32>,
+}
+
+impl Tab {
+    pub fn new(id: u32, title: String) -> Self {
+        Self {
+            id,
+            title,
+            panes: HashMap::new(),
+            active_pane_id: 0,
+            bsp_arena: BspArena::empty(),
+            zoomed_pane: None,
+        }
+    }
+
+    pub fn sync_viewports(&mut self) {
+        for (pane_id, rect) in self.bsp_arena.collect_leaf_rects() {
+            if let Some(pane) = self.panes.get_mut(&pane_id) {
+                pane.viewport.x = rect.x;
+                pane.viewport.y = rect.y;
+                pane.viewport.width = rect.width;
+                pane.viewport.height = rect.height;
+                pane.viewport.damage.mark_all(rect.height as usize);
+            }
+        }
+    }
+
+    pub fn apply_layout_and_notify_children(&mut self) {
+        self.sync_viewports();
+        let is_single = self.panes.len() <= 1 || self.zoomed_pane.is_some();
+        for pane in self.panes.values_mut() {
+            let (cw, ch) = pane.content_size(is_single);
+            pane.grid.resize(cw as usize, ch as usize);
+            pane.viewport.damage.mark_all(ch as usize);
+            let child_ws = nix::pty::Winsize {
+                ws_row: ch,
+                ws_col: cw,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            };
+            unsafe {
+                let _ = tiocswinsz(pane.pty_master.as_raw_fd(), &child_ws);
+            }
+        }
+    }
+}
+
+pub struct Session {
+    pub tabs: Vec<Tab>,
+    pub active_tab_idx: usize,
+    pub screen_cols: u16,
+    pub screen_rows: u16,
+    pub next_pane_id: u32,
+    pub needs_render: bool,
+    pub compositor: Compositor,
+    pub physical_cursor: PhysicalCursor,
+    pub pen: Pen,
+    pub frame_buffer: FrameBuffer,
+    pub host_stdout: HostStdout,
+    pub loop_handle: LoopHandle<'static, Session>,
+    pub bytes_ingested: usize,
+    pub tab_bar: TabBar,
+    pub sock_path: String,
+    pub should_exit: bool,
+    pub clipboard_buffer: String,
+    pub tab_renaming: Option<String>,
+}
+
+impl Session {
+    pub fn new(
+        loop_handle: LoopHandle<'static, Session>,
+        stdout_fd: OwnedFd,
+        cols: u16,
+        rows: u16,
+        sock_path: String,
+    ) -> Self {
+        let compositor = Compositor::new(cols as usize, rows as usize);
+        Self {
+            tabs: vec![Tab::new(1, "#1".to_string())],
+            active_tab_idx: 0,
+            screen_cols: cols,
+            screen_rows: rows,
+            next_pane_id: 1,
+            needs_render: true,
+            compositor,
+            physical_cursor: PhysicalCursor::UNKNOWN,
+            pen: Pen::DEFAULT,
+            frame_buffer: FrameBuffer::with_capacity(65536),
+            host_stdout: HostStdout::new(stdout_fd),
+            loop_handle,
+            bytes_ingested: 0,
+            tab_bar: TabBar::new(TabBarPosition::Bottom),
+            sock_path,
+            should_exit: false,
+            clipboard_buffer: String::new(),
+            tab_renaming: None,
+        }
+    }
+
+    pub fn create_new_tab(&mut self, title: Option<&str>) -> io::Result<u32> {
+        let tab_idx = self.tabs.len();
+        let new_tab_id = (tab_idx + 1) as u32;
+        let default_title = format!("#{}", new_tab_id);
+        let tab_title = title.unwrap_or(&default_title).to_string();
+        let mut tab = Tab::new(new_tab_id, tab_title);
+
+        let cols = self.screen_cols;
+        let rows = self.screen_rows.saturating_sub(1); // 1 line for tabbar
+        let base_y = if self.tab_bar.position == TabBarPosition::Top { 1 } else { 0 };
+
+        if !self.sock_path.is_empty() {
+            let pty_pair = crate::pty::open_nonblocking_pty(cols, rows)?;
+            let pane_id = self.next_pane_id;
+            self.next_pane_id += 1;
+
+            let _ = crate::pty::spawn_login_shell(pty_pair.slave, &self.sock_path, pane_id, new_tab_id)?;
+            let viewport = Viewport::new(0, base_y, cols, rows);
+            let rect = Rect::new(0, base_y, cols, rows);
+            let raw_fd = pty_pair.master.as_raw_fd();
+            let mut pane = Pane::new(pane_id, pty_pair.master, viewport, 2000)?;
+
+            let source = Generic::new(
+                unsafe { BorrowedFd::borrow_raw(raw_fd) },
+                Interest::READ,
+                Mode::Level,
+            );
+
+            let token = self
+                .loop_handle
+                .insert_source(source, move |_readiness, _fd, session| {
+                    session.handle_pty_read(pane_id);
+                    Ok(PostAction::Continue)
+                })
+                .map_err(|_e| io::Error::new(io::ErrorKind::Other, "Failed to register PTY with calloop"))?;
+
+            pane.token = Some(token);
+            tab.bsp_arena = BspArena::new(pane_id, rect);
+            tab.panes.insert(pane_id, pane);
+            tab.active_pane_id = pane_id;
+        }
+
+        self.tabs.push(tab);
+        self.switch_to_tab(tab_idx);
+
+        crate::log!("Created new tab id {} (idx {})", new_tab_id, tab_idx);
+        Ok(new_tab_id)
+    }
+
+    pub fn switch_to_tab(&mut self, idx: usize) {
+        if idx < self.tabs.len() {
+            self.active_tab_idx = idx;
+            // Clear entire composite front buffer so prior tab contents don't bleed through
+            for r in 0..self.screen_rows as usize {
+                let row = self.compositor.front_row_mut(r);
+                for cell in row.iter_mut() {
+                    *cell = TerminalCell::default();
+                }
+            }
+            let active_pane_id = self.tabs[idx].active_pane_id;
+            if let Some(pane) = self.tabs[idx].panes.get_mut(&active_pane_id) {
+                pane.viewport.damage.mark_all(pane.grid.height);
+            }
+            self.compositor.damage.mark_all(self.screen_rows as usize);
+            self.needs_render = true;
+            crate::log!("Switched to tab idx {} (id {})", idx, self.tabs[idx].id);
+        }
+    }
+
+    pub fn close_tab(&mut self, idx: usize) -> bool {
+        if self.tabs.len() <= 1 || idx >= self.tabs.len() {
+            return false;
+        }
+        let tab = self.tabs.remove(idx);
+        for (_, pane) in tab.panes {
+            if let Some(token) = pane.token {
+                let _ = self.loop_handle.remove(token);
+            }
+        }
+        let new_idx = if self.active_tab_idx >= self.tabs.len() {
+            self.tabs.len() - 1
+        } else {
+            self.active_tab_idx
+        };
+        self.switch_to_tab(new_idx);
+        crate::log!("Closed tab idx {}, new active tab idx {}", idx, new_idx);
+        true
+    }
+
+    pub fn handle_resize(&mut self, new_cols: u16, new_rows: u16) {
+        if new_cols == 0 || new_rows == 0 {
+            return;
+        }
+        self.screen_cols = new_cols;
+        self.screen_rows = new_rows;
+        self.compositor = Compositor::new(new_cols as usize, new_rows as usize);
+
+        let available_h = new_rows.saturating_sub(1); // 1 row reserved for Tab Bar
+        let base_y = if self.tab_bar.position == TabBarPosition::Top { 1 } else { 0 };
+
+        for tab in &mut self.tabs {
+            let total_panes = tab.panes.len();
+            if total_panes == 1 || tab.zoomed_pane.is_some() {
+                let active_id = tab.zoomed_pane.unwrap_or(tab.active_pane_id);
+                if let Some(pane) = tab.panes.get_mut(&active_id) {
+                    pane.viewport.x = 0;
+                    pane.viewport.y = base_y;
+                    pane.viewport.width = new_cols;
+                    pane.viewport.height = available_h;
+                    pane.grid.resize(new_cols as usize, available_h as usize);
+                    pane.viewport.damage.mark_all(available_h as usize);
+
+                    // Propagate TIOCSWINSZ to child PTY so child process receives SIGWINCH
+                    let child_ws = nix::pty::Winsize {
+                        ws_row: available_h,
+                        ws_col: new_cols,
+                        ws_xpixel: 0,
+                        ws_ypixel: 0,
+                    };
+                    unsafe {
+                        let _ = tiocswinsz(pane.pty_master.as_raw_fd(), &child_ws);
+                    }
+                }
+            } else if total_panes > 1 {
+                tab.apply_layout_and_notify_children();
+            }
+        }
+
+        self.compositor.damage.mark_all(new_rows as usize);
+        self.needs_render = true;
+    }
+
+    pub fn add_pane(&mut self, pty_master: OwnedFd, viewport: Viewport) -> io::Result<u32> {
+        let pane_id = self.next_pane_id;
+        self.next_pane_id += 1;
+
+        let rect = Rect::new(viewport.x, viewport.y, viewport.width, viewport.height);
+        let raw_fd = pty_master.as_raw_fd();
+        let mut pane = Pane::new(pane_id, pty_master, viewport, 2000)?;
+
+        let source = Generic::new(
+            unsafe { BorrowedFd::borrow_raw(raw_fd) },
+            Interest::READ,
+            Mode::Level,
+        );
+
+        let token = self
+            .loop_handle
+            .insert_source(source, move |_readiness, _fd, session| {
+                session.handle_pty_read(pane_id);
+                Ok(PostAction::Continue)
+            })
+            .map_err(|_e| io::Error::new(io::ErrorKind::Other, "Failed to register PTY with calloop"))?;
+
+        pane.token = Some(token);
+
+        let active_tab = &mut self.tabs[self.active_tab_idx];
+        if active_tab.bsp_arena.is_empty() {
+            active_tab.bsp_arena = BspArena::new(pane_id, rect);
+        }
+        active_tab.panes.insert(pane_id, pane);
+        active_tab.active_pane_id = pane_id;
+        if active_tab.panes.len() > 1 {
+            active_tab.apply_layout_and_notify_children();
+        }
+        self.needs_render = true;
+
+        Ok(pane_id)
+    }
+
+    pub fn close_pane(&mut self, pane_id: u32) -> Option<u32> {
+        let active_tab = &mut self.tabs[self.active_tab_idx];
+        if let Some(pane) = active_tab.panes.remove(&pane_id) {
+            if let Some(token) = pane.token {
+                let _ = self.loop_handle.remove(token);
+            }
+        }
+        let next_active = active_tab.bsp_arena.remove_pane(pane_id);
+        if let Some(next_id) = next_active {
+            active_tab.active_pane_id = next_id;
+        } else if let Some(&fallback_id) = active_tab.panes.keys().next() {
+            active_tab.active_pane_id = fallback_id;
+        } else {
+            active_tab.active_pane_id = 0;
+        }
+        active_tab.apply_layout_and_notify_children();
+        self.needs_render = true;
+        Some(active_tab.active_pane_id)
+    }
+
+    pub fn split_active_pane(&mut self, axis: SplitAxis, pty_master: OwnedFd) -> io::Result<u32> {
+        let active_tab = &mut self.tabs[self.active_tab_idx];
+        let target_pane_id = active_tab.active_pane_id;
+        let new_pane_id = self.next_pane_id;
+        self.next_pane_id += 1;
+
+        let (_r1, r2) = active_tab
+            .bsp_arena
+            .split_pane(target_pane_id, new_pane_id, axis, 0.5)
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+
+        let raw_fd = pty_master.as_raw_fd();
+        let viewport = Viewport::new(r2.x, r2.y, r2.width, r2.height);
+        let mut new_pane = Pane::new(new_pane_id, pty_master, viewport, 2000)?;
+
+        let source = Generic::new(
+            unsafe { BorrowedFd::borrow_raw(raw_fd) },
+            Interest::READ,
+            Mode::Level,
+        );
+
+        let token = self
+            .loop_handle
+            .insert_source(source, move |_readiness, _fd, session| {
+                session.handle_pty_read(new_pane_id);
+                Ok(PostAction::Continue)
+            })
+            .map_err(|_e| io::Error::new(io::ErrorKind::Other, "Failed to register PTY with calloop"))?;
+
+        new_pane.token = Some(token);
+
+        let active_tab = &mut self.tabs[self.active_tab_idx];
+        active_tab.panes.insert(new_pane_id, new_pane);
+        active_tab.active_pane_id = new_pane_id;
+        active_tab.apply_layout_and_notify_children();
+
+        self.needs_render = true;
+
+        Ok(new_pane_id)
+    }
+
+    pub fn toggle_zoom_active_pane(&mut self) {
+        let base_y = if self.tab_bar.position == TabBarPosition::Top { 1 } else { 0 };
+        let available_h = self.screen_rows.saturating_sub(1);
+        let active_cols = self.screen_cols;
+        let active_tab = &mut self.tabs[self.active_tab_idx];
+        if active_tab.panes.len() <= 1 {
+            return;
+        }
+
+        if let Some(_zoomed_id) = active_tab.zoomed_pane.take() {
+            // Unzoom: restore BSP layout
+            active_tab.apply_layout_and_notify_children();
+        } else {
+            // Zoom active pane
+            let active_id = active_tab.active_pane_id;
+            active_tab.zoomed_pane = Some(active_id);
+            if let Some(pane) = active_tab.panes.get_mut(&active_id) {
+                pane.viewport.x = 0;
+                pane.viewport.y = base_y;
+                pane.viewport.width = active_cols;
+                pane.viewport.height = available_h;
+                pane.grid.resize(active_cols as usize, available_h as usize);
+                pane.viewport.damage.mark_all(available_h as usize);
+                let child_ws = nix::pty::Winsize {
+                    ws_row: available_h,
+                    ws_col: active_cols,
+                    ws_xpixel: 0,
+                    ws_ypixel: 0,
+                };
+                unsafe {
+                    let _ = tiocswinsz(pane.pty_master.as_raw_fd(), &child_ws);
+                }
+            }
+        }
+        self.needs_render = true;
+    }
+
+    pub fn focus_pane_direction(&mut self, dir_x: i32, dir_y: i32) {
+        let active_tab = &mut self.tabs[self.active_tab_idx];
+        if active_tab.panes.len() <= 1 {
+            return;
+        }
+        let cur_id = active_tab.active_pane_id;
+        let (cur_x, cur_y) = match active_tab.panes.get(&cur_id) {
+            Some(p) => (
+                p.viewport.x as i32 + p.viewport.width as i32 / 2,
+                p.viewport.y as i32 + p.viewport.height as i32 / 2,
+            ),
+            None => return,
+        };
+
+        let mut best_id = None;
+        let mut min_dist = i32::MAX;
+
+        for (&pane_id, pane) in &active_tab.panes {
+            if pane_id == cur_id {
+                continue;
+            }
+            let px = pane.viewport.x as i32 + pane.viewport.width as i32 / 2;
+            let py = pane.viewport.y as i32 + pane.viewport.height as i32 / 2;
+
+            let dx = px - cur_x;
+            let dy = py - cur_y;
+
+            let matches = match (dir_x, dir_y) {
+                (-1, 0) => dx < 0,
+                (1, 0) => dx > 0,
+                (0, -1) => dy < 0,
+                (0, 1) => dy > 0,
+                _ => false,
+            };
+
+            if matches {
+                let dist = dx * dx + dy * dy;
+                if dist < min_dist {
+                    min_dist = dist;
+                    best_id = Some(pane_id);
+                }
+            }
+        }
+
+        if let Some(id) = best_id {
+            active_tab.active_pane_id = id;
+            self.needs_render = true;
+        }
+    }
+
+    pub fn close_pane_and_check_exit(&mut self, pane_id: u32) {
+        let mut tab_idx_opt = None;
+        for (i, tab) in self.tabs.iter().enumerate() {
+            if tab.panes.contains_key(&pane_id) {
+                tab_idx_opt = Some(i);
+                break;
+            }
+        }
+
+        if let Some(tab_idx) = tab_idx_opt {
+            let tab = &mut self.tabs[tab_idx];
+            if let Some(pane) = tab.panes.remove(&pane_id) {
+                if let Some(token) = pane.token {
+                    let _ = self.loop_handle.remove(token);
+                }
+            }
+            let next_active = tab.bsp_arena.remove_pane(pane_id);
+            if let Some(next_id) = next_active {
+                tab.active_pane_id = next_id;
+            } else if let Some(&fallback_id) = tab.panes.keys().next() {
+                tab.active_pane_id = fallback_id;
+            } else {
+                tab.active_pane_id = 0;
+            }
+            tab.apply_layout_and_notify_children();
+
+            if tab.panes.is_empty() {
+                if self.tabs.len() > 1 {
+                    self.close_tab(tab_idx);
+                } else {
+                    self.should_exit = true;
+                    crate::log!("Last pane exited in last tab, exiting smux");
+                }
+            } else {
+                self.compositor.damage.mark_all(self.screen_rows as usize);
+                self.needs_render = true;
+            }
+        }
+    }
+
+    pub fn handle_pty_read(&mut self, pane_id: u32) {
+        let mut read_buf = [0u8; 16384];
+        let mut closed = false;
+
+        for (tab_idx, tab) in self.tabs.iter_mut().enumerate() {
+            if let Some(pane) = tab.panes.get_mut(&pane_id) {
+                let mut any_read = false;
+                loop {
+                    match nix::unistd::read(&pane.pty_master, &mut read_buf) {
+                        Ok(n) if n > 0 => {
+                            any_read = true;
+                            self.bytes_ingested += n;
+                            let slice = &read_buf[..n];
+
+                            let mut dispatcher = VteDispatcher {
+                                grid: &mut pane.grid,
+                                scrollback: &mut pane.buffer,
+                                viewport: &mut pane.viewport,
+                                status_store: &mut pane.program_status,
+                            };
+
+                            pane.parser.advance(&mut dispatcher, slice);
+                        }
+                        Ok(_) => {
+                            closed = true;
+                            break;
+                        }
+                        Err(nix::errno::Errno::EAGAIN) => break,
+                        Err(nix::errno::Errno::EIO) => {
+                            closed = true;
+                            break;
+                        }
+                        Err(_) => {
+                            closed = true;
+                            break;
+                        }
+                    }
+                }
+                if any_read && tab_idx == self.active_tab_idx {
+                    self.needs_render = true;
+                }
+                break;
+            }
+        }
+
+        if closed {
+            crate::log!("PTY closed for pane_id {}", pane_id);
+            self.close_pane_and_check_exit(pane_id);
+        }
+    }
+
+    pub fn handle_mouse_event(&mut self, event: &MouseEvent) {
+        let col = event.col; // 1-based from SGR
+        let row = event.row; // 1-based from SGR
+
+        // 1. Tab Bar hit-testing
+        let tab_row_1based = self.tab_bar.row(self.screen_rows) + 1;
+        if row == tab_row_1based {
+            match event.kind {
+                MouseEventKind::Press(MouseButton::Left) => {
+                    let col_0 = col.saturating_sub(1);
+                    if let Some(action) = self.tab_bar.handle_click(col_0) {
+                        match action {
+                            TabBarAction::SelectTab(idx) => {
+                                self.switch_to_tab(idx);
+                            }
+                            TabBarAction::CloseTab(idx) => {
+                                self.close_tab(idx);
+                            }
+                            TabBarAction::NewTab => {
+                                let _ = self.create_new_tab(None);
+                            }
+                        }
+                    }
+                }
+                MouseEventKind::Press(MouseButton::WheelUp) => {
+                    if self.active_tab_idx > 0 {
+                        self.switch_to_tab(self.active_tab_idx - 1);
+                    }
+                }
+                MouseEventKind::Press(MouseButton::WheelDown) => {
+                    if self.active_tab_idx + 1 < self.tabs.len() {
+                        self.switch_to_tab(self.active_tab_idx + 1);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // 2. Pane hit-testing
+        let active_tab = &mut self.tabs[self.active_tab_idx];
+        let mut hit_pane_id = None;
+
+        for (&id, pane) in &active_tab.panes {
+            if col > pane.viewport.x
+                && col <= pane.viewport.x + pane.viewport.width
+                && row > pane.viewport.y
+                && row <= pane.viewport.y + pane.viewport.height
+            {
+                hit_pane_id = Some(id);
+                break;
+            }
+        }
+
+        let pane_id = match hit_pane_id {
+            Some(id) => id,
+            None => return,
+        };
+
+        if let MouseEventKind::Press(MouseButton::Left) = event.kind {
+            if active_tab.active_pane_id != pane_id {
+                active_tab.active_pane_id = pane_id;
+                self.needs_render = true;
+            }
+        }
+
+        let is_single = active_tab.panes.len() <= 1 || active_tab.zoomed_pane.is_some();
+        let pane = match active_tab.panes.get_mut(&pane_id) {
+            Some(p) => p,
+            None => return,
+        };
+
+        // 3. Child application virtualization vs Buffer scrolling
+        let (pane_cx, pane_cy) = pane.content_origin(is_single);
+        let (pane_cw, pane_ch) = pane.content_size(is_single);
+
+        if pane.grid.mouse_reporting {
+            if let Some(sgr_seq) = virtualize_mouse_for_pane(
+                event,
+                pane_cx,
+                pane_cy,
+                pane_cw,
+                pane_ch,
+            ) {
+                let _ = nix::unistd::write(&pane.pty_master, sgr_seq.as_bytes());
+            }
+            return;
+        }
+
+        // Child app without mouse: Buffer scrolling support
+        match event.kind {
+            MouseEventKind::Press(MouseButton::WheelUp) => {
+                if pane.grid.alternate_screen {
+                    let _ = nix::unistd::write(&pane.pty_master, b"\x1bOA\x1bOA\x1bOA");
+                } else {
+                    pane.scroll_up(5);
+                    self.needs_render = true;
+                }
+            }
+            MouseEventKind::Press(MouseButton::WheelDown) => {
+                if pane.grid.alternate_screen {
+                    let _ = nix::unistd::write(&pane.pty_master, b"\x1bOB\x1bOB\x1bOB");
+                } else {
+                    pane.scroll_down(5);
+                    self.needs_render = true;
+                }
+            }
+            MouseEventKind::Press(MouseButton::Left) => {
+                if pane.viewport.scroll_offset > 0 {
+                    let local_col = (col.saturating_sub(pane_cx)).saturating_sub(1) as usize;
+                    let local_row = (row.saturating_sub(pane_cy)).saturating_sub(1) as usize;
+                    if let Some(cm) = &mut pane.copy_mode {
+                        cm.cursor_col = local_col;
+                        cm.cursor_row = local_row;
+                        cm.start_selection();
+                        self.needs_render = true;
+                    }
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if let Some(cm) = &mut pane.copy_mode {
+                    let local_col = (col - pane.viewport.x).saturating_sub(1) as usize;
+                    let local_row = (row - pane.viewport.y).saturating_sub(1) as usize;
+                    cm.cursor_col = local_col;
+                    cm.cursor_row = local_row;
+                    if cm.selection_anchor.is_none() {
+                        cm.start_selection();
+                    }
+                    pane.viewport.damage.mark_all(pane.viewport.height as usize);
+                    self.needs_render = true;
+                }
+            }
+            MouseEventKind::Release(MouseButton::Left) => {
+                let selection = pane.copy_mode.as_ref().and_then(|cm| {
+                    cm.selection_anchor.map(|anchor| (anchor, (cm.cursor_col, cm.cursor_row)))
+                });
+                if let Some((anchor, target)) = selection {
+                    let selected_cells = pane.extract_selected_cells(anchor, target);
+                    if !selected_cells.is_empty() {
+                        let text = crate::copy_mode::extract_text_from_cells(&selected_cells);
+                        self.clipboard_buffer = text.clone();
+                        let osc52 = crate::clipboard::make_osc_52_wayland(&text);
+                        let _ = self.host_stdout.flush(&FrameBuffer::from_bytes(osc52.as_bytes()));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn render_frame(&mut self) -> io::Result<()> {
+        if !self.needs_render {
+            return Ok(());
+        }
+
+        let active_tab = &self.tabs[self.active_tab_idx];
+
+        // 1. Render Tab Bar (minimalist centered style)
+        let tabs_meta: Vec<(u32, &str)> = self.tabs.iter().map(|t| (t.id, t.title.as_str())).collect();
+        self.tab_bar.layout_tabs(&tabs_meta, self.active_tab_idx, self.screen_cols);
+
+        let tab_row = self.tab_bar.row(self.screen_rows) as usize;
+        let front_bar = self.compositor.front_row_mut(tab_row);
+        for cell in front_bar.iter_mut() {
+            *cell = TerminalCell::new(' ', 0xFFFFFFFF, 0x00000000);
+        }
+
+        // Draw session index on far left: "0"
+        if self.screen_cols > 0 {
+            front_bar[0] = TerminalCell::new('0', 0x888888FF, 0x00000000);
+        }
+
+        // Draw search prompt if active in copy mode
+        let search_prompt = active_tab
+            .panes
+            .get(&active_tab.active_pane_id)
+            .and_then(|p| p.copy_mode.as_ref())
+            .and_then(|cm| cm.search_input.as_ref().map(|s| format!("/{}", s)));
+
+        if let Some(prompt) = search_prompt {
+            for (i, ch) in prompt.chars().enumerate() {
+                if i < self.screen_cols as usize {
+                    front_bar[i] = TerminalCell::new(ch, 0xFFFF00FF, 0x00000000);
+                }
+            }
+        }
+
+        // Draw tab rename prompt if active
+        if let Some(ref input) = self.tab_renaming {
+            let prompt = format!("(rename-tab) {}_", input);
+            for (i, ch) in prompt.chars().enumerate() {
+                if i < self.screen_cols as usize {
+                    front_bar[i] = TerminalCell::new(ch, 0x50FA7BFF, 0x00000000);
+                }
+            }
+        }
+
+        // Blit tab items
+        for item in &self.tab_bar.items {
+            let is_active = item.tab_idx == self.active_tab_idx;
+            let mut curr = item.start_col as usize;
+
+            if is_active {
+                // Active bullet: "● "
+                if curr < self.screen_cols as usize {
+                    let mut bullet = TerminalCell::new('●', 0x8AE234FF, 0x00000000);
+                    bullet.attr = 1; // bold
+                    front_bar[curr] = bullet;
+                    curr += 1;
+                }
+                if curr < self.screen_cols as usize {
+                    front_bar[curr] = TerminalCell::new(' ', 0xFFFFFFFF, 0x00000000);
+                    curr += 1;
+                }
+                for ch in item.title.chars() {
+                    if curr < self.screen_cols as usize {
+                        let mut c = TerminalCell::new(ch, 0xFFFFFFFF, 0x00000000);
+                        c.attr = 1; // bold
+                        front_bar[curr] = c;
+                        curr += 1;
+                    }
+                }
+            } else {
+                for ch in item.title.chars() {
+                    if curr < self.screen_cols as usize {
+                        front_bar[curr] = TerminalCell::new(ch, 0x888888FF, 0x00000000);
+                        curr += 1;
+                    }
+                }
+            }
+        }
+        self.compositor.damage.mark_row(tab_row);
+
+        // 2. Composition for active panes
+        let is_single_pane = active_tab.panes.len() == 1 || active_tab.zoomed_pane.is_some();
+
+        for (&pane_id, pane) in &active_tab.panes {
+            if let Some(z_id) = active_tab.zoomed_pane {
+                if pane_id != z_id {
+                    continue;
+                }
+            }
+            let (inner_x, inner_y) = pane.content_origin(is_single_pane);
+            let (inner_w, inner_h) = pane.content_size(is_single_pane);
+
+            if !is_single_pane {
+                let is_active = pane_id == active_tab.active_pane_id;
+                self.compositor.draw_box_border(
+                    pane.viewport.x,
+                    pane.viewport.y,
+                    pane.viewport.width,
+                    pane.viewport.height,
+                    is_active,
+                );
+            }
+
+            let inner_x = inner_x as usize;
+            let inner_y = inner_y as usize;
+            let inner_w = inner_w as usize;
+            let inner_h = inner_h as usize;
+
+            let scroll_offset = pane.viewport.scroll_offset;
+
+            if scroll_offset == 0 {
+                // Live Screen from PaneGrid
+                for r in 0..inner_h.min(pane.grid.height) {
+                    let screen_r = inner_y + r;
+                    if screen_r >= self.screen_rows as usize {
+                        break;
+                    }
+                    let row = pane.grid.row_cells(r);
+                    let copy_len = row.len().min(inner_w);
+                    let src_cells = &row[..copy_len];
+                    let front_row = self.compositor.front_row_mut(screen_r);
+                    for (c, &cell) in src_cells.iter().enumerate() {
+                        if inner_x + c < self.screen_cols as usize {
+                            front_row[inner_x + c] = cell;
+                        }
+                    }
+                    // Clear remaining columns on this row to prevent ghost characters
+                    for c in (inner_x + copy_len)..(inner_x + inner_w).min(self.screen_cols as usize) {
+                        front_row[c] = TerminalCell::default();
+                    }
+                    self.compositor.damage.mark_row(screen_r);
+                }
+            } else {
+                let head = pane.buffer.head();
+                let start_line = head.saturating_sub(inner_h + scroll_offset);
+                for r in 0..inner_h {
+                    let screen_r = inner_y + r;
+                    if screen_r >= self.screen_rows as usize {
+                        break;
+                    }
+                    let line_idx = start_line + r;
+                    if line_idx < head {
+                        let line_cells = pane.buffer.get_line(line_idx);
+                        let front_row = self.compositor.front_row_mut(screen_r);
+                        let copy_len = line_cells.len().min(inner_w);
+                        for c in 0..copy_len {
+                            if inner_x + c < self.screen_cols as usize {
+                                front_row[inner_x + c] = line_cells[c];
+                            }
+                        }
+                        for c in (inner_x + copy_len)..(inner_x + inner_w).min(self.screen_cols as usize) {
+                            front_row[c] = TerminalCell::default();
+                        }
+                    }
+                    self.compositor.damage.mark_row(screen_r);
+                }
+            }
+        }
+
+        // 3. Differential scan and escape sequence emission
+        let mut scope = FrameScope::begin(
+            &mut self.frame_buffer,
+            &mut self.physical_cursor,
+            &mut self.pen,
+        );
+
+        diff_and_render_rows(
+            &self.compositor.front,
+            &mut self.compositor.back,
+            &self.compositor.damage,
+            self.screen_cols as usize,
+            &mut scope,
+        );
+
+        let (cursor_col, cursor_row, cursor_style) = {
+            let active_tab = &self.tabs[self.active_tab_idx];
+            if let Some(pane) = active_tab.panes.get(&active_tab.active_pane_id) {
+                let (base_x, base_y) = pane.content_origin(is_single_pane);
+                let (cw, ch) = pane.content_size(is_single_pane);
+                let max_c = cw.saturating_sub(1);
+                let max_r = ch.saturating_sub(1);
+
+                if pane.viewport.scroll_offset > 0 {
+                    let cc = pane.copy_mode.as_ref().map_or(0, |c| c.cursor_col as u16);
+                    let cr = pane.copy_mode.as_ref().map_or(0, |c| c.cursor_row as u16);
+                    (
+                        (base_x + cc.min(max_c)).min(self.screen_cols.saturating_sub(1)),
+                        (base_y + cr.min(max_r)).min(self.screen_rows.saturating_sub(1)),
+                        CursorStyle { shape: CursorShape::Block, deccsusr_blink: false, mode12_blink: false, visible: true },
+                    )
+                } else {
+                    (
+                        (base_x + (pane.grid.cursor_col as u16).min(max_c)).min(self.screen_cols.saturating_sub(1)),
+                        (base_y + (pane.grid.cursor_row as u16).min(max_r)).min(self.screen_rows.saturating_sub(1)),
+                        pane.grid.cursor_style,
+                    )
+                }
+            } else {
+                (0, 0, CursorStyle::DEFAULT)
+            }
+        };
+
+        scope.finish(cursor_col, cursor_row, cursor_style);
+        let _ = self.host_stdout.flush(&self.frame_buffer)?;
+
+        self.compositor.damage.clear();
+        self.needs_render = false;
+        Ok(())
+    }
+
+    /// Dispatch line-delimited control plane commands from the Unix domain socket API
+    pub fn dispatch_control_command(&mut self, cmd_line: &str) -> String {
+        let parts: Vec<&str> = cmd_line.trim().split_whitespace().collect();
+        if parts.is_empty() {
+            return r#"{"status":"error","message":"empty command"}"#.to_string();
+        }
+
+        match parts[0] {
+            "list-tabs" => {
+                let mut list = Vec::new();
+                for (idx, tab) in self.tabs.iter().enumerate() {
+                    list.push(format!(
+                        r#"{{"id":{},"title":"{}","active":{}}}"#,
+                        tab.id,
+                        tab.title,
+                        idx == self.active_tab_idx
+                    ));
+                }
+                format!(r#"{{"status":"ok","tabs":[{}]}}"#, list.join(","))
+            }
+            "new-tab" => {
+                let title = if parts.len() > 1 { Some(parts[1]) } else { None };
+                match self.create_new_tab(title) {
+                    Ok(new_id) => format!(r#"{{"status":"ok","tab_id":{}}}"#, new_id),
+                    Err(e) => format!(r#"{{"status":"error","message":"{}"}}"#, e),
+                }
+            }
+            "select-tab" => {
+                if parts.len() < 2 {
+                    return r#"{"status":"error","message":"missing tab_id"}"#.to_string();
+                }
+                if let Ok(target_id) = parts[1].parse::<u32>() {
+                    if let Some(pos) = self.tabs.iter().position(|t| t.id == target_id) {
+                        self.switch_to_tab(pos);
+                        return r#"{"status":"ok"}"#.to_string();
+                    }
+                }
+                r#"{"status":"error","message":"tab not found"}"#.to_string()
+            }
+            "close-tab" => {
+                if self.tabs.len() <= 1 {
+                    return r#"{"status":"error","message":"cannot close last tab"}"#.to_string();
+                }
+                let target_id = if parts.len() > 1 {
+                    parts[1].parse::<u32>().ok()
+                } else {
+                    Some(self.tabs[self.active_tab_idx].id)
+                };
+                if let Some(tid) = target_id {
+                    if let Some(pos) = self.tabs.iter().position(|t| t.id == tid) {
+                        self.close_tab(pos);
+                        return r#"{"status":"ok"}"#.to_string();
+                    }
+                }
+                r#"{"status":"error","message":"tab not found"}"#.to_string()
+            }
+            "list-panes" => {
+                let active_tab = &self.tabs[self.active_tab_idx];
+                let mut list = Vec::new();
+                for (id, pane) in &active_tab.panes {
+                    list.push(format!(
+                        r#"{{"id":{},"x":{},"y":{},"width":{},"height":{},"active":{},"bytes":{},"cursor_col":{},"cursor_row":{}}}"#,
+                        id,
+                        pane.viewport.x,
+                        pane.viewport.y,
+                        pane.viewport.width,
+                        pane.viewport.height,
+                        *id == active_tab.active_pane_id,
+                        self.bytes_ingested,
+                        pane.grid.cursor_col,
+                        pane.grid.cursor_row,
+                    ));
+                }
+                format!(r#"{{"status":"ok","panes":[{}]}}"#, list.join(","))
+            }
+            "split-pane" => {
+                let axis = if parts.get(1) == Some(&"-h") {
+                    SplitAxis::Horizontal
+                } else {
+                    SplitAxis::Vertical
+                };
+                let active_tab = &self.tabs[self.active_tab_idx];
+                let new_pane_id = self.next_pane_id;
+                let tab_id = active_tab.id;
+                let (w, h) = (self.screen_cols, self.screen_rows.saturating_sub(1));
+                let (split_w, split_h) = match axis {
+                    SplitAxis::Vertical => (w / 2, h),
+                    SplitAxis::Horizontal => (w, h / 2),
+                };
+                match crate::pty::open_nonblocking_pty(split_w, split_h) {
+                    Ok(pair) => {
+                        let _ = crate::pty::spawn_login_shell(pair.slave, &self.sock_path, new_pane_id, tab_id);
+                        match self.split_active_pane(axis, pair.master) {
+                            Ok(id) => format!(r#"{{"status":"ok","pane_id":{}}}"#, id),
+                            Err(e) => format!(r#"{{"status":"error","message":"{}"}}"#, e),
+                        }
+                    }
+                    Err(e) => format!(r#"{{"status":"error","message":"{}"}}"#, e),
+                }
+            }
+            "focus-pane" => {
+                if parts.len() < 2 {
+                    return r#"{"status":"error","message":"missing pane_id"}"#.to_string();
+                }
+                if let Ok(target_id) = parts[1].parse::<u32>() {
+                    let active_tab = &mut self.tabs[self.active_tab_idx];
+                    if active_tab.panes.contains_key(&target_id) {
+                        active_tab.active_pane_id = target_id;
+                        self.needs_render = true;
+                        return r#"{"status":"ok"}"#.to_string();
+                    }
+                }
+                r#"{"status":"error","message":"pane not found"}"#.to_string()
+            }
+            "close-pane" => {
+                let target_id = if parts.len() > 1 {
+                    parts[1].parse::<u32>().ok()
+                } else {
+                    let active_tab = &self.tabs[self.active_tab_idx];
+                    Some(active_tab.active_pane_id)
+                };
+                if let Some(pid) = target_id {
+                    self.close_pane_and_check_exit(pid);
+                    format!(r#"{{"status":"ok","closed_pane":{}}}"#, pid)
+                } else {
+                    r#"{"status":"error","message":"invalid pane_id"}"#.to_string()
+                }
+            }
+            "send-keys" => {
+                if parts.len() < 2 {
+                    return r#"{"status":"error","message":"missing keys"}"#.to_string();
+                }
+                let keys = parts[1..].join(" ");
+                let active_tab = &self.tabs[self.active_tab_idx];
+                if let Some(pane) = active_tab.panes.get(&active_tab.active_pane_id) {
+                    let _ = nix::unistd::write(&pane.pty_master, keys.as_bytes());
+                    let _ = nix::unistd::write(&pane.pty_master, b"\r");
+                    return r#"{"status":"ok"}"#.to_string();
+                }
+                r#"{"status":"error","message":"active pane not found"}"#.to_string()
+            }
+            _ => format!(r#"{{"status":"error","message":"unknown command: {}"}}"#, parts[0]),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use calloop::EventLoop;
+    use nix::unistd::pipe;
+
+    #[test]
+    fn test_mouse_wheel_buffer_scrolling() {
+        let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
+        let loop_handle = event_loop.handle();
+        let (stdout_r, stdout_w) = pipe().unwrap();
+        let _keep_stdout_alive = stdout_r;
+
+        let mut session = Session::new(loop_handle, stdout_w, 120, 40, String::new());
+
+        // Create PTY master pipe for testing
+        let (pty_r, pty_w) = pipe().unwrap();
+        let _keep_pty_alive = pty_r;
+
+        let viewport = Viewport::new(0, 1, 120, 39);
+        let pane_id = session.add_pane(pty_w, viewport).unwrap();
+
+        // Populate pane buffer with 50 lines of history
+        {
+            let active_tab = &mut session.tabs[session.active_tab_idx];
+            let pane = active_tab.panes.get_mut(&pane_id).unwrap();
+            for i in 0..50 {
+                let mut line = vec![TerminalCell::default(); 120];
+                line[0].codepoint = b'A' as u32 + (i % 26) as u32;
+                pane.buffer.append_line(&line);
+            }
+            assert_eq!(pane.viewport.scroll_offset, 0);
+            assert!(pane.copy_mode.is_none());
+        }
+
+        // 1. Mouse Wheel Up at col=20, row=10 (inside pane)
+        let wheel_up = MouseEvent {
+            kind: MouseEventKind::Press(MouseButton::WheelUp),
+            col: 20,
+            row: 10,
+        };
+        session.handle_mouse_event(&wheel_up);
+
+        {
+            let active_tab = &session.tabs[session.active_tab_idx];
+            let pane = active_tab.panes.get(&pane_id).unwrap();
+            assert_eq!(pane.viewport.scroll_offset, 5);
+            assert!(pane.copy_mode.is_some());
+        }
+
+        // 2. Mouse Wheel Up again
+        session.handle_mouse_event(&wheel_up);
+        {
+            let active_tab = &session.tabs[session.active_tab_idx];
+            let pane = active_tab.panes.get(&pane_id).unwrap();
+            assert_eq!(pane.viewport.scroll_offset, 10);
+        }
+
+        // 3. Mouse Wheel Down at col=20, row=10
+        let wheel_down = MouseEvent {
+            kind: MouseEventKind::Press(MouseButton::WheelDown),
+            col: 20,
+            row: 10,
+        };
+        session.handle_mouse_event(&wheel_down);
+        {
+            let active_tab = &session.tabs[session.active_tab_idx];
+            let pane = active_tab.panes.get(&pane_id).unwrap();
+            assert_eq!(pane.viewport.scroll_offset, 5);
+        }
+
+        // 4. Mouse Wheel Down back to 0 -> returns to live view and exits copy mode
+        session.handle_mouse_event(&wheel_down);
+        {
+            let active_tab = &session.tabs[session.active_tab_idx];
+            let pane = active_tab.panes.get(&pane_id).unwrap();
+            assert_eq!(pane.viewport.scroll_offset, 0);
+            assert!(pane.copy_mode.is_none());
+        }
+    }
+
+    #[test]
+    fn test_mouse_tabbar_interaction() {
+        let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
+        let loop_handle = event_loop.handle();
+        let (stdout_r, stdout_w) = pipe().unwrap();
+        let _keep_stdout_alive = stdout_r;
+
+        let mut session = Session::new(loop_handle, stdout_w, 120, 40, String::new());
+        let _ = session.dispatch_control_command("new-tab Second");
+        assert_eq!(session.tabs.len(), 2);
+        assert_eq!(session.active_tab_idx, 1); // new-tab activates the new tab
+
+        // WheelUp on Tab Bar row switches back to previous tab (Tab 0)
+        let tab_row_1based = session.tab_bar.row(session.screen_rows) + 1;
+        let wheel_up_tab = MouseEvent {
+            kind: MouseEventKind::Press(MouseButton::WheelUp),
+            col: 10,
+            row: tab_row_1based,
+        };
+        session.handle_mouse_event(&wheel_up_tab);
+        assert_eq!(session.active_tab_idx, 0);
+
+        // WheelDown on Tab Bar row switches to next tab (Tab 1)
+        let wheel_down_tab = MouseEvent {
+            kind: MouseEventKind::Press(MouseButton::WheelDown),
+            col: 10,
+            row: tab_row_1based,
+        };
+        session.handle_mouse_event(&wheel_down_tab);
+        assert_eq!(session.active_tab_idx, 1);
+    }
+
+    #[test]
+    fn test_session_resize_propagation() {
+        let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
+        let loop_handle = event_loop.handle();
+        let (stdout_r, stdout_w) = pipe().unwrap();
+        let _keep_stdout_alive = stdout_r;
+
+        let mut session = Session::new(loop_handle, stdout_w, 80, 24, String::new());
+        let (pty_r, pty_w) = pipe().unwrap();
+        let _keep_pty_alive = pty_r;
+
+        let viewport = Viewport::new(0, 1, 80, 23);
+        let pane_id = session.add_pane(pty_w, viewport).unwrap();
+
+        // Host window resized to 140x50
+        session.handle_resize(140, 50);
+
+        assert_eq!(session.screen_cols, 140);
+        assert_eq!(session.screen_rows, 50);
+
+        let active_tab = &session.tabs[session.active_tab_idx];
+        let pane = active_tab.panes.get(&pane_id).unwrap();
+        assert_eq!(pane.viewport.width, 140);
+        assert_eq!(pane.viewport.height, 49); // 50 - 1 (tab bar)
+    }
+
+}

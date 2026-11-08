@@ -1,0 +1,98 @@
+/// 256-bit hardware-accelerated DamageTracker.
+/// Tracks damaged terminal rows using four 64-bit bitmasks with single-cycle `ctz` iteration.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DamageTracker {
+    pub mask: [u64; 4],
+}
+
+impl DamageTracker {
+    pub const fn new() -> Self {
+        Self { mask: [0; 4] }
+    }
+
+    #[inline(always)]
+    pub fn mark_row(&mut self, row: usize) {
+        if row < 256 {
+            let idx = row / 64;
+            let bit = 1u64 << (row % 64);
+            self.mask[idx] |= bit;
+        }
+    }
+
+    pub fn mark_all(&mut self, rows: usize) {
+        let capped = rows.min(256);
+        for row in 0..capped {
+            self.mark_row(row);
+        }
+    }
+
+    #[inline(always)]
+    pub fn clear(&mut self) {
+        self.mask = [0; 4];
+    }
+
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        (self.mask[0] | self.mask[1] | self.mask[2] | self.mask[3]) == 0
+    }
+
+    pub fn iter(&self) -> DamageRowIter {
+        DamageRowIter {
+            mask: self.mask,
+            chunk_idx: 0,
+        }
+    }
+
+    pub fn iter_rows(&self) -> DamageRowIter {
+        self.iter()
+    }
+}
+
+pub struct DamageRowIter {
+    mask: [u64; 4],
+    chunk_idx: usize,
+}
+
+impl Iterator for DamageRowIter {
+    type Item = usize;
+
+    #[inline(always)]
+    fn next(&mut self) -> Option<Self::Item> {
+        while self.chunk_idx < 4 {
+            let val = self.mask[self.chunk_idx];
+            if val != 0 {
+                let tz = val.trailing_zeros() as usize;
+                let row = self.chunk_idx * 64 + tz;
+                // Clear the lowest set bit in single cycle: val & (val - 1)
+                self.mask[self.chunk_idx] &= val - 1;
+                return Some(row);
+            }
+            self.chunk_idx += 1;
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_damage_tracker_ctz() {
+        let mut tracker = DamageTracker::new();
+        assert!(tracker.is_empty());
+
+        tracker.mark_row(0);
+        tracker.mark_row(63);
+        tracker.mark_row(64);
+        tracker.mark_row(127);
+        tracker.mark_row(255);
+
+        assert!(!tracker.is_empty());
+        let rows: Vec<usize> = tracker.iter().collect();
+        assert_eq!(rows, vec![0, 63, 64, 127, 255]);
+
+        tracker.clear();
+        assert!(tracker.is_empty());
+    }
+}

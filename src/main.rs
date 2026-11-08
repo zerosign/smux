@@ -1,0 +1,675 @@
+pub mod cell;
+pub mod damage;
+pub mod ring;
+pub mod bsp;
+pub mod cursor;
+pub mod pen;
+pub mod simd;
+pub mod sink;
+pub mod compositor;
+pub mod tabbar;
+pub mod clipboard;
+pub mod copy_mode;
+pub mod osc_7501;
+pub mod keybindings;
+pub mod mouse;
+pub mod vte_handler;
+pub mod pty;
+pub mod session;
+pub mod ipc;
+pub mod log;
+
+use std::io::{self, BufRead, BufReader, Write};
+use std::os::fd::{AsRawFd, BorrowedFd};
+
+use calloop::generic::Generic;
+use calloop::signals::{Signal, Signals};
+use calloop::{EventLoop, Interest, Mode, PostAction};
+
+use crate::bsp::SplitAxis;
+use crate::compositor::Viewport;
+use crate::ipc::{create_ipc_listener, run_client_command};
+use crate::keybindings::{Action, InputEvent, KeyState, TmuxKeybindingEngine};
+use crate::mouse::parse_sgr_mouse;
+use crate::pty::{open_nonblocking_pty, spawn_login_shell, TerminalGuard};
+use crate::session::Session;
+use crate::tabbar::TabBarPosition;
+
+nix::ioctl_read_bad!(tiocgwinsz, nix::libc::TIOCGWINSZ, nix::pty::Winsize);
+
+#[inline]
+pub fn adjust_input_for_cursor_mode<'a>(bytes: &'a [u8], cursor_key_mode: bool) -> std::borrow::Cow<'a, [u8]> {
+    if !cursor_key_mode {
+        return std::borrow::Cow::Borrowed(bytes);
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    let mut modified = false;
+    while i < bytes.len() {
+        if i + 2 < bytes.len() && bytes[i] == 0x1b && bytes[i + 1] == b'[' {
+            match bytes[i + 2] {
+                b'A' | b'B' | b'C' | b'D' | b'H' | b'F' => {
+                    out.push(0x1b);
+                    out.push(b'O');
+                    out.push(bytes[i + 2]);
+                    i += 3;
+                    modified = true;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    if modified {
+        std::borrow::Cow::Owned(out)
+    } else {
+        std::borrow::Cow::Borrowed(bytes)
+    }
+}
+
+fn print_help() {
+    println!(
+        r#"smux - Ultra-fast, lightweight Linux terminal multiplexer
+
+USAGE:
+    smux [COMMAND]
+
+COMMANDS:
+    (no command)            Launch smux multiplexer session
+    list-tabs               List all tabs
+    new-tab [TITLE]         Create a new tab
+    select-tab <ID>         Switch to tab
+    close-tab [ID]          Close tab
+    list-panes              List all panes in active tab
+    split-pane [-v|-h]      Split active pane vertically or horizontally
+    focus-pane <ID>         Focus pane
+    close-pane [ID]         Close pane
+    send-keys <KEYS>        Send raw keys to active pane
+
+KEYBINDINGS:
+    Ctrl+B %                Split pane vertically
+    Ctrl+B "                Split pane horizontally
+    Ctrl+B c                Create new tab
+    Ctrl+B n / p            Next / Previous tab
+    Ctrl+B o / Arrows       Switch active pane focus
+    Ctrl+B x                Close active pane
+    Ctrl+B [                Enter scrollback / copy mode (Esc or q to exit)
+    Mouse Wheel             Scroll buffer history / switch tabs (Row 1)
+    Mouse Left Drag         Select text in buffer
+    Mouse Left Release      Copy selection to Wayland clipboard (OSC 52)
+"#
+    );
+}
+
+fn main() -> io::Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+
+    if !args.is_empty() {
+        if args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
+            print_help();
+            return Ok(());
+        }
+
+        if let Err(e) = run_client_command(&args) {
+            eprintln!("smux client error: {}", e);
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
+    // 2. Multiplexer Host Mode
+    println!("Launching smux...");
+
+    let stdout_raw = std::io::stdout().as_raw_fd();
+    let stdout_fd = nix::unistd::dup(unsafe { BorrowedFd::borrow_raw(stdout_raw) })
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+    let mut ws = nix::pty::Winsize {
+        ws_row: 0,
+        ws_col: 0,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    unsafe {
+        let _ = tiocgwinsz(stdout_raw, &mut ws);
+    }
+    let cols = if ws.ws_col > 0 { ws.ws_col } else { 120 };
+    let rows = if ws.ws_row > 0 { ws.ws_row } else { 40 };
+
+    // Setup EventLoop
+    let mut event_loop: EventLoop<Session> = EventLoop::try_new()
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+    let loop_handle = event_loop.handle();
+
+    // Bind Unix Domain Socket for Control Plane API
+    let (ipc_listener, sock_path) = create_ipc_listener()?;
+    let ipc_raw_fd = ipc_listener.as_raw_fd();
+
+    // Initialize Root Session
+    let mut session = Session::new(
+        loop_handle.clone(),
+        stdout_fd,
+        cols,
+        rows,
+        sock_path.to_string_lossy().to_string(),
+    );
+
+    crate::log!("smux launched: size={}x{}, sock={}", cols, rows, sock_path.display());
+
+    // Initial Login Shell
+    let pty_pair = open_nonblocking_pty(cols, rows.saturating_sub(1))?;
+    let _child_pid = spawn_login_shell(pty_pair.slave, &sock_path.to_string_lossy(), 1, 1)?;
+    let base_y = if session.tab_bar.position == TabBarPosition::Top { 1 } else { 0 };
+    let viewport = Viewport::new(0, base_y, cols, rows.saturating_sub(1));
+    session.add_pane(pty_pair.master, viewport)?;
+
+    // Register Host Stdin with calloop
+    let stdin_fd = std::io::stdin().as_raw_fd();
+    let stdin_source = Generic::new(
+        unsafe { BorrowedFd::borrow_raw(stdin_fd) },
+        Interest::READ,
+        Mode::Level,
+    );
+    let mut key_engine = TmuxKeybindingEngine::default_tmux();
+
+    loop_handle
+        .insert_source(stdin_source, move |_readiness, fd, session| {
+            let mut buf = [0u8; 1024];
+            let n = match nix::unistd::read(fd, &mut buf) {
+                Ok(n) if n > 0 => n,
+                _ => return Ok(PostAction::Continue),
+            };
+
+            crate::log!("stdin read {} bytes: {:?}", n, &buf[..n]);
+
+            let bytes = &buf[..n];
+
+            // Check if mouse event
+            if bytes.starts_with(b"\x1b[<") {
+                if let Some((mouse_evt, _)) = parse_sgr_mouse(bytes) {
+                    session.handle_mouse_event(&mouse_evt);
+                }
+                return Ok(PostAction::Continue);
+            }
+
+            // Check if tab renaming prompt is active
+            if session.tab_renaming.is_some() {
+                match bytes {
+                    b"\r" | b"\n" => {
+                        let new_title = session.tab_renaming.take().unwrap_or_default();
+                        if !new_title.is_empty() {
+                            session.tabs[session.active_tab_idx].title = new_title;
+                        }
+                        session.needs_render = true;
+                        return Ok(PostAction::Continue);
+                    }
+                    b"\x1b" => {
+                        session.tab_renaming = None;
+                        session.needs_render = true;
+                        return Ok(PostAction::Continue);
+                    }
+                    b"\x08" | b"\x7f" => {
+                        if let Some(ref mut input) = session.tab_renaming {
+                            input.pop();
+                        }
+                        session.needs_render = true;
+                        return Ok(PostAction::Continue);
+                    }
+                    _ => {
+                        if let Ok(s) = std::str::from_utf8(bytes) {
+                            if let Some(ref mut input) = session.tab_renaming {
+                                input.push_str(s);
+                            }
+                            session.needs_render = true;
+                            return Ok(PostAction::Continue);
+                        }
+                    }
+                }
+            }
+
+            // Check if active pane is in scrollback mode
+            let is_scrolled = {
+                let active_tab = &session.tabs[session.active_tab_idx];
+                active_tab
+                    .panes
+                    .get(&active_tab.active_pane_id)
+                    .map_or(false, |p| p.viewport.scroll_offset > 0)
+            };
+
+            // Fast path (tmux/zellij style):
+            // When not in scrollback mode, key engine is in normal state, and input does not contain
+            // prefix byte (0x02 = Ctrl+B), write the entire chunk atomically to the PTY master.
+            // This preserves multi-byte ANSI sequences (Arrow keys, F-keys) for interactive apps like nvtop.
+            if !is_scrolled && key_engine.state == KeyState::Normal && !bytes.contains(&key_engine.prefix_byte) {
+                let active_tab = &session.tabs[session.active_tab_idx];
+                if let Some(pane) = active_tab.panes.get(&active_tab.active_pane_id) {
+                    let adjusted = adjust_input_for_cursor_mode(bytes, pane.grid.cursor_key_mode);
+                    let _ = nix::unistd::write(&pane.pty_master, &adjusted);
+                }
+                return Ok(PostAction::Continue);
+            }
+
+            if is_scrolled {
+                let active_tab = &mut session.tabs[session.active_tab_idx];
+                if let Some(pane) = active_tab.panes.get_mut(&active_tab.active_pane_id) {
+                    // Check if search prompt is active in copy mode
+                    let is_searching = pane.copy_mode.as_ref().map_or(false, |cm| cm.search_input.is_some());
+                    if is_searching {
+                        if let Some(cm) = &mut pane.copy_mode {
+                            match bytes {
+                                b"\r" | b"\n" => {
+                                    let query = cm.search_input.take().unwrap_or_default();
+                                    if !query.is_empty() {
+                                        let head = pane.buffer.head();
+                                        let cur_start = head.saturating_sub(pane.viewport.height as usize + pane.viewport.scroll_offset);
+                                        if let Some(line) = crate::copy_mode::CopyModeState::find_match_backward(&pane.buffer, &query, cur_start) {
+                                            let max_scroll = head.saturating_sub(pane.viewport.height as usize);
+                                            let new_offset = head.saturating_sub(line + pane.viewport.height as usize).min(max_scroll);
+                                            pane.viewport.scroll_offset = new_offset;
+                                            cm.scroll_offset = new_offset;
+                                            pane.viewport.damage.mark_all(pane.viewport.height as usize);
+                                        }
+                                        cm.search_query = Some(query);
+                                    }
+                                    session.needs_render = true;
+                                    return Ok(PostAction::Continue);
+                                }
+                                b"\x1b" => {
+                                    cm.search_input = None;
+                                    session.needs_render = true;
+                                    return Ok(PostAction::Continue);
+                                }
+                                b"\x08" | b"\x7f" => {
+                                    if let Some(ref mut input) = cm.search_input {
+                                        input.pop();
+                                    }
+                                    session.needs_render = true;
+                                    return Ok(PostAction::Continue);
+                                }
+                                _ => {
+                                    if let Ok(s) = std::str::from_utf8(bytes) {
+                                        if let Some(ref mut input) = cm.search_input {
+                                            input.push_str(s);
+                                        }
+                                        session.needs_render = true;
+                                        return Ok(PostAction::Continue);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Multi-byte navigation in copy mode
+                    match bytes {
+                        b"\x1b[A" => { pane.scroll_up(1); session.needs_render = true; return Ok(PostAction::Continue); }
+                        b"\x1b[B" => { pane.scroll_down(1); session.needs_render = true; return Ok(PostAction::Continue); }
+                        b"\x1b[5~" => { pane.scroll_up((pane.viewport.height as usize / 2).max(1)); session.needs_render = true; return Ok(PostAction::Continue); }
+                        b"\x1b[6~" => { pane.scroll_down((pane.viewport.height as usize / 2).max(1)); session.needs_render = true; return Ok(PostAction::Continue); }
+                        _ => {}
+                    }
+
+                    // Single key navigation in copy mode
+                    for &byte in bytes {
+                        match byte {
+                            b'q' | 0x1b => {
+                                pane.exit_scrollback();
+                                session.needs_render = true;
+                                return Ok(PostAction::Continue);
+                            }
+                            b'k' => {
+                                pane.scroll_up(1);
+                                session.needs_render = true;
+                            }
+                            b'j' => {
+                                pane.scroll_down(1);
+                                session.needs_render = true;
+                            }
+                            0x15 | b'u' => { // Ctrl+U or u
+                                pane.scroll_up((pane.viewport.height as usize / 2).max(1));
+                                session.needs_render = true;
+                            }
+                            0x04 | b'd' => { // Ctrl+D or d
+                                pane.scroll_down((pane.viewport.height as usize / 2).max(1));
+                                session.needs_render = true;
+                            }
+                            b'g' => {
+                                pane.scroll_up(100000);
+                                session.needs_render = true;
+                            }
+                            b'G' => {
+                                pane.exit_scrollback();
+                                session.needs_render = true;
+                                return Ok(PostAction::Continue);
+                            }
+                            b'v' | b' ' => {
+                                if let Some(cm) = &mut pane.copy_mode {
+                                    if cm.selection_anchor.is_none() {
+                                        cm.start_selection();
+                                    } else {
+                                        cm.clear_selection();
+                                    }
+                                    session.needs_render = true;
+                                }
+                            }
+                            b'/' => {
+                                if let Some(cm) = &mut pane.copy_mode {
+                                    cm.search_input = Some(String::new());
+                                    session.needs_render = true;
+                                }
+                            }
+                            b'n' => {
+                                if let Some(cm) = &mut pane.copy_mode {
+                                    if let Some(query) = cm.search_query.clone() {
+                                        let head = pane.buffer.head();
+                                        let cur_start = head.saturating_sub(pane.viewport.height as usize + pane.viewport.scroll_offset);
+                                        if let Some(line) = crate::copy_mode::CopyModeState::find_match_backward(&pane.buffer, &query, cur_start) {
+                                            let max_scroll = head.saturating_sub(pane.viewport.height as usize);
+                                            let new_offset = head.saturating_sub(line + pane.viewport.height as usize).min(max_scroll);
+                                            pane.viewport.scroll_offset = new_offset;
+                                            cm.scroll_offset = new_offset;
+                                            pane.viewport.damage.mark_all(pane.viewport.height as usize);
+                                            session.needs_render = true;
+                                        }
+                                    }
+                                }
+                            }
+                            b'N' => {
+                                if let Some(cm) = &mut pane.copy_mode {
+                                    if let Some(query) = cm.search_query.clone() {
+                                        let head = pane.buffer.head();
+                                        let cur_start = head.saturating_sub(pane.viewport.height as usize + pane.viewport.scroll_offset);
+                                        if let Some(line) = crate::copy_mode::CopyModeState::find_match_forward(&pane.buffer, &query, cur_start) {
+                                            let max_scroll = head.saturating_sub(pane.viewport.height as usize);
+                                            let new_offset = head.saturating_sub(line + pane.viewport.height as usize).min(max_scroll);
+                                            pane.viewport.scroll_offset = new_offset;
+                                            cm.scroll_offset = new_offset;
+                                            pane.viewport.damage.mark_all(pane.viewport.height as usize);
+                                            session.needs_render = true;
+                                        }
+                                    }
+                                }
+                            }
+                            b'y' | b'\r' | b'\n' => {
+                                let selection = pane.copy_mode.as_ref().and_then(|cm| {
+                                    cm.selection_anchor.map(|anchor| (anchor, (cm.cursor_col, cm.cursor_row)))
+                                });
+                                if let Some((anchor, target)) = selection {
+                                    let selected_cells = pane.extract_selected_cells(anchor, target);
+                                    if !selected_cells.is_empty() {
+                                        let text = crate::copy_mode::extract_text_from_cells(&selected_cells);
+                                        session.clipboard_buffer = text.clone();
+                                        let osc52 = crate::clipboard::make_osc_52_wayland(&text);
+                                        let _ = session.host_stdout.flush(&crate::sink::FrameBuffer::from_bytes(osc52.as_bytes()));
+                                    }
+                                }
+                                pane.exit_scrollback();
+                                session.needs_render = true;
+                                return Ok(PostAction::Continue);
+                            }
+                            _ => {}
+                        }
+                    }
+                    return Ok(PostAction::Continue);
+                }
+            }
+
+            // Keystroke processing
+            let mut pass_buf: Vec<u8> = Vec::with_capacity(bytes.len());
+            for &byte in bytes {
+                if let Some(event) = key_engine.process_byte(byte) {
+                    match event {
+                        InputEvent::PassThrough(b) => {
+                            pass_buf.push(b);
+                        }
+                        InputEvent::Execute(action) => {
+                            // Flush any accumulated pass-through bytes before executing multiplexer action
+                            if !pass_buf.is_empty() {
+                                let active_tab = &session.tabs[session.active_tab_idx];
+                                if let Some(pane) = active_tab.panes.get(&active_tab.active_pane_id) {
+                                    let adjusted = adjust_input_for_cursor_mode(&pass_buf, pane.grid.cursor_key_mode);
+                                    let _ = nix::unistd::write(&pane.pty_master, &adjusted);
+                                }
+                                pass_buf.clear();
+                            }
+
+                            match action {
+                                Action::SplitVertical => {
+                                    if let Ok(pair) = open_nonblocking_pty(cols / 2, rows / 2) {
+                                        let active_tab = &session.tabs[session.active_tab_idx];
+                                        let new_id = session.next_pane_id;
+                                        let _ = spawn_login_shell(
+                                            pair.slave,
+                                            &sock_path.to_string_lossy(),
+                                            new_id,
+                                            active_tab.id,
+                                        );
+                                        let _ = session.split_active_pane(SplitAxis::Vertical, pair.master);
+                                    }
+                                }
+                                Action::SplitHorizontal => {
+                                    if let Ok(pair) = open_nonblocking_pty(cols, rows / 2) {
+                                        let active_tab = &session.tabs[session.active_tab_idx];
+                                        let new_id = session.next_pane_id;
+                                        let _ = spawn_login_shell(
+                                            pair.slave,
+                                            &sock_path.to_string_lossy(),
+                                            new_id,
+                                            active_tab.id,
+                                        );
+                                        let _ = session.split_active_pane(SplitAxis::Horizontal, pair.master);
+                                    }
+                                }
+                                Action::NewTab => {
+                                    let _ = session.create_new_tab(None);
+                                }
+                                Action::CloseTab => {
+                                    session.close_tab(session.active_tab_idx);
+                                }
+                                Action::NextTab => {
+                                    let next = (session.active_tab_idx + 1) % session.tabs.len();
+                                    session.switch_to_tab(next);
+                                }
+                                Action::PrevTab => {
+                                    let prev = if session.active_tab_idx == 0 {
+                                        session.tabs.len().saturating_sub(1)
+                                    } else {
+                                        session.active_tab_idx - 1
+                                    };
+                                    session.switch_to_tab(prev);
+                                }
+                                Action::ClosePane => {
+                                    let active_tab = &session.tabs[session.active_tab_idx];
+                                    let target = active_tab.active_pane_id;
+                                    session.close_pane_and_check_exit(target);
+                                }
+                                Action::Detach => {
+                                    session.should_exit = true;
+                                }
+                                Action::SelectTab(idx) => {
+                                    session.switch_to_tab(idx as usize);
+                                }
+                                Action::FocusNextPane => {
+                                    let active_tab = &mut session.tabs[session.active_tab_idx];
+                                    if active_tab.panes.len() > 1 {
+                                        let mut pane_ids: Vec<u32> = active_tab.panes.keys().copied().collect();
+                                        pane_ids.sort();
+                                        if let Some(pos) = pane_ids.iter().position(|&id| id == active_tab.active_pane_id) {
+                                            let next_pos = (pos + 1) % pane_ids.len();
+                                            active_tab.active_pane_id = pane_ids[next_pos];
+                                            session.needs_render = true;
+                                            crate::log!("Switched active pane focus to {}", active_tab.active_pane_id);
+                                        }
+                                    }
+                                }
+                                Action::FocusPaneLeft => {
+                                    session.focus_pane_direction(-1, 0);
+                                }
+                                Action::FocusPaneRight => {
+                                    session.focus_pane_direction(1, 0);
+                                }
+                                Action::FocusPaneUp => {
+                                    session.focus_pane_direction(0, -1);
+                                }
+                                Action::FocusPaneDown => {
+                                    session.focus_pane_direction(0, 1);
+                                }
+                                Action::EnterCopyMode => {
+                                    let active_tab = &mut session.tabs[session.active_tab_idx];
+                                    if let Some(pane) = active_tab.panes.get_mut(&active_tab.active_pane_id) {
+                                        pane.scroll_up(1);
+                                        session.needs_render = true;
+                                    }
+                                }
+                                Action::ToggleZoom => {
+                                    session.toggle_zoom_active_pane();
+                                }
+                                Action::PasteBuffer => {
+                                    if !session.clipboard_buffer.is_empty() {
+                                        let active_tab = &session.tabs[session.active_tab_idx];
+                                        if let Some(pane) = active_tab.panes.get(&active_tab.active_pane_id) {
+                                            let _ = nix::unistd::write(&pane.pty_master, session.clipboard_buffer.as_bytes());
+                                        }
+                                    }
+                                }
+                                Action::RenameTab => {
+                                    session.tab_renaming = Some(String::new());
+                                    session.needs_render = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !pass_buf.is_empty() {
+                let active_tab = &session.tabs[session.active_tab_idx];
+                if let Some(pane) = active_tab.panes.get(&active_tab.active_pane_id) {
+                    let adjusted = adjust_input_for_cursor_mode(&pass_buf, pane.grid.cursor_key_mode);
+                    let _ = nix::unistd::write(&pane.pty_master, &adjusted);
+                }
+            }
+            Ok(PostAction::Continue)
+        })
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+
+    // Register Unix Domain Socket Listener with calloop
+    let ipc_source = Generic::new(
+        unsafe { BorrowedFd::borrow_raw(ipc_raw_fd) },
+        Interest::READ,
+        Mode::Level,
+    );
+    loop_handle
+        .insert_source(ipc_source, move |_readiness, _fd, session| {
+            while let Ok((mut stream, _)) = ipc_listener.accept() {
+                let mut reader = BufReader::new(&stream);
+                let mut line = String::new();
+                if reader.read_line(&mut line).is_ok() {
+                    let response = session.dispatch_control_command(line.trim());
+                    let _ = stream.write_all(response.as_bytes());
+                    let _ = stream.write_all(b"\n");
+                }
+            }
+            Ok(PostAction::Continue)
+        })
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+
+    // Register SignalFd for SIGWINCH (window resize), SIGINT, SIGTERM
+    let signals = Signals::new(&[Signal::SIGWINCH, Signal::SIGINT, Signal::SIGTERM])?;
+    loop_handle
+        .insert_source(signals, move |event, _metadata, session| {
+            match event.signal() {
+                Signal::SIGWINCH => {
+                    let stdout_raw = std::io::stdout().as_raw_fd();
+                    let mut new_ws = nix::pty::Winsize {
+                        ws_row: 0,
+                        ws_col: 0,
+                        ws_xpixel: 0,
+                        ws_ypixel: 0,
+                    };
+                    unsafe {
+                        let _ = tiocgwinsz(stdout_raw, &mut new_ws);
+                    }
+                    if new_ws.ws_col > 0 && new_ws.ws_row > 0 {
+                        session.handle_resize(new_ws.ws_col, new_ws.ws_row);
+                    }
+                }
+                Signal::SIGINT | Signal::SIGTERM => {}
+                _ => {}
+            }
+        })
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+
+    // Enter Host Terminal Raw Mode (RAII Exit Guard)
+    let _guard = TerminalGuard::enter_raw_mode()?;
+
+    // Initial Render
+    session.render_frame()?;
+
+    // Run Event Loop
+    let mut last_render = std::time::Instant::now();
+    loop {
+        event_loop
+            .dispatch(Some(std::time::Duration::from_millis(8)), &mut session)
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+
+        if session.should_exit {
+            crate::log!("Session should_exit is true, exiting event loop");
+            break;
+        }
+
+        let is_syncing = session
+            .tabs
+            .get(session.active_tab_idx)
+            .and_then(|t| t.panes.get(&t.active_pane_id))
+            .map_or(false, |p| p.grid.sync_output);
+
+        if session.needs_render {
+            // Drain coalesced PTY packets to prevent rendering incomplete frame bursts
+            for _ in 0..16 {
+                let prev_bytes = session.bytes_ingested;
+                event_loop
+                    .dispatch(Some(std::time::Duration::ZERO), &mut session)
+                    .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+                if session.bytes_ingested == prev_bytes || session.should_exit {
+                    break;
+                }
+            }
+
+            let now = std::time::Instant::now();
+            let elapsed = now.duration_since(last_render);
+            if (!is_syncing && elapsed >= std::time::Duration::from_millis(8))
+                || elapsed >= std::time::Duration::from_millis(50)
+            {
+                session.render_frame()?;
+                last_render = now;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_adjust_input_for_cursor_mode() {
+        // Normal mode (cursor_key_mode = false) preserves input untouched
+        let raw = b"\x1b[A\x1b[B\x1b[C\x1b[D";
+        assert_eq!(adjust_input_for_cursor_mode(raw, false).as_ref(), raw);
+
+        // Application mode (cursor_key_mode = true) translates to SS3 codes
+        assert_eq!(adjust_input_for_cursor_mode(b"\x1b[A", true).as_ref(), b"\x1bOA");
+        assert_eq!(adjust_input_for_cursor_mode(b"\x1b[B", true).as_ref(), b"\x1bOB");
+        assert_eq!(adjust_input_for_cursor_mode(b"\x1b[C", true).as_ref(), b"\x1bOC");
+        assert_eq!(adjust_input_for_cursor_mode(b"\x1b[D", true).as_ref(), b"\x1bOD");
+        assert_eq!(adjust_input_for_cursor_mode(b"\x1b[H", true).as_ref(), b"\x1bOH");
+        assert_eq!(adjust_input_for_cursor_mode(b"\x1b[F", true).as_ref(), b"\x1bOF");
+
+        // Non-arrow input is preserved even when cursor_key_mode is true
+        let text = b"hello world\n";
+        assert_eq!(adjust_input_for_cursor_mode(text, true).as_ref(), text);
+    }
+}
