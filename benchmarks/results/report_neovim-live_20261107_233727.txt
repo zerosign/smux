@@ -1,0 +1,30 @@
+# Workload Benchmark Report: smux vs tmux
+**Workload**: neovim-live
+**Date**: 2026-11-07 23:37:27
+**Input Data Stream**: 0.06 MB (60,249 bytes)
+
+## 1. Summary Comparison Table
+
+| Metric | smux | tmux | Delta (smux vs tmux) | Winner |
+| :--- | :--- | :--- | :--- | :--- |
+| **Execution Time (s)** | **0.070 s** | 0.158 s | -55.8% | smux (0.09s) |
+| **Ingestion Throughput** | **0.82 MB/s** | 0.36 MB/s | +126.2% | smux (2.26x) |
+| **Terminal Output Rendered** | **54.9 KB** | 66.3 KB | -17.2% | smux (more efficient diff) |
+| **Peak Memory RSS** | **14.41 MB** | 14.48 MB | -0.5% | smux (0.07 MB saved) |
+| **Binary Footprint** | **718.7 KB** | 1697.6 KB | -57.7% | smux (2.4x smaller) |
+
+## 2. Linux `perf stat` Hardware Counters
+
+| Counter | smux | tmux | Analysis |
+| :--- | :--- | :--- | :--- |
+| **CPU Task Clock (ms)** | 39.05 ms | 137.05 ms | Total CPU execution time |
+| **CPU Cycles** | 65,018,451 | 209,107,714 | Hardware core cycles consumed |
+| **Instructions** | 135,519,598 | 443,936,357 | Instruction count executed |
+| **IPC (Instructions/Cycle)** | **2.08** | 2.12 | Execution pipeline efficiency |
+| **Context Switches** | **78** | 1,397 | Voluntary & involuntary switches |
+| **Page Faults** | **2,845** | 5,481 | Memory page allocations |
+| **Branch Miss Rate** | **1.23%** | 1.21% | Branch predictor accuracy |
+
+## 3. Architecture Comparison
+- **smux**: Single-process lock-free event loop (`calloop`), direct zero-copy virtual ring buffer (`memfd`), SIMD differential double-buffering.
+- **tmux**: Client-Server architecture with UNIX domain socket IPC hop, flat array pointer shifting (`memmove`), scalar terminal redrawing.
