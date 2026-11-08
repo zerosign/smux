@@ -17,6 +17,7 @@ pub mod mouse;
 pub mod vte_handler;
 pub mod pty;
 pub mod session;
+pub mod choose_tree;
 pub mod ipc;
 pub mod log;
 
@@ -192,6 +193,61 @@ fn main() -> io::Result<()> {
                     session.handle_mouse_event(&mouse_evt);
                 }
                 return Ok(PostAction::Continue);
+            }
+
+            // Check if choose-tree menu is open
+            if let Some(ref mut tree) = session.choose_tree {
+                match bytes {
+                    // Navigate Up: Up arrow or k / K
+                    b"\x1b[A" | b"k" | b"K" => {
+                        tree.move_up();
+                        session.needs_render = true;
+                        return Ok(PostAction::Continue);
+                    }
+                    // Navigate Down: Down arrow or j / J
+                    b"\x1b[B" | b"j" | b"J" => {
+                        tree.move_down();
+                        session.needs_render = true;
+                        return Ok(PostAction::Continue);
+                    }
+                    // Jump to top: g or Home
+                    b"g" | b"\x1b[H" => {
+                        tree.move_top();
+                        session.needs_render = true;
+                        return Ok(PostAction::Continue);
+                    }
+                    // Jump to bottom: G or End
+                    b"G" | b"\x1b[F" => {
+                        tree.move_bottom();
+                        session.needs_render = true;
+                        return Ok(PostAction::Continue);
+                    }
+                    // Select: Enter
+                    b"\r" | b"\n" => {
+                        if let Some(target) = tree.current_target() {
+                            session.apply_choose_tree_target(target);
+                        } else {
+                            session.close_choose_tree();
+                        }
+                        return Ok(PostAction::Continue);
+                    }
+                    // Exit without selection: Esc, q, Q, Ctrl+C
+                    b"\x1b" | b"q" | b"Q" | b"\x03" => {
+                        session.close_choose_tree();
+                        return Ok(PostAction::Continue);
+                    }
+                    // Quick numeric select: 0..=9
+                    [b'0'..=b'9'] => {
+                        let num = (bytes[0] - b'0') as usize;
+                        if let Some(target) = tree.target_for_tab(num) {
+                            session.apply_choose_tree_target(target);
+                        }
+                        return Ok(PostAction::Continue);
+                    }
+                    _ => {
+                        return Ok(PostAction::Continue);
+                    }
+                }
             }
 
             // Check if tab renaming prompt is active
@@ -542,6 +598,9 @@ fn main() -> io::Result<()> {
                                 Action::RenameTab => {
                                     session.tab_renaming = Some(String::new());
                                     session.needs_render = true;
+                                }
+                                Action::ChooseTree => {
+                                    session.open_choose_tree();
                                 }
                             }
                         }

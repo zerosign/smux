@@ -18,6 +18,7 @@ pub enum Action {
     PasteBuffer,
     RenameTab,
     Detach,
+    ChooseTree,
 }
 
 pub struct PrefixTable {
@@ -80,11 +81,13 @@ impl TmuxKeybindingEngine {
         table.bind('z', Action::ToggleZoom);
         table.bind(',', Action::RenameTab);
 
-        // Tabs
+        // Tabs & Tree
         table.bind('c', Action::NewTab);
         table.bind('&', Action::CloseTab);
         table.bind('n', Action::NextTab);
         table.bind('p', Action::PrevTab);
+        table.bind('w', Action::ChooseTree);
+        table.bind('W', Action::ChooseTree);
 
         // Copy-Mode
         table.bind('[', Action::EnterCopyMode);
@@ -152,6 +155,10 @@ mod tests {
         // Enter copy mode
         assert_eq!(engine.process_byte(0x02), None);
         assert_eq!(engine.process_byte(b'['), Some(InputEvent::Execute(Action::EnterCopyMode)));
+
+        // Choose Tree (Ctrl+B w)
+        assert_eq!(engine.process_byte(0x02), None);
+        assert_eq!(engine.process_byte(b'w'), Some(InputEvent::Execute(Action::ChooseTree)));
 
         // Double prefix sends literal 0x02
         assert_eq!(engine.process_byte(0x02), None);

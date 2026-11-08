@@ -7,6 +7,7 @@ use calloop::{Interest, LoopHandle, Mode, PostAction, RegistrationToken};
 
 use crate::bsp::{BspArena, Rect, SplitAxis};
 use crate::cell::TerminalCell;
+use crate::choose_tree::{get_pane_process_name, ChooseTreeEntry, ChooseTreeState, ChooseTreeTarget};
 use crate::compositor::{Compositor, Viewport};
 use crate::copy_mode::CopyModeState;
 use crate::cursor::{CursorShape, CursorStyle, PhysicalCursor};
@@ -198,6 +199,7 @@ pub struct Session {
     pub should_exit: bool,
     pub clipboard_buffer: String,
     pub tab_renaming: Option<String>,
+    pub choose_tree: Option<ChooseTreeState>,
 }
 
 impl Session {
@@ -228,6 +230,7 @@ impl Session {
             should_exit: false,
             clipboard_buffer: String::new(),
             tab_renaming: None,
+            choose_tree: None,
         }
     }
 
@@ -660,9 +663,121 @@ impl Session {
         }
     }
 
+    pub fn open_choose_tree(&mut self) {
+        let mut entries = Vec::new();
+        let mut selected_idx = 0;
+        let active_tab_idx = self.active_tab_idx;
+
+        for (tab_idx, tab) in self.tabs.iter().enumerate() {
+            let is_active_tab = tab_idx == active_tab_idx;
+            let pane_count = tab.panes.len();
+            let pane_str = if pane_count == 1 { "1 pane".to_string() } else { format!("{pane_count} panes") };
+            let tab_title = if tab.title.is_empty() {
+                format!("#{}", tab.id)
+            } else {
+                tab.title.clone()
+            };
+
+            let tab_entry_idx = entries.len();
+            if is_active_tab && tab.panes.is_empty() {
+                selected_idx = tab_entry_idx;
+            }
+
+            entries.push(ChooseTreeEntry {
+                target: ChooseTreeTarget::Tab { tab_idx },
+                title: format!("{}: \"{}\"", tab_idx, tab_title),
+                detail: format!("[{}]", pane_str),
+                is_active: is_active_tab,
+                depth: 0,
+            });
+
+            let mut pane_ids: Vec<u32> = tab.panes.keys().copied().collect();
+            pane_ids.sort();
+
+            for (p_idx, &p_id) in pane_ids.iter().enumerate() {
+                let pane = &tab.panes[&p_id];
+                let is_active_pane = is_active_tab && p_id == tab.active_pane_id;
+                if is_active_pane {
+                    selected_idx = entries.len();
+                }
+
+                let proc_name = get_pane_process_name(&pane.pty_master)
+                    .or_else(|| {
+                        pane.program_status
+                            .root
+                            .as_ref()
+                            .and_then(|r| r.app.clone().or_else(|| r.title.clone()))
+                    })
+                    .unwrap_or_else(|| "shell".to_string());
+
+                let is_last = p_idx + 1 == pane_ids.len();
+                let tree_char = if is_last { "└─" } else { "├─" };
+
+                entries.push(ChooseTreeEntry {
+                    target: ChooseTreeTarget::Pane { tab_idx, pane_id: p_id },
+                    title: format!("  {} Pane #{}: \"{}\"", tree_char, p_id, proc_name),
+                    detail: format!("[{}x{}]", pane.viewport.width, pane.viewport.height),
+                    is_active: is_active_pane,
+                    depth: 1,
+                });
+            }
+        }
+
+        self.choose_tree = Some(ChooseTreeState::new(entries, selected_idx));
+        self.compositor.damage.mark_all(self.screen_rows as usize);
+        self.needs_render = true;
+    }
+
+    pub fn close_choose_tree(&mut self) {
+        if self.choose_tree.is_some() {
+            self.choose_tree = None;
+            self.compositor.damage.mark_all(self.screen_rows as usize);
+            self.needs_render = true;
+        }
+    }
+
+    pub fn apply_choose_tree_target(&mut self, target: ChooseTreeTarget) {
+        match target {
+            ChooseTreeTarget::Tab { tab_idx } => {
+                self.switch_to_tab(tab_idx);
+            }
+            ChooseTreeTarget::Pane { tab_idx, pane_id } => {
+                self.switch_to_tab(tab_idx);
+                let tab = &mut self.tabs[self.active_tab_idx];
+                if tab.panes.contains_key(&pane_id) {
+                    tab.active_pane_id = pane_id;
+                }
+            }
+        }
+        self.close_choose_tree();
+    }
+
     pub fn handle_mouse_event(&mut self, event: &MouseEvent) {
         let col = event.col; // 1-based from SGR
         let row = event.row; // 1-based from SGR
+
+        // 0. Choose-Tree hit-testing
+        if let Some(ref mut tree) = self.choose_tree {
+            match event.kind {
+                MouseEventKind::Press(MouseButton::Left) => {
+                    if let Some(target) = tree.handle_mouse_click(col, row) {
+                        self.apply_choose_tree_target(target);
+                    } else if !tree.is_inside_box(col, row) {
+                        self.close_choose_tree();
+                    }
+                }
+                MouseEventKind::Press(MouseButton::WheelUp) => {
+                    tree.move_up();
+                    self.needs_render = true;
+                }
+                MouseEventKind::Press(MouseButton::WheelDown) => {
+                    tree.move_down();
+                    self.needs_render = true;
+                }
+                _ => {}
+            }
+            return;
+        }
 
         // 1. Tab Bar hit-testing
         let tab_row_1based = self.tab_bar.row(self.screen_rows) + 1;
@@ -987,6 +1102,11 @@ impl Session {
             self.compositor.draw_split_dividers(&active_tab.bsp_arena, active_pane_id);
         }
 
+        // Render Choose-Tree interactive window/pane selector overlay
+        if let Some(ref mut tree) = self.choose_tree {
+            tree.draw(&mut self.compositor, self.screen_cols as usize, self.screen_rows as usize);
+        }
+
         // 3. Differential scan and escape sequence emission
         let mut scope = FrameScope::begin(
             &mut self.frame_buffer,
@@ -1002,7 +1122,9 @@ impl Session {
             &mut scope,
         );
 
-        let (cursor_col, cursor_row, cursor_style) = {
+        let (cursor_col, cursor_row, cursor_style) = if self.choose_tree.is_some() {
+            (0, 0, CursorStyle { shape: CursorShape::Default, deccsusr_blink: false, mode12_blink: false, visible: false })
+        } else {
             let active_tab = &self.tabs[self.active_tab_idx];
             if let Some(pane) = active_tab.panes.get(&active_tab.active_pane_id) {
                 let (base_x, base_y) = pane.content_origin(is_single_pane);
@@ -1553,5 +1675,70 @@ mod tests {
             assert_eq!(p2.grid.height, 29);
             assert_eq!(p3.grid.height, 29);
         }
+    }
+
+    #[test]
+    fn test_choose_tree_ui_workflow() {
+        use nix::unistd::pipe;
+        use calloop::EventLoop;
+
+        let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
+        let loop_handle = event_loop.handle();
+        let (stdout_r, stdout_w) = pipe().unwrap();
+        let _keep_stdout_alive = stdout_r;
+
+        let mut session = Session::new(loop_handle, stdout_w, 120, 40, String::new());
+
+        // Tab 1: Pane 1 and Pane 2 (split)
+        let (pty_r1, pty_w1) = pipe().unwrap();
+        let _keep1 = pty_r1;
+        let p1 = session.add_pane(pty_w1, Viewport::new(0, 0, 120, 39)).unwrap();
+
+        let (pty_r2, pty_w2) = pipe().unwrap();
+        let _keep2 = pty_r2;
+        let p2 = session.split_active_pane(SplitAxis::Vertical, pty_w2).unwrap();
+
+        // Tab 2: Pane 3
+        let _t2 = session.create_new_tab(Some("logs")).unwrap();
+        let (pty_r3, pty_w3) = pipe().unwrap();
+        let _keep3 = pty_r3;
+        let p3 = session.add_pane(pty_w3, Viewport::new(0, 0, 120, 39)).unwrap();
+
+        // Currently on Tab 2, Pane 3
+        assert_eq!(session.active_tab_idx, 1);
+        assert_eq!(session.tabs[1].active_pane_id, p3);
+
+        // Open Choose Tree
+        session.open_choose_tree();
+        assert!(session.choose_tree.is_some());
+
+        let tree = session.choose_tree.as_ref().unwrap();
+        // Expect 2 tabs + 3 panes = 5 entries
+        assert_eq!(tree.entries.len(), 5);
+
+        // Tab 0 is entry 0
+        assert_eq!(tree.entries[0].target, ChooseTreeTarget::Tab { tab_idx: 0 });
+        // Tab 0 Pane 1 is entry 1
+        assert_eq!(tree.entries[1].target, ChooseTreeTarget::Pane { tab_idx: 0, pane_id: p1 });
+        // Tab 0 Pane 2 is entry 2
+        assert_eq!(tree.entries[2].target, ChooseTreeTarget::Pane { tab_idx: 0, pane_id: p2 });
+        // Tab 1 is entry 3
+        assert_eq!(tree.entries[3].target, ChooseTreeTarget::Tab { tab_idx: 1 });
+        // Tab 1 Pane 3 is entry 4
+        assert_eq!(tree.entries[4].target, ChooseTreeTarget::Pane { tab_idx: 1, pane_id: p3 });
+
+        // Initial selected entry should be active pane p3 (entry 4)
+        assert_eq!(tree.selected_idx, 4);
+
+        // Render frame with choose-tree open
+        assert!(session.render_frame().is_ok());
+
+        // Switch selection to Tab 0 Pane 1 (entry 1) and apply
+        session.apply_choose_tree_target(ChooseTreeTarget::Pane { tab_idx: 0, pane_id: p1 });
+
+        // Verify choose-tree closed and focus switched
+        assert!(session.choose_tree.is_none());
+        assert_eq!(session.active_tab_idx, 0);
+        assert_eq!(session.tabs[0].active_pane_id, p1);
     }
 }
