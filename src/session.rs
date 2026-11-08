@@ -75,6 +75,7 @@ impl Pane {
         self.viewport.scroll_offset = (self.viewport.scroll_offset + lines).min(max_scroll);
         if let Some(cm) = &mut self.copy_mode {
             cm.scroll_offset = self.viewport.scroll_offset;
+            cm.selection_anchor = None;
         }
         self.viewport.damage.mark_all(self.grid.height);
     }
@@ -83,6 +84,7 @@ impl Pane {
         self.viewport.scroll_offset = self.viewport.scroll_offset.saturating_sub(lines);
         if let Some(cm) = &mut self.copy_mode {
             cm.scroll_offset = self.viewport.scroll_offset;
+            cm.selection_anchor = None;
         }
         if self.viewport.scroll_offset == 0 {
             self.copy_mode = None;
@@ -1018,6 +1020,12 @@ impl Session {
                         let text = pane.extract_selected_text(anchor, target);
                         if !text.is_empty() {
                             copied_text = Some(text);
+                        }
+                    } else if !is_live {
+                        if let Some(cm) = &mut pane.copy_mode {
+                            cm.selection_anchor = None;
+                            pane.viewport.damage.mark_all(pane.viewport.height as usize);
+                            self.needs_render = true;
                         }
                     }
                 }
@@ -2229,5 +2237,84 @@ mod tests {
         });
 
         assert_eq!(session.clipboard_buffer, "rust-musl");
+    }
+
+    #[test]
+    fn test_mouse_drag_selection_when_scrolled() {
+        use nix::unistd::pipe;
+        use calloop::EventLoop;
+
+        let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
+        let loop_handle = event_loop.handle();
+        let (stdout_r, stdout_w) = pipe().unwrap();
+        let _keep_stdout_alive = stdout_r;
+
+        let mut session = Session::new(loop_handle, stdout_w, 80, 24, String::new());
+        let (pty_r, pty_w) = pipe().unwrap();
+        let _keep_pty_alive = pty_r;
+
+        let viewport = Viewport::new(0, 1, 80, 23);
+        let pane_id = session.add_pane(pty_w, viewport).unwrap();
+
+        // Populate pane buffer with 60 lines of history
+        {
+            let active_tab = &mut session.tabs[session.active_tab_idx];
+            let pane = active_tab.panes.get_mut(&pane_id).unwrap();
+            for i in 0..60 {
+                let mut line = vec![TerminalCell::default(); 80];
+                let text = format!("history line {:02}", i);
+                for (ci, ch) in text.chars().enumerate() {
+                    line[ci] = TerminalCell::new(ch, 0xFFFFFFFF, 0x00000000);
+                }
+                pane.buffer.append_line(&line);
+            }
+        }
+
+        // Scroll up by 10 lines
+        {
+            let active_tab = &mut session.tabs[session.active_tab_idx];
+            let pane = active_tab.panes.get_mut(&pane_id).unwrap();
+            pane.scroll_up(10);
+            assert_eq!(pane.viewport.scroll_offset, 10);
+        }
+
+        // Mouse Press at col=1, row=5 (local_col=0, local_row=3, since pane_cy=1 and col/row are 1-based)
+        session.handle_mouse_event(&MouseEvent {
+            kind: MouseEventKind::Press(MouseButton::Left),
+            col: 1,
+            row: 5,
+        });
+
+        // Verify selection_anchor is exactly local_row=3, NOT local_row + 10 = 13!
+        {
+            let active_tab = &session.tabs[session.active_tab_idx];
+            let pane = active_tab.panes.get(&pane_id).unwrap();
+            let cm = pane.copy_mode.as_ref().unwrap();
+            assert_eq!(cm.cursor_col, 0);
+            assert_eq!(cm.cursor_row, 3);
+            assert_eq!(cm.selection_anchor, Some((0, 3)), "Anchor must match clicked position without scroll_offset offset");
+        }
+
+        // Mouse Drag to col=12, row=5 ("history line")
+        session.handle_mouse_event(&MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            col: 12,
+            row: 5,
+        });
+
+        // Verify visual highlight is on row 4 of the screen (1-based row 5 is index 4 in compositor)
+        assert!(session.render_frame().is_ok());
+        let row4 = session.compositor.front_row(4);
+        assert_eq!(row4[0].bg_color, 0x283457FF);
+        assert_eq!(row4[11].bg_color, 0x283457FF);
+
+        // Mouse Release copies the selected text
+        session.handle_mouse_event(&MouseEvent {
+            kind: MouseEventKind::Release(MouseButton::Left),
+            col: 12,
+            row: 5,
+        });
+
+        assert_eq!(session.clipboard_buffer, "history line");
     }
 }

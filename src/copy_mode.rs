@@ -52,7 +52,7 @@ impl CopyModeState {
     }
 
     pub fn start_selection(&mut self) {
-        self.selection_anchor = Some((self.cursor_col, self.cursor_row + self.scroll_offset));
+        self.selection_anchor = Some((self.cursor_col, self.cursor_row));
     }
 
     pub fn clear_selection(&mut self) {
