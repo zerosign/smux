@@ -30,16 +30,11 @@ strip = "symbols"
 
 [profile.profiling]
 inherits = "release"
-opt-level = 2
-debug = true
+opt-level = 3
+debug = "line-tables-only"
 split-debuginfo = "unpacked"
 debug-assertions = false
 overflow-checks = false
-lto = false
+lto = "thin"
 codegen-units = 1
 strip = "none"
-rustflags = [
-    "-C", "target-cpu=native",
-    "-C", "force-frame-pointers=yes",
-    "-C", "debuginfo=2",
-]
