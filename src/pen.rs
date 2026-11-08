@@ -1,6 +1,30 @@
 use crate::cell::TerminalCell;
 use crate::sink::FrameBuffer;
 
+pub mod color {
+    pub const DEFAULT_FG: u32 = 0x00_00_00_00;
+    pub const DEFAULT_BG: u32 = 0x00_00_00_00;
+
+    pub const TAG_ANSI: u32 = 0x01_00_00_00;
+    pub const TAG_256: u32 = 0x02_00_00_00;
+    pub const TAG_RGB: u32 = 0x03_00_00_00;
+
+    #[inline(always)]
+    pub const fn ansi(idx: u8) -> u32 {
+        TAG_ANSI | (idx as u32)
+    }
+
+    #[inline(always)]
+    pub const fn indexed256(idx: u8) -> u32 {
+        TAG_256 | (idx as u32)
+    }
+
+    #[inline(always)]
+    pub const fn rgb(r: u8, g: u8, b: u8) -> u32 {
+        TAG_RGB | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Pen {
     pub fg: u32,
@@ -10,8 +34,8 @@ pub struct Pen {
 
 impl Pen {
     pub const DEFAULT: Self = Self {
-        fg: 0xFFFFFFFF,
-        bg: 0x00000000,
+        fg: color::DEFAULT_FG,
+        bg: color::DEFAULT_BG,
         attr: 0,
     };
 
@@ -25,8 +49,8 @@ impl Pen {
         if self.attr != attr {
             out.write_str("\x1b[0m");
             self.attr = 0;
-            self.fg = 0xFFFFFFFF;
-            self.bg = 0x00000000;
+            self.fg = color::DEFAULT_FG;
+            self.bg = color::DEFAULT_BG;
             if (attr & 1) != 0 {
                 out.write_str("\x1b[1m");
                 self.attr |= 1;
@@ -42,27 +66,116 @@ impl Pen {
         }
 
         if self.fg != fg {
-            if fg == 0xFFFFFFFF || fg == 0 {
+            if fg == color::DEFAULT_FG || fg == 0xFFFFFFFF {
                 out.write_str("\x1b[39m");
-            } else {
+            } else if (fg & 0xFF_00_00_00) == color::TAG_ANSI {
+                let idx = (fg & 0xFF) as u8;
+                if idx < 8 {
+                    out.extend_from_slice(b"\x1b[3");
+                    out.push(b'0' + idx);
+                    out.push(b'm');
+                } else if idx < 16 {
+                    out.extend_from_slice(b"\x1b[9");
+                    out.push(b'0' + (idx - 8));
+                    out.push(b'm');
+                }
+            } else if (fg & 0xFF_00_00_00) == color::TAG_256 {
+                let idx = (fg & 0xFF) as u8;
+                out.write_256_fg(idx);
+            } else if (fg & 0xFF_00_00_00) == color::TAG_RGB {
+                let r = ((fg >> 16) & 0xFF) as u32;
+                let g = ((fg >> 8) & 0xFF) as u32;
+                let b = (fg & 0xFF) as u32;
+                out.write_rgb_fg(r, g, b);
+            } else if (fg & 0xFF) == 0xFF {
+                // Legacy RGBA format: (r << 24) | (g << 16) | (b << 8) | 0xFF
                 let r = (fg >> 24) & 0xFF;
                 let g = (fg >> 16) & 0xFF;
                 let b = (fg >> 8) & 0xFF;
                 out.write_rgb_fg(r, g, b);
+            } else {
+                out.write_str("\x1b[39m");
             }
             self.fg = fg;
         }
 
         if self.bg != bg {
-            if bg == 0x00000000 {
+            if bg == color::DEFAULT_BG {
                 out.write_str("\x1b[49m");
-            } else {
+            } else if (bg & 0xFF_00_00_00) == color::TAG_ANSI {
+                let idx = (bg & 0xFF) as u8;
+                if idx < 8 {
+                    out.extend_from_slice(b"\x1b[4");
+                    out.push(b'0' + idx);
+                    out.push(b'm');
+                } else if idx < 16 {
+                    out.extend_from_slice(b"\x1b[10");
+                    out.push(b'0' + (idx - 8));
+                    out.push(b'm');
+                }
+            } else if (bg & 0xFF_00_00_00) == color::TAG_256 {
+                let idx = (bg & 0xFF) as u8;
+                out.write_256_bg(idx);
+            } else if (bg & 0xFF_00_00_00) == color::TAG_RGB {
+                let r = ((bg >> 16) & 0xFF) as u32;
+                let g = ((bg >> 8) & 0xFF) as u32;
+                let b = (bg & 0xFF) as u32;
+                out.write_rgb_bg(r, g, b);
+            } else if (bg & 0xFF) == 0xFF {
+                // Legacy RGBA format
                 let r = (bg >> 24) & 0xFF;
                 let g = (bg >> 16) & 0xFF;
                 let b = (bg >> 8) & 0xFF;
                 out.write_rgb_bg(r, g, b);
+            } else {
+                out.write_str("\x1b[49m");
             }
             self.bg = bg;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_ansi_and_truecolor_emission() {
+        let mut pen = Pen::DEFAULT;
+        let mut out = FrameBuffer::new();
+
+        // ANSI red FG (1) -> \x1b[31m
+        pen.sync(color::ansi(1), color::DEFAULT_BG, 0, &mut out);
+        assert_eq!(std::str::from_utf8(out.as_slice()).unwrap(), "\x1b[31m");
+        out.clear();
+
+        // ANSI bright green FG (10) -> \x1b[92m
+        pen.sync(color::ansi(10), color::DEFAULT_BG, 0, &mut out);
+        assert_eq!(std::str::from_utf8(out.as_slice()).unwrap(), "\x1b[92m");
+        out.clear();
+
+        // ANSI blue BG (4) -> \x1b[44m
+        pen.sync(color::ansi(10), color::ansi(4), 0, &mut out);
+        assert_eq!(std::str::from_utf8(out.as_slice()).unwrap(), "\x1b[44m");
+        out.clear();
+
+        // ANSI bright black BG (8) -> \x1b[100m
+        pen.sync(color::ansi(10), color::ansi(8), 0, &mut out);
+        assert_eq!(std::str::from_utf8(out.as_slice()).unwrap(), "\x1b[100m");
+        out.clear();
+
+        // 256 color FG (196) -> \x1b[38;5;196m
+        pen.sync(color::indexed256(196), color::ansi(8), 0, &mut out);
+        assert_eq!(std::str::from_utf8(out.as_slice()).unwrap(), "\x1b[38;5;196m");
+        out.clear();
+
+        // 24-bit TrueColor FG and BG -> \x1b[38;2;...m\x1b[48;2;...m
+        pen.sync(color::rgb(10, 20, 30), color::rgb(40, 50, 60), 0, &mut out);
+        assert_eq!(std::str::from_utf8(out.as_slice()).unwrap(), "\x1b[38;2;10;20;30m\x1b[48;2;40;50;60m");
+        out.clear();
+
+        // Reset to default
+        pen.sync(color::DEFAULT_FG, color::DEFAULT_BG, 0, &mut out);
+        assert_eq!(std::str::from_utf8(out.as_slice()).unwrap(), "\x1b[39m\x1b[49m");
     }
 }

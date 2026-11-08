@@ -230,7 +230,7 @@ impl PaneGrid {
             attr: 0,
             width: 0,
             flags: 0,
-            fg_color: 0xFFFFFFFF,
+            fg_color: crate::pen::color::DEFAULT_FG,
             bg_color: self.pen.bg,
         }
     }
@@ -360,14 +360,14 @@ where
     // e.g. 38:2::r:g:b (len 6), 38:2:r:g:b (len 5), 38:5:idx (len 3)
     if p.len() >= 5 && p.get(1) == Some(&2) {
         let (r, g, b) = if p.len() == 5 {
-            (p[2] as u32, p[3] as u32, p[4] as u32)
+            (p[2] as u8, p[3] as u8, p[4] as u8)
         } else {
             // p[2] is color space ID (usually 0 or omitted in 38:2::r:g:b)
-            (p[3] as u32, p[4] as u32, p[5] as u32)
+            (p[3] as u8, p[4] as u8, p[5] as u8)
         };
-        return Some((r.min(255) << 24) | (g.min(255) << 16) | (b.min(255) << 8) | 0xFF);
+        return Some(crate::pen::color::rgb(r, g, b));
     } else if p.len() >= 3 && p.get(1) == Some(&5) {
-        return Some(xterm_256_to_rgb(p[2] as u8));
+        return Some(crate::pen::color::indexed256(p[2] as u8));
     }
 
     // 2. Semicolon-separated syntax (next parameters in p_iter):
@@ -375,14 +375,14 @@ where
     let mode = p_iter.next()?.first().copied()?;
     match mode {
         2 => {
-            let r = p_iter.next()?.first().copied().unwrap_or(255) as u32;
-            let g = p_iter.next()?.first().copied().unwrap_or(255) as u32;
-            let b = p_iter.next()?.first().copied().unwrap_or(255) as u32;
-            Some((r.min(255) << 24) | (g.min(255) << 16) | (b.min(255) << 8) | 0xFF)
+            let r = p_iter.next()?.first().copied().unwrap_or(255) as u8;
+            let g = p_iter.next()?.first().copied().unwrap_or(255) as u8;
+            let b = p_iter.next()?.first().copied().unwrap_or(255) as u8;
+            Some(crate::pen::color::rgb(r, g, b))
         }
         5 => {
             let idx = p_iter.next()?.first().copied().unwrap_or(0) as u8;
-            Some(xterm_256_to_rgb(idx))
+            Some(crate::pen::color::indexed256(idx))
         }
         _ => None,
     }
@@ -855,43 +855,15 @@ impl<'a> Perform for VteDispatcher<'a> {
                         24 => self.grid.pen.attr &= !2, // Not underlined
                         27 => self.grid.pen.attr &= !4, // Positive image (Reverse off)
                         // Standard FG
-                        30 => self.grid.pen.fg = 0x000000FF,
-                        31 => self.grid.pen.fg = 0xCC0000FF,
-                        32 => self.grid.pen.fg = 0x4E9A06FF,
-                        33 => self.grid.pen.fg = 0xC4A000FF,
-                        34 => self.grid.pen.fg = 0x3465A4FF,
-                        35 => self.grid.pen.fg = 0x75507BFF,
-                        36 => self.grid.pen.fg = 0x06989AFF,
-                        37 => self.grid.pen.fg = 0xD3D7CFFF,
-                        39 => self.grid.pen.fg = 0xFFFFFFFF, // Default FG
+                        30..=37 => self.grid.pen.fg = crate::pen::color::ansi((code - 30) as u8),
+                        39 => self.grid.pen.fg = crate::pen::color::DEFAULT_FG,
                         // Standard BG
-                        40 => self.grid.pen.bg = 0x00000000,
-                        41 => self.grid.pen.bg = 0xCC0000FF,
-                        42 => self.grid.pen.bg = 0x4E9A06FF,
-                        43 => self.grid.pen.bg = 0xC4A000FF,
-                        44 => self.grid.pen.bg = 0x3465A4FF,
-                        45 => self.grid.pen.bg = 0x75507BFF,
-                        46 => self.grid.pen.bg = 0x06989AFF,
-                        47 => self.grid.pen.bg = 0xD3D7CFFF,
-                        49 => self.grid.pen.bg = 0x00000000, // Default BG
+                        40..=47 => self.grid.pen.bg = crate::pen::color::ansi((code - 40) as u8),
+                        49 => self.grid.pen.bg = crate::pen::color::DEFAULT_BG,
                         // Bright FG
-                        90 => self.grid.pen.fg = 0x555753FF,
-                        91 => self.grid.pen.fg = 0xEF2929FF,
-                        92 => self.grid.pen.fg = 0x8AE234FF,
-                        93 => self.grid.pen.fg = 0xFCE94FFF,
-                        94 => self.grid.pen.fg = 0x729FCFFF,
-                        95 => self.grid.pen.fg = 0xAD7FA8FF,
-                        96 => self.grid.pen.fg = 0x34E2E2FF,
-                        97 => self.grid.pen.fg = 0xEEEEECFF,
+                        90..=97 => self.grid.pen.fg = crate::pen::color::ansi((8 + code - 90) as u8),
                         // Bright BG
-                        100 => self.grid.pen.bg = 0x555753FF,
-                        101 => self.grid.pen.bg = 0xEF2929FF,
-                        102 => self.grid.pen.bg = 0x8AE234FF,
-                        103 => self.grid.pen.bg = 0xFCE94FFF,
-                        104 => self.grid.pen.bg = 0x729FCFFF,
-                        105 => self.grid.pen.bg = 0xAD7FA8FF,
-                        106 => self.grid.pen.bg = 0x34E2E2FF,
-                        107 => self.grid.pen.bg = 0xEEEEECFF,
+                        100..=107 => self.grid.pen.bg = crate::pen::color::ansi((8 + code - 100) as u8),
                         // 24-bit TrueColor FG (38:2::r:g:b or 38;2;r;g;b) or 256-color FG (38:5:idx or 38;5;idx)
                         38 => {
                             if let Some(color) = parse_sgr_color(p, &mut p_iter) {
@@ -1418,12 +1390,12 @@ mod tests {
         // 1. Set TrueColor BG (e.g. #27272E) and reverse video
         parser.advance(&mut dispatcher, b"\x1b[7;48;2;39;39;46m");
         assert_eq!(dispatcher.grid.pen.attr & 4, 4);
-        assert_eq!(dispatcher.grid.pen.bg, (39 << 24) | (39 << 16) | (46 << 8) | 0xFF);
+        assert_eq!(dispatcher.grid.pen.bg, crate::pen::color::rgb(39, 39, 46));
 
         // 2. Erase line (EL 0) should erase with active pen bg (BCE)
         parser.advance(&mut dispatcher, b"\x1b[K");
         let erased_cell = dispatcher.grid.cells[0];
-        assert_eq!(erased_cell.bg_color, (39 << 24) | (39 << 16) | (46 << 8) | 0xFF);
+        assert_eq!(erased_cell.bg_color, crate::pen::color::rgb(39, 39, 46));
 
         // 3. Reset via empty \x1b[m (omitted parameter)
         parser.advance(&mut dispatcher, b"\x1b[m");
@@ -1455,22 +1427,22 @@ mod tests {
 
         // 1. Semicolon TrueColor FG (38;2;r;g;b)
         parser.advance(&mut dispatcher, b"\x1b[38;2;100;150;200m");
-        assert_eq!(dispatcher.grid.pen.fg, (100 << 24) | (150 << 16) | (200 << 8) | 0xFF);
+        assert_eq!(dispatcher.grid.pen.fg, crate::pen::color::rgb(100, 150, 200));
 
         // 2. Colon TrueColor FG with empty color space: 38:2::r:g:b (ITU T.416)
         parser.advance(&mut dispatcher, b"\x1b[38:2::10:20:30m");
-        assert_eq!(dispatcher.grid.pen.fg, (10 << 24) | (20 << 16) | (30 << 8) | 0xFF);
+        assert_eq!(dispatcher.grid.pen.fg, crate::pen::color::rgb(10, 20, 30));
 
         // 3. Colon TrueColor FG without color space: 38:2:r:g:b
         parser.advance(&mut dispatcher, b"\x1b[38:2:50:60:70m");
-        assert_eq!(dispatcher.grid.pen.fg, (50 << 24) | (60 << 16) | (70 << 8) | 0xFF);
+        assert_eq!(dispatcher.grid.pen.fg, crate::pen::color::rgb(50, 60, 70));
 
         // 4. Colon TrueColor BG: 48:2::r:g:b
         parser.advance(&mut dispatcher, b"\x1b[48:2::80:90:100m");
-        assert_eq!(dispatcher.grid.pen.bg, (80 << 24) | (90 << 16) | (100 << 8) | 0xFF);
+        assert_eq!(dispatcher.grid.pen.bg, crate::pen::color::rgb(80, 90, 100));
 
         // 5. Colon 256-color FG: 38:5:idx
         parser.advance(&mut dispatcher, b"\x1b[38:5:196m");
-        assert_eq!(dispatcher.grid.pen.fg, xterm_256_to_rgb(196));
+        assert_eq!(dispatcher.grid.pen.fg, crate::pen::color::indexed256(196));
     }
 }

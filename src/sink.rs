@@ -9,7 +9,17 @@ pub struct FrameBuffer {
     buf: Vec<u8>,
 }
 
+impl Default for FrameBuffer {
+    fn default() -> Self {
+        Self::with_capacity(4096)
+    }
+}
+
 impl FrameBuffer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
     pub fn with_capacity(cap: usize) -> Self {
         Self {
             buf: Vec::with_capacity(cap),
@@ -74,6 +84,24 @@ impl FrameBuffer {
         self.buf.push(b'm');
     }
 
+    #[inline(always)]
+    pub fn write_256_fg(&mut self, idx: u8) {
+        self.buf.extend_from_slice(b"\x1b[38;5;");
+        push_u8_ascii(&mut self.buf, idx as u32);
+        self.buf.push(b'm');
+    }
+
+    #[inline(always)]
+    pub fn write_256_bg(&mut self, idx: u8) {
+        self.buf.extend_from_slice(b"\x1b[48;5;");
+        push_u8_ascii(&mut self.buf, idx as u32);
+        self.buf.push(b'm');
+    }
+
+    #[inline(always)]
+    pub fn extend_from_slice(&mut self, data: &[u8]) {
+        self.buf.extend_from_slice(data);
+    }
 
     #[inline(always)]
     pub fn is_empty(&self) -> bool {
