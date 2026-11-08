@@ -133,4 +133,22 @@ mod tests {
         assert_eq!(bar.handle_click(tab1_start + 1), Some(TabBarAction::SelectTab(1)));
     }
 
+    #[test]
+    fn test_tabbar_numbered_labels() {
+        let mut bar = TabBar::new(TabBarPosition::Bottom);
+        let tabs = [
+            (1, "#1"),
+            (2, "2"),
+            (3, ""),
+            (4, "logs"),
+            (5, "#dev"),
+        ];
+        bar.layout_tabs(&tabs, 0, 120);
+
+        assert_eq!(bar.items[0].title, "#1");
+        assert_eq!(bar.items[1].title, "#2");
+        assert_eq!(bar.items[2].title, "#3");
+        assert_eq!(bar.items[3].title, "#4:logs");
+        assert_eq!(bar.items[4].title, "#dev");
+    }
 }
