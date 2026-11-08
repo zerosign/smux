@@ -47,11 +47,17 @@ impl Compositor {
 
         Self {
             front: vec![TerminalCell::default(); size],
-            back: vec![TerminalCell::default(); size],
+            back: vec![TerminalCell::SENTINEL; size],
             cols,
             rows,
             damage,
         }
+    }
+
+    #[inline(always)]
+    pub fn front_row(&self, row: usize) -> &[TerminalCell] {
+        let start = row * self.cols;
+        &self.front[start..start + self.cols]
     }
 
     #[inline(always)]

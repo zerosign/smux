@@ -17,6 +17,15 @@ const _: () = assert!(std::mem::size_of::<TerminalCell>() == 16);
 const _: () = assert!(std::mem::align_of::<TerminalCell>() == 16);
 
 impl TerminalCell {
+    pub const SENTINEL: Self = Self {
+        codepoint: u32::MAX,
+        attr: u16::MAX,
+        width: 255,
+        flags: 255,
+        fg_color: u32::MAX,
+        bg_color: u32::MAX,
+    };
+
     pub const SPACE: Self = Self {
         codepoint: ' ' as u32,
         attr: 0,

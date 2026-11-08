@@ -19,6 +19,7 @@ pub enum Action {
     RenameTab,
     Detach,
     ChooseTree,
+    Redraw,
 }
 
 pub struct PrefixTable {
@@ -71,7 +72,10 @@ impl TmuxKeybindingEngine {
 
         // Splits
         table.bind('%', Action::SplitVertical);
+        table.bind('|', Action::SplitVertical);
+        table.bind('\\', Action::SplitVertical);
         table.bind('"', Action::SplitHorizontal);
+        table.bind('-', Action::SplitHorizontal);
         table.bind('x', Action::ClosePane);
         table.bind('o', Action::FocusNextPane);
         table.bind('h', Action::FocusPaneLeft);
@@ -88,6 +92,8 @@ impl TmuxKeybindingEngine {
         table.bind('p', Action::PrevTab);
         table.bind('w', Action::ChooseTree);
         table.bind('W', Action::ChooseTree);
+        table.bind('r', Action::Redraw);
+        table.bind('R', Action::Redraw);
 
         // Copy-Mode
         table.bind('[', Action::EnterCopyMode);

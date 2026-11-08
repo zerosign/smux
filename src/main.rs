@@ -475,6 +475,27 @@ fn main() -> io::Result<()> {
                 }
             }
 
+            // Intercept Arrow keys when Prefix is active for directional pane navigation
+            if key_engine.state == KeyState::PrefixActive {
+                if bytes.starts_with(b"\x1b[A") || bytes.starts_with(b"\x1bOA") {
+                    key_engine.state = KeyState::Normal;
+                    session.focus_pane_direction(0, -1);
+                    return Ok(PostAction::Continue);
+                } else if bytes.starts_with(b"\x1b[B") || bytes.starts_with(b"\x1bOB") {
+                    key_engine.state = KeyState::Normal;
+                    session.focus_pane_direction(0, 1);
+                    return Ok(PostAction::Continue);
+                } else if bytes.starts_with(b"\x1b[C") || bytes.starts_with(b"\x1bOC") {
+                    key_engine.state = KeyState::Normal;
+                    session.focus_pane_direction(1, 0);
+                    return Ok(PostAction::Continue);
+                } else if bytes.starts_with(b"\x1b[D") || bytes.starts_with(b"\x1bOD") {
+                    key_engine.state = KeyState::Normal;
+                    session.focus_pane_direction(-1, 0);
+                    return Ok(PostAction::Continue);
+                }
+            }
+
             // Keystroke processing
             let mut pass_buf: Vec<u8> = Vec::with_capacity(bytes.len());
             for &byte in bytes {
@@ -605,6 +626,9 @@ fn main() -> io::Result<()> {
                                 }
                                 Action::ChooseTree => {
                                     session.open_choose_tree();
+                                }
+                                Action::Redraw => {
+                                    session.force_redraw_screen();
                                 }
                             }
                         }

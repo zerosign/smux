@@ -283,22 +283,33 @@ impl Session {
         Ok(new_tab_id)
     }
 
+    pub fn force_redraw_screen(&mut self) {
+        for cell in &mut self.compositor.back {
+            *cell = TerminalCell::SENTINEL;
+        }
+        self.invalidate_all_panes();
+    }
+
+    pub fn invalidate_all_panes(&mut self) {
+        for r in 0..self.screen_rows as usize {
+            let row = self.compositor.front_row_mut(r);
+            for cell in row.iter_mut() {
+                *cell = TerminalCell::default();
+            }
+        }
+        if let Some(tab) = self.tabs.get_mut(self.active_tab_idx) {
+            for pane in tab.panes.values_mut() {
+                pane.viewport.damage.mark_all(pane.grid.height.max(pane.viewport.height as usize));
+            }
+        }
+        self.compositor.damage.mark_all(self.screen_rows as usize);
+        self.needs_render = true;
+    }
+
     pub fn switch_to_tab(&mut self, idx: usize) {
         if idx < self.tabs.len() {
             self.active_tab_idx = idx;
-            // Clear entire composite front buffer so prior tab contents don't bleed through
-            for r in 0..self.screen_rows as usize {
-                let row = self.compositor.front_row_mut(r);
-                for cell in row.iter_mut() {
-                    *cell = TerminalCell::default();
-                }
-            }
-            let active_pane_id = self.tabs[idx].active_pane_id;
-            if let Some(pane) = self.tabs[idx].panes.get_mut(&active_pane_id) {
-                pane.viewport.damage.mark_all(pane.grid.height);
-            }
-            self.compositor.damage.mark_all(self.screen_rows as usize);
-            self.needs_render = true;
+            self.invalidate_all_panes();
             crate::log!("Switched to tab idx {} (id {})", idx, self.tabs[idx].id);
         }
     }
@@ -313,7 +324,9 @@ impl Session {
                 let _ = self.loop_handle.remove(token);
             }
         }
-        let new_idx = if self.active_tab_idx >= self.tabs.len() {
+        let new_idx = if self.active_tab_idx > idx {
+            self.active_tab_idx - 1
+        } else if self.active_tab_idx >= self.tabs.len() {
             self.tabs.len() - 1
         } else {
             self.active_tab_idx
@@ -365,8 +378,7 @@ impl Session {
             }
         }
 
-        self.compositor.damage.mark_all(new_rows as usize);
-        self.needs_render = true;
+        self.invalidate_all_panes();
     }
 
     pub fn active_pane_size(&self) -> (u16, u16) {
@@ -411,7 +423,7 @@ impl Session {
         if active_tab.panes.len() > 1 {
             active_tab.apply_layout_and_notify_children();
         }
-        self.needs_render = true;
+        self.invalidate_all_panes();
 
         Ok(pane_id)
     }
@@ -432,8 +444,9 @@ impl Session {
             active_tab.active_pane_id = 0;
         }
         active_tab.apply_layout_and_notify_children();
-        self.needs_render = true;
-        Some(active_tab.active_pane_id)
+        let new_active_id = active_tab.active_pane_id;
+        self.invalidate_all_panes();
+        Some(new_active_id)
     }
 
     pub fn split_active_pane(&mut self, axis: SplitAxis, pty_master: OwnedFd) -> io::Result<u32> {
@@ -472,15 +485,7 @@ impl Session {
         active_tab.active_pane_id = new_pane_id;
         active_tab.apply_layout_and_notify_children();
 
-        // Clear entire composite front buffer so prior contents outside new split rects don't bleed through
-        for r in 0..self.screen_rows as usize {
-            let row = self.compositor.front_row_mut(r);
-            for cell in row.iter_mut() {
-                *cell = TerminalCell::default();
-            }
-        }
-        self.compositor.damage.mark_all(self.screen_rows as usize);
-        self.needs_render = true;
+        self.invalidate_all_panes();
 
         Ok(new_pane_id)
     }
@@ -519,7 +524,7 @@ impl Session {
                 }
             }
         }
-        self.needs_render = true;
+        self.invalidate_all_panes();
     }
 
     pub fn focus_pane_direction(&mut self, dir_x: i32, dir_y: i32) {
@@ -605,9 +610,8 @@ impl Session {
                     self.should_exit = true;
                     crate::log!("Last pane exited in last tab, exiting smux");
                 }
-            } else {
-                self.compositor.damage.mark_all(self.screen_rows as usize);
-                self.needs_render = true;
+            } else if tab_idx == self.active_tab_idx {
+                self.invalidate_all_panes();
             }
         }
     }
@@ -731,25 +735,29 @@ impl Session {
     pub fn close_choose_tree(&mut self) {
         if self.choose_tree.is_some() {
             self.choose_tree = None;
-            self.compositor.damage.mark_all(self.screen_rows as usize);
-            self.needs_render = true;
+            self.invalidate_all_panes();
         }
     }
 
     pub fn apply_choose_tree_target(&mut self, target: ChooseTreeTarget) {
         match target {
             ChooseTreeTarget::Tab { tab_idx } => {
-                self.switch_to_tab(tab_idx);
+                if tab_idx < self.tabs.len() {
+                    self.active_tab_idx = tab_idx;
+                }
             }
             ChooseTreeTarget::Pane { tab_idx, pane_id } => {
-                self.switch_to_tab(tab_idx);
-                let tab = &mut self.tabs[self.active_tab_idx];
-                if tab.panes.contains_key(&pane_id) {
-                    tab.active_pane_id = pane_id;
+                if tab_idx < self.tabs.len() {
+                    self.active_tab_idx = tab_idx;
+                    let tab = &mut self.tabs[self.active_tab_idx];
+                    if tab.panes.contains_key(&pane_id) {
+                        tab.active_pane_id = pane_id;
+                    }
                 }
             }
         }
-        self.close_choose_tree();
+        self.choose_tree = None;
+        self.invalidate_all_panes();
     }
 
     pub fn handle_mouse_event(&mut self, event: &MouseEvent) {
@@ -1919,5 +1927,73 @@ mod tests {
         let ct_res = session.dispatch_control_command("choose-tree");
         assert!(ct_res.contains(r#""status":"ok"#));
         assert!(session.choose_tree.is_some());
+    }
+
+    #[test]
+    fn test_multipane_tab_switch_and_damage_invalidation() {
+        use nix::unistd::pipe;
+        use calloop::EventLoop;
+
+        let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
+        let loop_handle = event_loop.handle();
+        let (stdout_r, stdout_w) = pipe().unwrap();
+        let _keep_stdout_alive = stdout_r;
+
+        let mut session = Session::new(loop_handle, stdout_w, 100, 30, String::new());
+
+        // Tab 0: Split into Pane 1 (left) and Pane 2 (right)
+        let (pty_r1, pty_w1) = pipe().unwrap();
+        let _keep1 = pty_r1;
+        let p1 = session.add_pane(pty_w1, Viewport::new(0, 0, 100, 29)).unwrap();
+
+        let (pty_r2, pty_w2) = pipe().unwrap();
+        let _keep2 = pty_r2;
+        let p2 = session.split_active_pane(SplitAxis::Vertical, pty_w2).unwrap();
+
+        // Fill Pane 1 with 'A' and Pane 2 with 'B'
+        if let Some(pane1) = session.tabs[0].panes.get_mut(&p1) {
+            for cell in &mut pane1.grid.cells {
+                *cell = TerminalCell::new('A', 0xFFFFFFFF, 0x00000000);
+            }
+        }
+        if let Some(pane2) = session.tabs[0].panes.get_mut(&p2) {
+            for cell in &mut pane2.grid.cells {
+                *cell = TerminalCell::new('B', 0xFFFFFFFF, 0x00000000);
+            }
+        }
+
+        // Tab 1: Pane 3
+        let _t2 = session.create_new_tab(Some("tab2")).unwrap();
+        let (pty_r3, pty_w3) = pipe().unwrap();
+        let _keep3 = pty_r3;
+        let _p3 = session.add_pane(pty_w3, Viewport::new(0, 0, 100, 29)).unwrap();
+
+        // Currently on Tab 1
+        assert_eq!(session.active_tab_idx, 1);
+        assert!(session.render_frame().is_ok());
+
+        // Switch back to Tab 0
+        session.switch_to_tab(0);
+        assert_eq!(session.active_tab_idx, 0);
+
+        // Verify that damage was marked for BOTH panes in Tab 0
+        {
+            let tab0 = &session.tabs[0];
+            assert!(!tab0.panes[&p1].viewport.damage.is_empty(), "Pane 1 damage should be marked");
+            assert!(!tab0.panes[&p2].viewport.damage.is_empty(), "Pane 2 damage should be marked");
+        }
+
+        // Render frame for Tab 0
+        assert!(session.render_frame().is_ok());
+
+        // Check composite front buffer:
+        // Left pane region should contain 'A', right pane region should contain 'B'
+        let tab0 = &session.tabs[0];
+        let row5 = session.compositor.front_row(5);
+        let pane1_x = tab0.panes[&p1].viewport.x as usize;
+        let pane2_x = tab0.panes[&p2].viewport.x as usize;
+
+        assert_eq!(row5[pane1_x].codepoint, 'A' as u32, "Pane 1 cell must be 'A', not blank");
+        assert_eq!(row5[pane2_x].codepoint, 'B' as u32, "Pane 2 cell must be 'B', not blank");
     }
 }
