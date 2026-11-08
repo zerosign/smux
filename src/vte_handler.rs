@@ -832,6 +832,22 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                 self.grid.cursor_col = self.grid.cursor_col.saturating_sub(n.max(1));
                 self.viewport.cursor_col = self.grid.cursor_col as u16;
             }
+            // Cursor Next Line (CNL)
+            b'E' => {
+                let n = params.get(0, 1) as usize;
+                self.grid.cursor_col = 0;
+                self.grid.cursor_row = (self.grid.cursor_row + n.max(1)).min(self.grid.height.saturating_sub(1));
+                self.viewport.cursor_col = 0;
+                self.viewport.cursor_row = self.grid.cursor_row as u16;
+            }
+            // Cursor Preceding Line (CPL)
+            b'F' => {
+                let n = params.get(0, 1) as usize;
+                self.grid.cursor_col = 0;
+                self.grid.cursor_row = self.grid.cursor_row.saturating_sub(n.max(1));
+                self.viewport.cursor_col = 0;
+                self.viewport.cursor_row = self.grid.cursor_row as u16;
+            }
             // Erase in Display (ED)
             b'J' => {
                 let mode = params.get(0, 0);
@@ -917,8 +933,8 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                 }
                 self.viewport.damage.mark_row(self.grid.cursor_row);
             }
-            // Cursor Character Absolute (CHA)
-            b'G' => {
+            // Cursor Character Absolute (CHA) / HPA
+            b'G' | b'\x60' => {
                 let col = params.get(0, 1) as usize;
                 self.grid.cursor_col = col.saturating_sub(1).min(self.grid.width.saturating_sub(1));
                 self.viewport.cursor_col = self.grid.cursor_col as u16;
@@ -993,6 +1009,17 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                     }
                 }
                 self.viewport.damage.mark_row(self.grid.cursor_row);
+            }
+            // Cursor Forward Tabulation (CHT)
+            b'I' => {
+                let n = (params.get(0, 1) as usize).max(1);
+                let tab_stops = 8;
+                for _ in 0..n {
+                    let cur = self.grid.cursor_col;
+                    let next = ((cur / tab_stops) + 1) * tab_stops;
+                    self.grid.cursor_col = next.min(self.grid.width.saturating_sub(1));
+                }
+                self.viewport.cursor_col = self.grid.cursor_col as u16;
             }
             // Cursor Backward Tabulation (CBT)
             b'Z' => {
@@ -1418,6 +1445,86 @@ mod tests {
         // VPA (move to row 8: \x1b[8d)
         parser.advance(&mut dispatcher, b"\x1b[8d");
         assert_eq!(dispatcher.grid.cursor_row, 7);
+
+        // HPA (move to column 15 using \x1b[15`):
+        parser.advance(&mut dispatcher, b"\x1b[15`");
+        assert_eq!(dispatcher.grid.cursor_col, 14);
+
+        // CNL (Cursor Next Line 3 lines down, col 0: \x1b[3E):
+        parser.advance(&mut dispatcher, b"\x1b[3E");
+        assert_eq!(dispatcher.grid.cursor_row, 10);
+        assert_eq!(dispatcher.grid.cursor_col, 0);
+
+        // CPL (Cursor Preceding Line 2 lines up, col 0: \x1b[2F):
+        parser.advance(&mut dispatcher, b"\x1b[2F");
+        assert_eq!(dispatcher.grid.cursor_row, 8);
+        assert_eq!(dispatcher.grid.cursor_col, 0);
+
+        // CHT (Cursor Forward Tabulation 2 stops from col 0 -> col 16: \x1b[2I):
+        parser.advance(&mut dispatcher, b"\x1b[2I");
+        assert_eq!(dispatcher.grid.cursor_col, 16);
+
+        // CBT (Cursor Backward Tabulation 1 stop -> col 8: \x1b[1Z):
+        parser.advance(&mut dispatcher, b"\x1b[1Z");
+        assert_eq!(dispatcher.grid.cursor_col, 8);
+    }
+
+    #[test]
+    fn test_vte_pacman_multibar_cpl_cnl_progress() {
+        let mut grid = PaneGrid::new(80, 24, -1);
+        let mut scrollback = Buffer::new(100, 80).unwrap();
+        let mut viewport = Viewport::new(0, 0, 80, 24);
+        let mut status = PaneRecordStore::new();
+
+        let mut parser = SmuxParser::new();
+        let mut dispatcher = VteDispatcher {
+            grid: &mut grid,
+            scrollback: &mut scrollback,
+            viewport: &mut viewport,
+            status_store: &mut status,
+        };
+
+        // Simulate pacman multibar initial rendering:
+        // Package 1
+        parser.advance(&mut dispatcher, b"pkg1\r\n");
+        // Package 2
+        parser.advance(&mut dispatcher, b"pkg2\r\n");
+        // Total bar
+        parser.advance(&mut dispatcher, b"Total (0/2)\r\n");
+
+        assert_eq!(dispatcher.grid.cursor_row, 3);
+        assert_eq!(dispatcher.grid.cursor_col, 0);
+
+        // Pacman moves up 3 lines to update pkg1 using \x1b[3F (CPL 3 lines up)
+        parser.advance(&mut dispatcher, b"\x1b[3F");
+        assert_eq!(dispatcher.grid.cursor_row, 0);
+        assert_eq!(dispatcher.grid.cursor_col, 0);
+
+        // Pacman clears line with \x1b[K and writes updated progress
+        parser.advance(&mut dispatcher, b"\x1b[Kpkg1 [======>    ] 50%");
+        let row0 = dispatcher.grid.row_cells(0);
+        let text0: String = row0[..22].iter().map(|c| char::from_u32(c.codepoint).unwrap_or(' ')).collect();
+        assert_eq!(text0, "pkg1 [======>    ] 50%");
+
+        // Pacman moves down 1 line to update pkg2 using \x1b[1E (CNL 1 line down)
+        parser.advance(&mut dispatcher, b"\x1b[1E");
+        assert_eq!(dispatcher.grid.cursor_row, 1);
+        assert_eq!(dispatcher.grid.cursor_col, 0);
+
+        // Pacman clears line with \x1b[K and writes updated progress
+        parser.advance(&mut dispatcher, b"\x1b[Kpkg2 [=========> ] 75%");
+        let row1 = dispatcher.grid.row_cells(1);
+        let text1: String = row1[..22].iter().map(|c| char::from_u32(c.codepoint).unwrap_or(' ')).collect();
+        assert_eq!(text1, "pkg2 [=========> ] 75%");
+
+        // Pacman moves down 1 line to update Total using \x1b[1E
+        parser.advance(&mut dispatcher, b"\x1b[1E");
+        assert_eq!(dispatcher.grid.cursor_row, 2);
+        assert_eq!(dispatcher.grid.cursor_col, 0);
+        parser.advance(&mut dispatcher, b"\x1b[KTotal (1/2) 62%");
+        let row2 = dispatcher.grid.row_cells(2);
+        let text2: String = row2[..15].iter().map(|c| char::from_u32(c.codepoint).unwrap_or(' ')).collect();
+        assert_eq!(text2, "Total (1/2) 62%");
     }
 
     #[test]

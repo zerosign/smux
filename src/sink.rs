@@ -257,4 +257,17 @@ impl HostStdout {
     pub fn flush_frame(&mut self, frame: &FrameBuffer) -> io::Result<usize> {
         self.flush(frame)
     }
+
+    pub fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
+        let mut slice = data;
+        while !slice.is_empty() {
+            match nix::unistd::write(&self.fd, slice) {
+                Ok(0) => break,
+                Ok(n) => slice = &slice[n..],
+                Err(nix::errno::Errno::EAGAIN) | Err(nix::errno::Errno::EINTR) => continue,
+                Err(e) => return Err(io::Error::from_raw_os_error(e as i32)),
+            }
+        }
+        Ok(())
+    }
 }

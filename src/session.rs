@@ -328,6 +328,11 @@ impl Session {
         self.screen_rows = new_rows;
         self.compositor = Compositor::new(new_cols as usize, new_rows as usize);
 
+        // Physically clear host screen on resize so that previous frame remains
+        // (such as initial startup fallback 120x40 before Wayland geometry configures) do not linger
+        let _ = self.host_stdout.write_all(b"\x1b[2J\x1b[H");
+        self.physical_cursor = PhysicalCursor::UNKNOWN;
+
         let available_h = new_rows.saturating_sub(1); // 1 row reserved for Tab Bar
         let base_y = if self.tab_bar.position == TabBarPosition::Top { 1 } else { 0 };
         let new_bounds = Rect::new(0, base_y, new_cols, available_h);

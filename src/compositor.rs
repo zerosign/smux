@@ -101,9 +101,9 @@ impl Compositor {
                 let is_active = bsp.contains_pane(left_id, active_pane_id)
                     || bsp.contains_pane(right_id, active_pane_id);
                 let fg = if is_active {
-                    0x50FA7BFF // Bright green (tmux active pane border style)
+                    0xC0CAF5FF // Minimalist Foreground / Silver (#c0caf5)
                 } else {
-                    0x555555FF // Muted dark gray
+                    0x3B4261FF // Subtle dark border (#3b4261)
                 };
                 let bg = 0x00000000;
 
