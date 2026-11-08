@@ -814,14 +814,14 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                 self.grid.cursor_row = self.grid.cursor_row.saturating_sub(n.max(1));
                 self.viewport.cursor_row = self.grid.cursor_row as u16;
             }
-            // Cursor Down (CUD)
-            b'B' => {
+            // Cursor Down (CUD) / VPR
+            b'B' | b'e' => {
                 let n = params.get(0, 1) as usize;
                 self.grid.cursor_row = (self.grid.cursor_row + n.max(1)).min(self.grid.height.saturating_sub(1));
                 self.viewport.cursor_row = self.grid.cursor_row as u16;
             }
-            // Cursor Forward (CUF)
-            b'C' => {
+            // Cursor Forward (CUF) / HPR
+            b'C' | b'a' => {
                 let n = params.get(0, 1) as usize;
                 self.grid.cursor_col = (self.grid.cursor_col + n.max(1)).min(self.grid.width.saturating_sub(1));
                 self.viewport.cursor_col = self.grid.cursor_col as u16;
