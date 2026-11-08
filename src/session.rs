@@ -601,7 +601,7 @@ impl Session {
     }
 
     pub fn handle_pty_read(&mut self, pane_id: u32) {
-        let mut read_buf = [0u8; 16384];
+        let mut read_buf = [0u8; 65536];
         let mut closed = false;
 
         for (tab_idx, tab) in self.tabs.iter_mut().enumerate() {
@@ -885,10 +885,13 @@ impl Session {
         self.compositor.damage.mark_row(tab_row);
 
         // 2. Composition for active panes
+        let active_tab = &mut self.tabs[self.active_tab_idx];
         let is_single_pane = active_tab.panes.len() == 1 || active_tab.zoomed_pane.is_some();
+        let zoomed_id = active_tab.zoomed_pane;
+        let active_pane_id = active_tab.active_pane_id;
 
-        for (&pane_id, pane) in &active_tab.panes {
-            if let Some(z_id) = active_tab.zoomed_pane {
+        for (&pane_id, pane) in &mut active_tab.panes {
+            if let Some(z_id) = zoomed_id {
                 if pane_id != z_id {
                     continue;
                 }
@@ -897,7 +900,7 @@ impl Session {
             let (inner_w, inner_h) = pane.content_size(is_single_pane);
 
             if !is_single_pane {
-                let is_active = pane_id == active_tab.active_pane_id;
+                let is_active = pane_id == active_pane_id;
                 self.compositor.draw_box_border(
                     pane.viewport.x,
                     pane.viewport.y,
@@ -915,11 +918,14 @@ impl Session {
             let scroll_offset = pane.viewport.scroll_offset;
 
             if scroll_offset == 0 {
-                // Live Screen from PaneGrid
-                for r in 0..inner_h.min(pane.grid.height) {
+                // Live Screen from PaneGrid - INCREMENTAL DAMAGE BLIT
+                for r in pane.viewport.damage.iter_rows() {
+                    if r >= inner_h.min(pane.grid.height) {
+                        continue;
+                    }
                     let screen_r = inner_y + r;
                     if screen_r >= self.screen_rows as usize {
-                        break;
+                        continue;
                     }
                     let row = pane.grid.row_cells(r);
                     let copy_len = row.len().min(inner_w);
@@ -936,6 +942,7 @@ impl Session {
                     }
                     self.compositor.damage.mark_row(screen_r);
                 }
+                pane.viewport.damage.clear();
             } else {
                 let head = pane.buffer.head();
                 let start_line = head.saturating_sub(inner_h + scroll_offset);
@@ -960,6 +967,7 @@ impl Session {
                     }
                     self.compositor.damage.mark_row(screen_r);
                 }
+                pane.viewport.damage.clear();
             }
         }
 

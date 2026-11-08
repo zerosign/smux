@@ -13,6 +13,17 @@ pub fn diff_and_render_rows(
 ) {
     for row in damage.iter_rows() {
         let row_start = row * cols;
+        let row_end = row_start + cols;
+        if row_end > front.len() || row_end > back.len() {
+            continue;
+        }
+
+        // 1. Vectorized whole-row comparison (SIMD / memcmp)
+        // If the front and back rows are identical, skip all scalar cell iteration immediately
+        if front[row_start..row_end] == back[row_start..row_end] {
+            continue;
+        }
+
         let mut col = 0;
         while col < cols {
             let idx = row_start + col;
@@ -41,16 +52,20 @@ pub fn diff_and_render_rows(
                     front[cur_idx].attr,
                     frame.buf,
                 );
-                if front[cur_idx].codepoint != 0 && front[cur_idx].codepoint != 32 {
-                    if let Some(ch) = char::from_u32(front[cur_idx].codepoint) {
+                let cp = front[cur_idx].codepoint;
+                // Direct ASCII fast-path: bypass char validation and utf8 encoding for standard 7-bit characters
+                if cp >= 32 && cp <= 126 {
+                    frame.buf.push(cp as u8);
+                } else if cp != 0 && cp != 32 {
+                    if let Some(ch) = char::from_u32(cp) {
                         let mut utf8_buf = [0u8; 4];
                         let s = ch.encode_utf8(&mut utf8_buf);
                         frame.buf.write_str(s);
                     } else {
-                        frame.buf.write_str(" ");
+                        frame.buf.push(b' ');
                     }
                 } else {
-                    frame.buf.write_str(" ");
+                    frame.buf.push(b' ');
                 }
                 col += 1;
             }

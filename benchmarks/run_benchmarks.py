@@ -42,6 +42,8 @@ def parse_perf_stat(output: str) -> Dict[str, Any]:
         "instructions": 0,
         "branches": 0,
         "branch_misses": 0,
+        "cache_references": 0,
+        "cache_misses": 0,
     }
     for line in output.splitlines():
         line = line.strip()
@@ -66,6 +68,10 @@ def parse_perf_stat(output: str) -> Dict[str, Any]:
                     stats["branches"] = int(raw_val)
                 elif name == "branch-misses":
                     stats["branch_misses"] = int(raw_val)
+                elif name == "cache-references":
+                    stats["cache_references"] = int(raw_val)
+                elif name == "cache-misses":
+                    stats["cache_misses"] = int(raw_val)
             except ValueError:
                 pass
     return stats
@@ -89,7 +95,7 @@ def run_workload_smux(workload_script: str, cols: int, rows: int, timeout_sec: f
 
     perf_cmd = [
         "perf", "stat", "-x", ",",
-        "-e", "task-clock,context-switches,page-faults,cycles,instructions,branches,branch-misses",
+        "-e", "task-clock,context-switches,page-faults,cycles,instructions,branches,branch-misses,cache-references,cache-misses",
         SMUX_BIN
     ]
 
@@ -164,7 +170,7 @@ def run_workload_tmux(workload_script: str, cols: int, rows: int, timeout_sec: f
     # We wrap tmux client + new-session in perf stat
     perf_cmd = [
         "perf", "stat", "-x", ",",
-        "-e", "task-clock,context-switches,page-faults,cycles,instructions,branches,branch-misses",
+        "-e", "task-clock,context-switches,page-faults,cycles,instructions,branches,branch-misses,cache-references,cache-misses",
         TMUX_BIN, "-L", sock_name, "-f", "/dev/null", "new-session", "-x", str(cols), "-y", str(rows), workload_script
     ]
 
@@ -249,6 +255,12 @@ def format_report(workload_name: str, smux_data: Dict[str, Any], tmux_data: Dict
     s_b_miss_pct = (s_perf["branch_misses"] / s_perf["branches"] * 100.0) if s_perf["branches"] > 0 else 0.0
     t_b_miss_pct = (t_perf["branch_misses"] / t_perf["branches"] * 100.0) if t_perf["branches"] > 0 else 0.0
 
+    s_c_miss_pct = (s_perf["cache_misses"] / max(1, s_perf["cache_references"]) * 100.0)
+    t_c_miss_pct = (t_perf["cache_misses"] / max(1, t_perf["cache_references"]) * 100.0)
+
+    s_c_miss_per_k_insn = (s_perf["cache_misses"] / max(1, s_perf["instructions"]) * 1000.0)
+    t_c_miss_per_k_insn = (t_perf["cache_misses"] / max(1, t_perf["instructions"]) * 1000.0)
+
     report = f"""# Workload Benchmark Report: smux vs tmux
 **Workload**: {workload_name}
 **Date**: {datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
@@ -266,15 +278,22 @@ def format_report(workload_name: str, smux_data: Dict[str, Any], tmux_data: Dict
 
 ## 2. Linux `perf stat` Hardware Counters
 
-| Counter | smux | tmux | Analysis |
-| :--- | :--- | :--- | :--- |
-| **CPU Task Clock (ms)** | {s_perf['task_clock_ms']:.2f} ms | {t_perf['task_clock_ms']:.2f} ms | Total CPU execution time |
-| **CPU Cycles** | {s_perf['cycles']:,} | {t_perf['cycles']:,} | Hardware core cycles consumed |
-| **Instructions** | {s_perf['instructions']:,} | {t_perf['instructions']:,} | Instruction count executed |
-| **IPC (Instructions/Cycle)** | **{s_ipc:.2f}** | {t_ipc:.2f} | Execution pipeline efficiency |
-| **Context Switches** | **{s_perf['context_switches']:,}** | {t_perf['context_switches']:,} | Voluntary & involuntary switches |
-| **Page Faults** | **{s_perf['page_faults']:,}** | {t_perf['page_faults']:,} | Memory page allocations |
-| **Branch Miss Rate** | **{s_b_miss_pct:.2f}%** | {t_b_miss_pct:.2f}% | Branch predictor accuracy |
+| Counter | smux | tmux | Delta | Analysis |
+| :--- | :--- | :--- | :--- | :--- |
+| **CPU Task Clock (ms)** | {s_perf['task_clock_ms']:.2f} ms | {t_perf['task_clock_ms']:.2f} ms | {((s_perf['task_clock_ms'] - t_perf['task_clock_ms'])/max(1.0, t_perf['task_clock_ms']))*100.0:+.1f}% | Total CPU execution time |
+| **CPU Cycles** | {s_perf['cycles']:,} | {t_perf['cycles']:,} | {((s_perf['cycles'] - t_perf['cycles'])/max(1, t_perf['cycles']))*100.0:+.1f}% | Hardware core cycles consumed |
+| **Instructions** | {s_perf['instructions']:,} | {t_perf['instructions']:,} | {((s_perf['instructions'] - t_perf['instructions'])/max(1, t_perf['instructions']))*100.0:+.1f}% | Total instructions executed |
+| **IPC (Instructions/Cycle)** | **{s_ipc:.2f}** | {t_ipc:.2f} | {((s_ipc - t_ipc)/max(0.1, t_ipc))*100.0:+.1f}% | Execution pipeline efficiency |
+| **Cache References** | {s_perf['cache_references']:,} | {t_perf['cache_references']:,} | {((s_perf['cache_references'] - t_perf['cache_references'])/max(1, t_perf['cache_references']))*100.0:+.1f}% | Total cache memory queries |
+| **Cache Misses** | **{s_perf['cache_misses']:,}** | {t_perf['cache_misses']:,} | {((s_perf['cache_misses'] - t_perf['cache_misses'])/max(1, t_perf['cache_misses']))*100.0:+.1f}% | Uncached main memory stalls |
+| **Cache Miss Rate** | **{s_c_miss_pct:.2f}%** | {t_c_miss_pct:.2f}% | - | Cache hit ratio |
+| **Misses / 1000 Instructions** | **{s_c_miss_per_k_insn:.2f}** | {t_c_miss_per_k_insn:.2f} | - | Memory access density (RedHat threshold < 5.0) |
+| **Branch Instructions** | {s_perf['branches']:,} | {t_perf['branches']:,} | {((s_perf['branches'] - t_perf['branches'])/max(1, t_perf['branches']))*100.0:+.1f}% | Total branches evaluated |
+| **Branch Misses** | **{s_perf['branch_misses']:,}** | {t_perf['branch_misses']:,} | {((s_perf['branch_misses'] - t_perf['branch_misses'])/max(1, t_perf['branch_misses']))*100.0:+.1f}% | Pipeline misprediction flushes |
+| **Branch Miss Rate** | **{s_b_miss_pct:.2f}%** | {t_b_miss_pct:.2f}% | - | Branch predictor accuracy |
+| **Page Faults** | **{s_perf['page_faults']:,}** | {t_perf['page_faults']:,} | {((s_perf['page_faults'] - t_perf['page_faults'])/max(1, t_perf['page_faults']))*100.0:+.1f}% | Memory allocation volume |
+| **Context Switches** | **{s_perf['context_switches']:,}** | {t_perf['context_switches']:,} | {((s_perf['context_switches'] - t_perf['context_switches'])/max(1, t_perf['context_switches']))*100.0:+.1f}% | Voluntary & involuntary OS context switches |
+
 
 ## 3. Architecture Comparison
 - **smux**: Single-process lock-free event loop (`calloop`), direct zero-copy virtual ring buffer (`memfd`), SIMD differential double-buffering.
