@@ -1,3 +1,4 @@
+pub mod parser;
 pub mod cell;
 pub mod damage;
 pub mod ring;

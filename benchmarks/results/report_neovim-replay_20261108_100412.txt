@@ -1,0 +1,37 @@
+# Workload Benchmark Report: smux vs tmux
+**Workload**: neovim-replay
+**Date**: 2026-11-08 10:04:13
+**Input Data Stream**: 5.23 MB (5,484,668 bytes)
+
+## 1. Summary Comparison Table
+
+| Metric | smux | tmux | Delta (smux vs tmux) | Winner |
+| :--- | :--- | :--- | :--- | :--- |
+| **Execution Time (s)** | **0.193 s** | 0.485 s | -60.2% | smux (0.29s) |
+| **Ingestion Throughput** | **27.14 MB/s** | 10.79 MB/s | +151.4% | smux (2.51x) |
+| **Terminal Output Rendered** | **290.3 KB** | 184.8 KB | +57.1% | tmux |
+| **Peak Memory RSS** | **14.39 MB** | 14.38 MB | +0.1% | tmux (0.02 MB saved) |
+| **Binary Footprint** | **731.3 KB** | 1697.6 KB | -56.9% | smux (2.3x smaller) |
+
+## 2. Linux `perf stat` Hardware Counters
+
+| Counter | smux | tmux | Delta | Analysis |
+| :--- | :--- | :--- | :--- | :--- |
+| **CPU Task Clock (ms)** | 164.39 ms | 523.96 ms | -68.6% | Total CPU execution time |
+| **CPU Cycles** | 316,819,864 | 951,526,014 | -66.7% | Hardware core cycles consumed |
+| **Instructions** | 765,668,168 | 3,107,016,867 | -75.4% | Total instructions executed |
+| **IPC (Instructions/Cycle)** | **2.42** | 3.27 | -26.0% | Execution pipeline efficiency |
+| **Cache References** | 25,567,082 | 45,624,364 | -44.0% | Total cache memory queries |
+| **Cache Misses** | **3,196,593** | 5,444,955 | -41.3% | Uncached main memory stalls |
+| **Cache Miss Rate** | **12.50%** | 11.93% | - | Cache hit ratio |
+| **Misses / 1000 Instructions** | **4.17** | 1.75 | - | Memory access density (RedHat threshold < 5.0) |
+| **Branch Instructions** | 190,744,433 | 675,395,552 | -71.8% | Total branches evaluated |
+| **Branch Misses** | **2,143,364** | 3,758,897 | -43.0% | Pipeline misprediction flushes |
+| **Branch Miss Rate** | **1.12%** | 0.56% | - | Branch predictor accuracy |
+| **Page Faults** | **4,138** | 6,745 | -38.7% | Memory allocation volume |
+| **Context Switches** | **755** | 2,426 | -68.9% | Voluntary & involuntary OS context switches |
+
+
+## 3. Architecture Comparison
+- **smux**: Single-process lock-free event loop (`calloop`), direct zero-copy virtual ring buffer (`memfd`), SIMD differential double-buffering.
+- **tmux**: Client-Server architecture with UNIX domain socket IPC hop, flat array pointer shifting (`memmove`), scalar terminal redrawing.

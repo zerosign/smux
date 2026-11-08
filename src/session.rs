@@ -30,7 +30,7 @@ pub struct Pane {
     pub program_status: PaneRecordStore,
     pub copy_mode: Option<CopyModeState>,
     pub grid: PaneGrid,
-    pub parser: vte::Parser,
+    pub parser: crate::parser::SmuxParser,
 }
 
 impl Pane {
@@ -38,7 +38,7 @@ impl Pane {
         let buffer = Buffer::new(scrollback_limit, viewport.width as usize)?;
         let pty_raw_fd = pty_master.as_raw_fd();
         let grid = PaneGrid::new(viewport.width as usize, viewport.height as usize, pty_raw_fd);
-        let parser = vte::Parser::new();
+        let parser = crate::parser::SmuxParser::new();
         Ok(Self {
             id,
             pty_master,

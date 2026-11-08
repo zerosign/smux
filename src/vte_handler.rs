@@ -1,4 +1,4 @@
-use vte::{Params, Perform};
+use crate::parser::{CsiParams, TerminalHandler};
 
 use crate::cell::TerminalCell;
 use crate::compositor::Viewport;
@@ -352,40 +352,38 @@ impl PaneGrid {
     }
 }
 
-fn parse_sgr_color<'a, I>(p: &[u16], p_iter: &mut I) -> Option<u32>
-where
-    I: Iterator<Item = &'a [u16]>,
-{
-    // 1. Colon-separated syntax (subparameters in p):
-    // e.g. 38:2::r:g:b (len 6), 38:2:r:g:b (len 5), 38:5:idx (len 3)
-    if p.len() >= 5 && p.get(1) == Some(&2) {
-        let (r, g, b) = if p.len() == 5 {
-            (p[2] as u8, p[3] as u8, p[4] as u8)
-        } else {
-            // p[2] is color space ID (usually 0 or omitted in 38:2::r:g:b)
-            (p[3] as u8, p[4] as u8, p[5] as u8)
-        };
-        return Some(crate::pen::color::rgb(r, g, b));
-    } else if p.len() >= 3 && p.get(1) == Some(&5) {
-        return Some(crate::pen::color::indexed256(p[2] as u8));
+fn parse_sgr_color(params: &CsiParams, start_idx: usize) -> Option<(u32, usize)> {
+    if start_idx + 1 >= params.len() {
+        return None;
     }
-
-    // 2. Semicolon-separated syntax (next parameters in p_iter):
-    // e.g. 38;2;r;g;b or 38;5;idx
-    let mode = p_iter.next()?.first().copied()?;
-    match mode {
-        2 => {
-            let r = p_iter.next()?.first().copied().unwrap_or(255) as u8;
-            let g = p_iter.next()?.first().copied().unwrap_or(255) as u8;
-            let b = p_iter.next()?.first().copied().unwrap_or(255) as u8;
-            Some(crate::pen::color::rgb(r, g, b))
+    let mode = params.values[start_idx + 1];
+    if mode == 2 {
+        if params.is_subparam(start_idx + 1) {
+            if start_idx + 5 < params.len() && params.is_subparam(start_idx + 3) {
+                let r = params.values[start_idx + 3] as u8;
+                let g = params.values[start_idx + 4] as u8;
+                let b = params.values[start_idx + 5] as u8;
+                return Some((crate::pen::color::rgb(r, g, b), 5));
+            } else if start_idx + 4 < params.len() && params.is_subparam(start_idx + 2) {
+                let r = params.values[start_idx + 2] as u8;
+                let g = params.values[start_idx + 3] as u8;
+                let b = params.values[start_idx + 4] as u8;
+                return Some((crate::pen::color::rgb(r, g, b), 4));
+            }
         }
-        5 => {
-            let idx = p_iter.next()?.first().copied().unwrap_or(0) as u8;
-            Some(crate::pen::color::indexed256(idx))
+        if start_idx + 4 < params.len() {
+            let r = params.values[start_idx + 2] as u8;
+            let g = params.values[start_idx + 3] as u8;
+            let b = params.values[start_idx + 4] as u8;
+            return Some((crate::pen::color::rgb(r, g, b), 4));
         }
-        _ => None,
+    } else if mode == 5 {
+        if start_idx + 2 < params.len() {
+            let idx = params.values[start_idx + 2] as u8;
+            return Some((crate::pen::color::indexed256(idx), 2));
+        }
     }
+    None
 }
 
 pub struct VteDispatcher<'a> {
@@ -395,9 +393,129 @@ pub struct VteDispatcher<'a> {
     pub status_store: &'a mut PaneRecordStore,
 }
 
-impl<'a> Perform for VteDispatcher<'a> {
+impl<'a> VteDispatcher<'a> {
     #[inline(always)]
-    fn print(&mut self, c: char) {
+    pub fn print(&mut self, c: char) {
+        self.print_char(c);
+    }
+}
+
+impl<'a> TerminalHandler for VteDispatcher<'a> {
+    #[inline(always)]
+    fn print_ascii_run(&mut self, mut text: &[u8]) {
+        let is_ascii_cs = if self.grid.active_charset == 0 {
+            self.grid.g0_charset == Charset::Ascii
+        } else {
+            self.grid.g1_charset == Charset::Ascii
+        };
+
+        if !is_ascii_cs || self.grid.insert_mode {
+            for &b in text {
+                self.print_char(b as char);
+            }
+            return;
+        }
+
+        while !text.is_empty() {
+            if self.grid.cursor_row >= self.grid.height {
+                self.grid.cursor_row = self.grid.height.saturating_sub(1);
+            }
+
+            if self.grid.cursor_col >= self.grid.width {
+                self.grid.cursor_col = 0;
+                if self.grid.cursor_row == self.grid.scroll_bottom {
+                    self.grid.scroll_up_one_line(self.scrollback, self.viewport);
+                } else if self.grid.cursor_row + 1 < self.grid.height {
+                    self.grid.cursor_row += 1;
+                }
+            }
+
+            let avail = self.grid.width.saturating_sub(self.grid.cursor_col);
+            if avail == 0 {
+                break;
+            }
+
+            let to_write = text.len().min(avail);
+            let chunk = &text[..to_write];
+            text = &text[to_write..];
+
+            let cur_row = self.grid.cursor_row;
+            let r_start = self.grid.row_start(cur_row);
+            let start_idx = r_start + self.grid.cursor_col;
+            let end_idx = start_idx + to_write;
+
+            if end_idx <= self.grid.cells.len() {
+                let pen_attr = self.grid.pen.attr;
+                let pen_fg = self.grid.pen.fg;
+                let pen_bg = self.grid.pen.bg;
+
+                for (offset, &b) in chunk.iter().enumerate() {
+                    let cell_idx = start_idx + offset;
+                    if self.grid.cells[cell_idx].flags == 1 && (self.grid.cursor_col + offset) > 0 {
+                        self.grid.cells[cell_idx - 1] = TerminalCell::default();
+                    }
+                    let was_wide = self.grid.cells[cell_idx].width == 2;
+                    self.grid.cells[cell_idx] = TerminalCell {
+                        codepoint: b as u32,
+                        attr: pen_attr,
+                        width: 1,
+                        flags: 0,
+                        fg_color: pen_fg,
+                        bg_color: pen_bg,
+                    };
+                    if was_wide && cell_idx + 1 < self.grid.cells.len() {
+                        self.grid.cells[cell_idx + 1] = TerminalCell::default();
+                    }
+                }
+
+                self.viewport.damage.mark_row(cur_row);
+                self.grid.cursor_col += to_write;
+                self.viewport.cursor_col = self.grid.cursor_col as u16;
+                self.viewport.cursor_row = cur_row as u16;
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn print_char(&mut self, c: char) {
+        let is_ascii_cs = if self.grid.active_charset == 0 {
+            self.grid.g0_charset == Charset::Ascii
+        } else {
+            self.grid.g1_charset == Charset::Ascii
+        };
+
+        let cp = c as u32;
+        // Fast-path: Standard 7-bit ASCII character in normal mode
+        if cp >= 0x20
+            && cp <= 0x7E
+            && is_ascii_cs
+            && !self.grid.insert_mode
+            && self.grid.cursor_row < self.grid.height
+            && self.grid.cursor_col + 1 < self.grid.width
+        {
+            let r_start = self.grid.row_start(self.grid.cursor_row);
+            let idx = r_start + self.grid.cursor_col;
+            if idx < self.grid.cells.len() {
+                let prev_flags = self.grid.cells[idx].flags;
+                let prev_width = self.grid.cells[idx].width;
+                if prev_flags == 0 && prev_width <= 1 {
+                    self.grid.cells[idx] = TerminalCell {
+                        codepoint: cp,
+                        attr: self.grid.pen.attr,
+                        width: 1,
+                        flags: 0,
+                        fg_color: self.grid.pen.fg,
+                        bg_color: self.grid.pen.bg,
+                    };
+                    self.viewport.damage.mark_row(self.grid.cursor_row);
+                    self.grid.cursor_col += 1;
+                    self.viewport.cursor_col = self.grid.cursor_col as u16;
+                    self.viewport.cursor_row = self.grid.cursor_row as u16;
+                    return;
+                }
+            }
+        }
+
         let active_cs = if self.grid.active_charset == 0 {
             self.grid.g0_charset
         } else {
@@ -516,93 +634,90 @@ impl<'a> Perform for VteDispatcher<'a> {
         self.viewport.cursor_row = self.grid.cursor_row as u16;
     }
 
-    fn hook(&mut self, _params: &Params, _intermediates: &[u8], _ignore: bool, _action: char) {}
-    fn put(&mut self, _byte: u8) {}
-    fn unhook(&mut self) {}
-
-    fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
-        if params.is_empty() {
-            return;
-        }
-
-        if params[0] == b"7501" && params.len() > 1 {
-            // Mitchell Hashimoto Program Status Protocol
-            if let Some(cmd) = parse_osc_7501(params[1]) {
-                self.status_store.apply(cmd);
+    fn osc_dispatch(&mut self, osc_num: u32, payload: &[u8]) {
+        match osc_num {
+            7501 => {
+                if let Some(cmd) = parse_osc_7501(payload) {
+                    self.status_store.apply(cmd);
+                }
             }
-            return;
-        }
-
-        if (params[0] == b"0" || params[0] == b"2") && params.len() > 1 {
-            // Set Window Title
-            if let Ok(title) = std::str::from_utf8(params[1]) {
-                self.grid.title = title.to_string();
+            0 | 2 => {
+                if let Ok(title) = std::str::from_utf8(payload) {
+                    self.grid.title = title.to_string();
+                }
             }
-        }
-
-        // OSC 10: Foreground color query (e.g. \x1b]10;?\x1b\)
-        if params[0] == b"10" && params.get(1) == Some(&b"?".as_slice()) {
-            let response = b"\x1b]10;rgb:ffff/ffff/ffff\x1b\\";
-            let _ = nix::unistd::write(&unsafe { std::os::fd::BorrowedFd::borrow_raw(self.grid.pty_master_fd) }, response);
-        }
-
-        // OSC 11: Background color query (e.g. \x1b]11;?\x1b\)
-        if params[0] == b"11" && params.get(1) == Some(&b"?".as_slice()) {
-            let response = b"\x1b]11;rgb:0000/0000/0000\x1b\\";
-            let _ = nix::unistd::write(&unsafe { std::os::fd::BorrowedFd::borrow_raw(self.grid.pty_master_fd) }, response);
+            10 => {
+                if payload == b"?" {
+                    let response = b"\x1b]10;rgb:ffff/ffff/ffff\x1b\\";
+                    let _ = nix::unistd::write(&unsafe { std::os::fd::BorrowedFd::borrow_raw(self.grid.pty_master_fd) }, response);
+                }
+            }
+            11 => {
+                if payload == b"?" {
+                    let response = b"\x1b]11;rgb:0000/0000/0000\x1b\\";
+                    let _ = nix::unistd::write(&unsafe { std::os::fd::BorrowedFd::borrow_raw(self.grid.pty_master_fd) }, response);
+                }
+            }
+            _ => {}
         }
     }
 
+    fn apc_dispatch(&mut self, payload: &[u8]) {
+        if payload.first() == Some(&b'G') {
+            crate::log!("Intercepted Kitty Graphics APC: {} bytes", payload.len());
+        }
+    }
+
+    fn dcs_dispatch(&mut self, _params: &CsiParams, _intermediates: &[u8], _action: u8, _payload: &[u8]) {}
+
     fn csi_dispatch(
         &mut self,
-        params: &Params,
+        params: &CsiParams,
         intermediates: &[u8],
-        _ignore: bool,
-        action: char,
+        action: u8,
     ) {
-        let is_private = intermediates.first() == Some(&b'?');
+        let is_private = params.has_prefix_question || intermediates.first() == Some(&b'?');
 
         match action {
             // Cursor Position (CUP / HVP)
-            'H' | 'f' => {
-                let row = params.iter().next().and_then(|p| p.first()).copied().unwrap_or(1);
-                let col = params.iter().nth(1).and_then(|p| p.first()).copied().unwrap_or(1);
-                self.grid.cursor_row = (row.saturating_sub(1) as usize).min(self.grid.height.saturating_sub(1));
-                self.grid.cursor_col = (col.saturating_sub(1) as usize).min(self.grid.width.saturating_sub(1));
+            b'H' | b'f' => {
+                let row = params.get(0, 1) as usize;
+                let col = params.get(1, 1) as usize;
+                self.grid.cursor_row = (row.saturating_sub(1)).min(self.grid.height.saturating_sub(1));
+                self.grid.cursor_col = (col.saturating_sub(1)).min(self.grid.width.saturating_sub(1));
                 self.viewport.cursor_col = self.grid.cursor_col as u16;
                 self.viewport.cursor_row = self.grid.cursor_row as u16;
             }
             // Cursor Up (CUU)
-            'A' => {
-                let n = params.iter().next().and_then(|p| p.first()).copied().unwrap_or(1) as usize;
+            b'A' => {
+                let n = params.get(0, 1) as usize;
                 self.grid.cursor_row = self.grid.cursor_row.saturating_sub(n.max(1));
                 self.viewport.cursor_row = self.grid.cursor_row as u16;
             }
             // Cursor Down (CUD)
-            'B' => {
-                let n = params.iter().next().and_then(|p| p.first()).copied().unwrap_or(1) as usize;
+            b'B' => {
+                let n = params.get(0, 1) as usize;
                 self.grid.cursor_row = (self.grid.cursor_row + n.max(1)).min(self.grid.height.saturating_sub(1));
                 self.viewport.cursor_row = self.grid.cursor_row as u16;
             }
             // Cursor Forward (CUF)
-            'C' => {
-                let n = params.iter().next().and_then(|p| p.first()).copied().unwrap_or(1) as usize;
+            b'C' => {
+                let n = params.get(0, 1) as usize;
                 self.grid.cursor_col = (self.grid.cursor_col + n.max(1)).min(self.grid.width.saturating_sub(1));
                 self.viewport.cursor_col = self.grid.cursor_col as u16;
             }
             // Cursor Back (CUB)
-            'D' => {
-                let n = params.iter().next().and_then(|p| p.first()).copied().unwrap_or(1) as usize;
+            b'D' => {
+                let n = params.get(0, 1) as usize;
                 self.grid.cursor_col = self.grid.cursor_col.saturating_sub(n.max(1));
                 self.viewport.cursor_col = self.grid.cursor_col as u16;
             }
             // Erase in Display (ED)
-            'J' => {
-                let mode = params.iter().next().and_then(|p| p.first()).copied().unwrap_or(0);
+            b'J' => {
+                let mode = params.get(0, 0);
                 let empty = self.grid.erase_cell();
                 match mode {
                     0 => {
-                        // Clear from cursor to end of screen
                         let cur_row = self.grid.cursor_row;
                         let r_start = self.grid.row_start(cur_row);
                         let start = r_start + self.grid.cursor_col;
@@ -622,7 +737,6 @@ impl<'a> Perform for VteDispatcher<'a> {
                         }
                     }
                     1 => {
-                        // Clear from start to cursor
                         let cur_row = self.grid.cursor_row;
                         for r in 0..cur_row {
                             let rs = self.grid.row_start(r);
@@ -639,7 +753,6 @@ impl<'a> Perform for VteDispatcher<'a> {
                         self.viewport.damage.mark_row(cur_row);
                     }
                     2 | 3 => {
-                        // Clear entire screen
                         self.grid.row_offset = 0;
                         for c in &mut self.grid.cells {
                             *c = empty;
@@ -650,13 +763,12 @@ impl<'a> Perform for VteDispatcher<'a> {
                 }
             }
             // Erase in Line (EL)
-            'K' => {
-                let mode = params.iter().next().and_then(|p| p.first()).copied().unwrap_or(0);
+            b'K' => {
+                let mode = params.get(0, 0);
                 let row_start = self.grid.row_start(self.grid.cursor_row);
                 let empty = self.grid.erase_cell();
                 match mode {
                     0 => {
-                        // Cursor to end of line
                         let start = row_start + self.grid.cursor_col;
                         let end = row_start + self.grid.width;
                         if start < end && end <= self.grid.cells.len() {
@@ -666,7 +778,6 @@ impl<'a> Perform for VteDispatcher<'a> {
                         }
                     }
                     1 => {
-                        // Start of line to cursor
                         let start = row_start;
                         let end = (row_start + self.grid.cursor_col + 1).min(row_start + self.grid.width);
                         for c in &mut self.grid.cells[start..end] {
@@ -674,7 +785,6 @@ impl<'a> Perform for VteDispatcher<'a> {
                         }
                     }
                     2 => {
-                        // Entire line
                         let start = row_start;
                         let end = row_start + self.grid.width;
                         if end <= self.grid.cells.len() {
@@ -688,21 +798,21 @@ impl<'a> Perform for VteDispatcher<'a> {
                 self.viewport.damage.mark_row(self.grid.cursor_row);
             }
             // Cursor Character Absolute (CHA)
-            'G' => {
-                let col = params.iter().next().and_then(|p| p.first()).copied().unwrap_or(1) as usize;
+            b'G' => {
+                let col = params.get(0, 1) as usize;
                 self.grid.cursor_col = col.saturating_sub(1).min(self.grid.width.saturating_sub(1));
                 self.viewport.cursor_col = self.grid.cursor_col as u16;
             }
             // Line Position Absolute (VPA)
-            'd' => {
-                let row = params.iter().next().and_then(|p| p.first()).copied().unwrap_or(1) as usize;
+            b'd' => {
+                let row = params.get(0, 1) as usize;
                 self.grid.cursor_row = row.saturating_sub(1).min(self.grid.height.saturating_sub(1));
                 self.viewport.cursor_row = self.grid.cursor_row as u16;
             }
             // Set Scrolling Region (DECSTBM)
-            'r' => {
-                let top = params.iter().next().and_then(|p| p.first()).copied().unwrap_or(1) as usize;
-                let bot = params.iter().nth(1).and_then(|p| p.first()).copied().unwrap_or(self.grid.height as u16) as usize;
+            b'r' => {
+                let top = params.get(0, 1) as usize;
+                let bot = params.get(1, self.grid.height as u16) as usize;
                 let top = if top == 0 { 0 } else { top.saturating_sub(1) }.min(self.grid.height.saturating_sub(1));
                 let bot = if bot == 0 { self.grid.height.saturating_sub(1) } else { bot.saturating_sub(1) }.min(self.grid.height.saturating_sub(1));
                 if top < bot {
@@ -714,58 +824,59 @@ impl<'a> Perform for VteDispatcher<'a> {
                 }
                 self.grid.cursor_row = 0;
                 self.grid.cursor_col = 0;
-                self.viewport.cursor_row = 0;
                 self.viewport.cursor_col = 0;
+                self.viewport.cursor_row = 0;
             }
             // Scroll Up (SU)
-            'S' => {
-                let n = params.iter().next().and_then(|p| p.first()).copied().unwrap_or(1) as usize;
+            b'S' => {
+                let n = params.get(0, 1) as usize;
                 let top = self.grid.scroll_top;
                 let bot = self.grid.scroll_bottom;
                 self.grid.scroll_up_region(top, bot, n.max(1), self.scrollback, self.viewport);
             }
             // Scroll Down (SD)
-            'T' => {
-                let n = params.iter().next().and_then(|p| p.first()).copied().unwrap_or(1) as usize;
+            b'T' => {
+                let n = params.get(0, 1) as usize;
                 let top = self.grid.scroll_top;
                 let bot = self.grid.scroll_bottom;
                 self.grid.scroll_down_region(top, bot, n.max(1), self.viewport);
             }
             // Insert Line (IL)
-            'L' => {
-                let n = (params.iter().next().and_then(|p| p.first()).copied().unwrap_or(1) as usize).max(1);
-                let top = self.grid.cursor_row;
-                let bot = self.grid.scroll_bottom;
-                if top <= bot {
-                    self.grid.scroll_down_region(top, bot, n, self.viewport);
+            b'L' => {
+                let n = (params.get(0, 1) as usize).max(1);
+                let cur = self.grid.cursor_row;
+                if cur >= self.grid.scroll_top && cur <= self.grid.scroll_bottom {
+                    let bot = self.grid.scroll_bottom;
+                    self.grid.scroll_down_region(cur, bot, n, self.viewport);
                 }
             }
             // Delete Line (DL)
-            'M' => {
-                let n = (params.iter().next().and_then(|p| p.first()).copied().unwrap_or(1) as usize).max(1);
-                let top = self.grid.cursor_row;
-                let bot = self.grid.scroll_bottom;
-                if top <= bot {
-                    self.grid.scroll_up_region(top, bot, n, self.scrollback, self.viewport);
+            b'M' => {
+                let n = (params.get(0, 1) as usize).max(1);
+                let cur = self.grid.cursor_row;
+                if cur >= self.grid.scroll_top && cur <= self.grid.scroll_bottom {
+                    let bot = self.grid.scroll_bottom;
+                    self.grid.scroll_up_region(cur, bot, n, self.scrollback, self.viewport);
                 }
             }
             // Erase Character (ECH)
-            'X' => {
-                let n = (params.iter().next().and_then(|p| p.first()).copied().unwrap_or(1) as usize).max(1);
+            b'X' => {
+                let n = (params.get(0, 1) as usize).max(1);
                 let row_start = self.grid.row_start(self.grid.cursor_row);
-                let start = row_start + self.grid.cursor_col;
-                let end = (start + n).min(row_start + self.grid.width);
+                let cur = self.grid.cursor_col;
                 let empty = self.grid.erase_cell();
-                if start < end && end <= self.grid.cells.len() {
-                    for c in &mut self.grid.cells[start..end] {
-                        *c = empty;
+                let end = (cur + n).min(self.grid.width);
+                for col in cur..end {
+                    let idx = row_start + col;
+                    if idx < self.grid.cells.len() {
+                        self.grid.cells[idx] = empty;
                     }
                 }
                 self.viewport.damage.mark_row(self.grid.cursor_row);
             }
             // Cursor Backward Tabulation (CBT)
-            'Z' => {
-                let n = (params.iter().next().and_then(|p| p.first()).copied().unwrap_or(1) as usize).max(1);
+            b'Z' => {
+                let n = (params.get(0, 1) as usize).max(1);
                 let tab_stops = 8;
                 for _ in 0..n {
                     let cur = self.grid.cursor_col;
@@ -776,8 +887,8 @@ impl<'a> Perform for VteDispatcher<'a> {
                 self.viewport.cursor_col = self.grid.cursor_col as u16;
             }
             // XTWINOPS - Window Operations
-            't' => {
-                let code = params.iter().next().and_then(|p| p.first()).copied().unwrap_or(0);
+            b't' => {
+                let code = params.get(0, 0);
                 match code {
                     14 => {
                         let resp = format!("\x1b[4;{};{}t", self.grid.height * 16, self.grid.width * 8);
@@ -791,8 +902,8 @@ impl<'a> Perform for VteDispatcher<'a> {
                 }
             }
             // Delete Character (DCH)
-            'P' => {
-                let n = (params.iter().next().and_then(|p| p.first()).copied().unwrap_or(1) as usize).max(1);
+            b'P' => {
+                let n = (params.get(0, 1) as usize).max(1);
                 let row_start = self.grid.row_start(self.grid.cursor_row);
                 let cur = self.grid.cursor_col;
                 let w = self.grid.width;
@@ -812,8 +923,8 @@ impl<'a> Perform for VteDispatcher<'a> {
                 }
             }
             // Insert Character (ICH)
-            '@' => {
-                let n = (params.iter().next().and_then(|p| p.first()).copied().unwrap_or(1) as usize).max(1);
+            b'@' => {
+                let n = (params.get(0, 1) as usize).max(1);
                 let row_start = self.grid.row_start(self.grid.cursor_row);
                 let cur = self.grid.cursor_col;
                 let w = self.grid.width;
@@ -833,17 +944,17 @@ impl<'a> Perform for VteDispatcher<'a> {
                 }
             }
             // SGR (Select Graphic Rendition) - Colors & Attributes
-            'm' => {
+            b'm' => {
                 if params.is_empty() {
                     self.grid.pen = Pen::DEFAULT;
                     return;
                 }
 
-                let mut p_iter = params.iter();
+                let mut i = 0;
                 let mut any = false;
-                while let Some(p) = p_iter.next() {
+                while i < params.len() {
                     any = true;
-                    let code = p.first().copied().unwrap_or(0);
+                    let code = params.values[i];
                     match code {
                         0 => {
                             self.grid.pen = Pen::DEFAULT;
@@ -864,50 +975,48 @@ impl<'a> Perform for VteDispatcher<'a> {
                         90..=97 => self.grid.pen.fg = crate::pen::color::ansi((8 + code - 90) as u8),
                         // Bright BG
                         100..=107 => self.grid.pen.bg = crate::pen::color::ansi((8 + code - 100) as u8),
-                        // 24-bit TrueColor FG (38:2::r:g:b or 38;2;r;g;b) or 256-color FG (38:5:idx or 38;5;idx)
+                        // Truecolor or 256 color FG
                         38 => {
-                            if let Some(color) = parse_sgr_color(p, &mut p_iter) {
+                            if let Some((color, consumed)) = parse_sgr_color(params, i) {
                                 self.grid.pen.fg = color;
+                                i += consumed;
                             }
                         }
-                        // 24-bit TrueColor BG (48:2::r:g:b or 48;2;r;g;b) or 256-color BG (48:5:idx or 48;5;idx)
+                        // Truecolor or 256 color BG
                         48 => {
-                            if let Some(color) = parse_sgr_color(p, &mut p_iter) {
+                            if let Some((color, consumed)) = parse_sgr_color(params, i) {
                                 self.grid.pen.bg = color;
+                                i += consumed;
                             }
                         }
                         _ => {}
                     }
+                    i += 1;
                 }
                 if !any {
                     self.grid.pen = Pen::DEFAULT;
                 }
             }
-            // Primary / Secondary Device Attributes (DA1 / DA2 - \x1b[c, \x1b[0c, \x1b[>0c)
-            'c' => {
-                if intermediates.first() == Some(&b'>') {
-                    // Secondary Device Attributes (DA2) -> VT220: type 0, firmware 10, rom 0
+            // Primary / Secondary Device Attributes (DA1 / DA2)
+            b'c' => {
+                if params.has_prefix_greater || intermediates.first() == Some(&b'>') {
                     let response = b"\x1b[>0;10;0c";
                     let _ = nix::unistd::write(&unsafe { std::os::fd::BorrowedFd::borrow_raw(self.grid.pty_master_fd) }, response);
                     crate::log!("Replied to DA2 query from PTY fd {}", self.grid.pty_master_fd);
                 } else {
-                    // Primary Device Attributes (DA1) -> VT220 compatible with ANSI
                     let response = b"\x1b[?62;1;2;4;6;9;15;22c";
                     let _ = nix::unistd::write(&unsafe { std::os::fd::BorrowedFd::borrow_raw(self.grid.pty_master_fd) }, response);
                     crate::log!("Replied to DA1 query from PTY fd {}", self.grid.pty_master_fd);
                 }
             }
             // Device Status Report (DSR / CPR - \x1b[5n, \x1b[6n)
-            'n' => {
-                let code = params.iter().next().and_then(|p| p.first()).copied().unwrap_or(0);
+            b'n' => {
+                let code = params.get(0, 0);
                 if code == 5 {
-                    // Neovim DSR status query (\x1b[5n) -> Response: \x1b[0n (Terminal OK)
                     let response = b"\x1b[0n";
                     let _ = nix::unistd::write(&unsafe { std::os::fd::BorrowedFd::borrow_raw(self.grid.pty_master_fd) }, response);
                     crate::log!("Replied to DSR 5n status query from PTY fd {}", self.grid.pty_master_fd);
                 } else if code == 6 {
-                    // Neovim, Fish, Bash asking for cursor coordinates!
-                    // Respond with pane-relative coordinates!
                     let response = if is_private {
                         format!("\x1b[?{};{}R", self.grid.cursor_row + 1, self.grid.cursor_col + 1)
                     } else {
@@ -918,37 +1027,36 @@ impl<'a> Perform for VteDispatcher<'a> {
                 }
             }
             // Save Cursor (ANSI.SYS / SCO: \x1b[s)
-            's' if intermediates.is_empty() => {
+            b's' if intermediates.is_empty() => {
                 self.grid.saved_cursor_pos = (self.grid.cursor_col, self.grid.cursor_row);
             }
             // Restore Cursor (ANSI.SYS / SCO: \x1b[u)
-            'u' if intermediates.is_empty() => {
+            b'u' if intermediates.is_empty() => {
                 self.grid.cursor_col = self.grid.saved_cursor_pos.0.min(self.grid.width.saturating_sub(1));
                 self.grid.cursor_row = self.grid.saved_cursor_pos.1.min(self.grid.height.saturating_sub(1));
                 self.viewport.cursor_col = self.grid.cursor_col as u16;
                 self.viewport.cursor_row = self.grid.cursor_row as u16;
             }
             // Kitty keyboard protocol query (\x1b[?u)
-            'u' if is_private => {
+            b'u' if is_private => {
                 let response = b"\x1b[?0u";
                 let _ = nix::unistd::write(&unsafe { std::os::fd::BorrowedFd::borrow_raw(self.grid.pty_master_fd) }, response);
                 crate::log!("Replied to Kitty keyboard query from PTY fd {}", self.grid.pty_master_fd);
             }
-            // Kitty keyboard protocol flags (\x1b[=5u, \x1b[=0u, \x1b[>1u, etc.)
-            'u' if intermediates.first() == Some(&b'=') || intermediates.first() == Some(&b'>') || intermediates.first() == Some(&b'<') => {
-                // Progressive enhancement flags: acknowledge or ignore; DO NOT restore cursor!
-            }
+            // Kitty keyboard protocol flags
+            b'u' if intermediates.first() == Some(&b'=') || intermediates.first() == Some(&b'>') || intermediates.first() == Some(&b'<') => {}
             // Mode Set/Reset (DECSET / DECRST)
-            'h' if is_private => {
-                for param in params.iter().flat_map(|p| p.iter().copied()) {
+            b'h' if is_private => {
+                for idx in 0..params.len() {
+                    let param = params.values[idx];
                     match param {
-                        1 => self.grid.cursor_key_mode = true, // DECCKM (Application Cursor Keys)
-                        7 => self.grid.auto_wrap = true, // DECAWM (Auto-wrap Mode)
+                        1 => self.grid.cursor_key_mode = true,
+                        7 => self.grid.auto_wrap = true,
                         25 => self.grid.cursor_style.visible = true,
                         1000 | 1002 | 1003 | 1006 => self.grid.mouse_reporting = true,
                         1004 => self.grid.focus_reporting = true,
                         2004 => self.grid.bracketed_paste = true,
-                        2026 => self.grid.sync_output = true, // Begin Synchronized Output
+                        2026 => self.grid.sync_output = true,
                         1049 | 1047 | 47 => {
                             if !self.grid.alternate_screen {
                                 self.grid.normalize_rows();
@@ -966,16 +1074,17 @@ impl<'a> Perform for VteDispatcher<'a> {
                     }
                 }
             }
-            'l' if is_private => {
-                for param in params.iter().flat_map(|p| p.iter().copied()) {
+            b'l' if is_private => {
+                for idx in 0..params.len() {
+                    let param = params.values[idx];
                     match param {
-                        1 => self.grid.cursor_key_mode = false, // DECCKM (Normal Cursor Keys)
-                        7 => self.grid.auto_wrap = false, // DECAWM (Auto-wrap Off)
+                        1 => self.grid.cursor_key_mode = false,
+                        7 => self.grid.auto_wrap = false,
                         25 => self.grid.cursor_style.visible = false,
                         1000 | 1002 | 1003 | 1006 => self.grid.mouse_reporting = false,
                         1004 => self.grid.focus_reporting = false,
                         2004 => self.grid.bracketed_paste = false,
-                        2026 => self.grid.sync_output = false, // End Synchronized Output
+                        2026 => self.grid.sync_output = false,
                         1049 | 1047 | 47 => {
                             if self.grid.alternate_screen {
                                 if let Some(saved) = self.grid.saved_primary_cells.take() {
@@ -996,25 +1105,25 @@ impl<'a> Perform for VteDispatcher<'a> {
                 }
             }
             // Standard Modes (SM / RM)
-            'h' if !is_private => {
-                for param in params.iter().flat_map(|p| p.iter().copied()) {
-                    match param {
-                        4 => self.grid.insert_mode = true, // IRM (Insert Mode)
-                        _ => {}
+            b'h' if !is_private => {
+                for idx in 0..params.len() {
+                    let param = params.values[idx];
+                    if param == 4 {
+                        self.grid.insert_mode = true;
                     }
                 }
             }
-            'l' if !is_private => {
-                for param in params.iter().flat_map(|p| p.iter().copied()) {
-                    match param {
-                        4 => self.grid.insert_mode = false, // IRM (Replace Mode)
-                        _ => {}
+            b'l' if !is_private => {
+                for idx in 0..params.len() {
+                    let param = params.values[idx];
+                    if param == 4 {
+                        self.grid.insert_mode = false;
                     }
                 }
             }
             // DECSCUSR - Set Cursor Style (\x1b[n q)
-            'q' if intermediates.first() == Some(&b' ') => {
-                let code = params.iter().next().and_then(|p| p.first()).copied().unwrap_or(1);
+            b'q' if intermediates.first() == Some(&b' ') => {
+                let code = params.get(0, 1);
                 match code {
                     1 => {
                         self.grid.cursor_style.shape = crate::cursor::CursorShape::Block;
@@ -1044,12 +1153,12 @@ impl<'a> Perform for VteDispatcher<'a> {
                 }
             }
             // XTVERSION (\x1b[>0q)
-            'q' if intermediates.first() == Some(&b'>') => {
+            b'q' if intermediates.first() == Some(&b'>') => {
                 let response = b"\x1bP>|smux(0.1)\x1b\\";
                 let _ = nix::unistd::write(&unsafe { std::os::fd::BorrowedFd::borrow_raw(self.grid.pty_master_fd) }, response);
             }
             // Soft Terminal Reset (DECSTR: \x1b[!p)
-            'p' if intermediates.first() == Some(&b'!') => {
+            b'p' if intermediates.first() == Some(&b'!') || params.has_prefix_bang => {
                 self.grid.scroll_top = 0;
                 self.grid.scroll_bottom = self.grid.height.saturating_sub(1);
                 self.grid.cursor_col = 0;
@@ -1073,9 +1182,8 @@ impl<'a> Perform for VteDispatcher<'a> {
         }
     }
 
-    fn esc_dispatch(&mut self, intermediates: &[u8], _ignore: bool, byte: u8) {
+    fn esc_dispatch(&mut self, intermediates: &[u8], byte: u8) {
         if intermediates.first() == Some(&b'(') {
-            // Designate G0 Character Set
             match byte {
                 b'0' => self.grid.g0_charset = Charset::DecSpecialGraphics,
                 _ => self.grid.g0_charset = Charset::Ascii,
@@ -1084,7 +1192,6 @@ impl<'a> Perform for VteDispatcher<'a> {
         }
 
         if intermediates.first() == Some(&b')') {
-            // Designate G1 Character Set
             match byte {
                 b'0' => self.grid.g1_charset = Charset::DecSpecialGraphics,
                 _ => self.grid.g1_charset = Charset::Ascii,
@@ -1157,6 +1264,7 @@ impl<'a> Perform for VteDispatcher<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::parser::SmuxParser;
 
     #[test]
     fn test_xterm_256_colors() {
@@ -1175,7 +1283,7 @@ mod tests {
         let mut viewport = Viewport::new(0, 0, 20, 10);
         let mut status = PaneRecordStore::new();
 
-        let mut parser = vte::Parser::new();
+        let mut parser = SmuxParser::new();
         let mut dispatcher = VteDispatcher {
             grid: &mut grid,
             scrollback: &mut scrollback,
@@ -1212,7 +1320,7 @@ mod tests {
         let mut viewport = Viewport::new(0, 0, 40, 20);
         let mut status = PaneRecordStore::new();
 
-        let mut parser = vte::Parser::new();
+        let mut parser = SmuxParser::new();
         let mut dispatcher = VteDispatcher {
             grid: &mut grid,
             scrollback: &mut scrollback,
@@ -1246,7 +1354,7 @@ mod tests {
         let mut viewport = Viewport::new(0, 0, 40, 20);
         let mut status = PaneRecordStore::new();
 
-        let mut parser = vte::Parser::new();
+        let mut parser = SmuxParser::new();
         let mut dispatcher = VteDispatcher {
             grid: &mut grid,
             scrollback: &mut scrollback,
@@ -1274,7 +1382,7 @@ mod tests {
         let mut viewport = Viewport::new(0, 0, 40, 20);
         let mut status = PaneRecordStore::new();
 
-        let mut parser = vte::Parser::new();
+        let mut parser = SmuxParser::new();
         let mut dispatcher = VteDispatcher {
             grid: &mut grid,
             scrollback: &mut scrollback,
@@ -1304,7 +1412,7 @@ mod tests {
         let mut viewport = Viewport::new(0, 0, 40, 20);
         let mut status = PaneRecordStore::new();
 
-        let mut parser = vte::Parser::new();
+        let mut parser = SmuxParser::new();
         let mut dispatcher = VteDispatcher {
             grid: &mut grid,
             scrollback: &mut scrollback,
@@ -1348,7 +1456,7 @@ mod tests {
         let mut viewport = Viewport::new(0, 0, 40, 20);
         let mut status = PaneRecordStore::new();
 
-        let mut parser = vte::Parser::new();
+        let mut parser = SmuxParser::new();
         let mut dispatcher = VteDispatcher {
             grid: &mut grid,
             scrollback: &mut scrollback,
@@ -1379,7 +1487,7 @@ mod tests {
         let mut viewport = Viewport::new(0, 0, 40, 20);
         let mut status = PaneRecordStore::new();
 
-        let mut parser = vte::Parser::new();
+        let mut parser = SmuxParser::new();
         let mut dispatcher = VteDispatcher {
             grid: &mut grid,
             scrollback: &mut scrollback,
@@ -1417,7 +1525,7 @@ mod tests {
         let mut viewport = Viewport::new(0, 0, 40, 20);
         let mut status = PaneRecordStore::new();
 
-        let mut parser = vte::Parser::new();
+        let mut parser = SmuxParser::new();
         let mut dispatcher = VteDispatcher {
             grid: &mut grid,
             scrollback: &mut scrollback,

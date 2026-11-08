@@ -6,7 +6,6 @@ edition = "2024"
 [dependencies]
 bytemuck = { version = "1.25.2", features = ["derive"] }
 calloop = { version = "0.14.5", features = ["signals", "nix"] }
-vte = "0.14"
 unicode-width = "0.2"
 nix = { path = "../nix", features = [
     "mman",
