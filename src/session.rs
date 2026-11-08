@@ -75,7 +75,6 @@ impl Pane {
         self.viewport.scroll_offset = (self.viewport.scroll_offset + lines).min(max_scroll);
         if let Some(cm) = &mut self.copy_mode {
             cm.scroll_offset = self.viewport.scroll_offset;
-            cm.selection_anchor = None;
         }
         self.viewport.damage.mark_all(self.grid.height);
     }
@@ -84,9 +83,8 @@ impl Pane {
         self.viewport.scroll_offset = self.viewport.scroll_offset.saturating_sub(lines);
         if let Some(cm) = &mut self.copy_mode {
             cm.scroll_offset = self.viewport.scroll_offset;
-            cm.selection_anchor = None;
         }
-        if self.viewport.scroll_offset == 0 {
+        if self.viewport.scroll_offset == 0 && self.copy_mode.as_ref().map_or(true, |cm| cm.selection_anchor.is_none()) {
             self.copy_mode = None;
         }
         self.viewport.damage.mark_all(self.viewport.height as usize);
@@ -96,6 +94,34 @@ impl Pane {
         self.viewport.scroll_offset = 0;
         self.copy_mode = None;
         self.viewport.damage.mark_all(self.viewport.height as usize);
+    }
+
+    #[inline(always)]
+    pub fn viewport_row_to_abs_line(&self, r: usize) -> usize {
+        let head = self.buffer.head();
+        let scroll_offset = self.viewport.scroll_offset;
+        if scroll_offset == 0 {
+            head + r
+        } else {
+            let vh = self.viewport.height as usize;
+            let start_line = head.saturating_sub(vh + scroll_offset);
+            start_line + r
+        }
+    }
+
+    #[inline(always)]
+    pub fn get_abs_line_cells(&self, abs_line: usize) -> &[TerminalCell] {
+        let head = self.buffer.head();
+        if abs_line < head {
+            self.buffer.get_line(abs_line)
+        } else {
+            let grid_row = abs_line - head;
+            if grid_row < self.grid.height {
+                self.grid.row_cells(grid_row)
+            } else {
+                &[]
+            }
+        }
     }
 
     pub fn extract_selected_text(
@@ -110,34 +136,10 @@ impl Pane {
         };
 
         let mut lines = Vec::new();
-        let scroll_offset = self.viewport.scroll_offset;
-
-        for row in p1.1..=p2.1 {
-            let col_start = if row == p1.1 { p1.0 } else { 0 };
-            let row_cells: &[TerminalCell] = if scroll_offset == 0 {
-                if row < self.grid.height {
-                    self.grid.row_cells(row)
-                } else {
-                    &[]
-                }
-            } else {
-                let head = self.buffer.head();
-                let vh = self.viewport.height as usize;
-                let start_line = head.saturating_sub(vh + scroll_offset);
-                let line_idx = start_line + row;
-                if line_idx < head {
-                    self.buffer.get_line(line_idx)
-                } else {
-                    let grid_row = line_idx - head;
-                    if grid_row < self.grid.height {
-                        self.grid.row_cells(grid_row)
-                    } else {
-                        &[]
-                    }
-                }
-            };
-
-            let col_end = if row == p2.1 {
+        for abs_line in p1.1..=p2.1 {
+            let row_cells = self.get_abs_line_cells(abs_line);
+            let col_start = if abs_line == p1.1 { p1.0 } else { 0 };
+            let col_end = if abs_line == p2.1 {
                 (p2.0 + 1).min(row_cells.len())
             } else {
                 row_cells.len()
@@ -165,34 +167,10 @@ impl Pane {
         };
 
         let mut res = Vec::new();
-        let scroll_offset = self.viewport.scroll_offset;
-
-        for row in p1.1..=p2.1 {
-            let col_start = if row == p1.1 { p1.0 } else { 0 };
-            let row_cells: &[TerminalCell] = if scroll_offset == 0 {
-                if row < self.grid.height {
-                    self.grid.row_cells(row)
-                } else {
-                    &[]
-                }
-            } else {
-                let head = self.buffer.head();
-                let vh = self.viewport.height as usize;
-                let start_line = head.saturating_sub(vh + scroll_offset);
-                let line_idx = start_line + row;
-                if line_idx < head {
-                    self.buffer.get_line(line_idx)
-                } else {
-                    let grid_row = line_idx - head;
-                    if grid_row < self.grid.height {
-                        self.grid.row_cells(grid_row)
-                    } else {
-                        &[]
-                    }
-                }
-            };
-
-            let col_end = if row == p2.1 {
+        for abs_line in p1.1..=p2.1 {
+            let row_cells = self.get_abs_line_cells(abs_line);
+            let col_start = if abs_line == p1.1 { p1.0 } else { 0 };
+            let col_end = if abs_line == p2.1 {
                 (p2.0 + 1).min(row_cells.len())
             } else {
                 row_cells.len()
@@ -878,7 +856,8 @@ impl Session {
 
         // 1. Tab Bar hit-testing
         let tab_row_1based = self.tab_bar.row(self.screen_rows) + 1;
-        if row == tab_row_1based {
+        let is_drag_or_release = matches!(event.kind, MouseEventKind::Drag(_) | MouseEventKind::Release(_));
+        if row == tab_row_1based && !is_drag_or_release {
             match event.kind {
                 MouseEventKind::Press(MouseButton::Left) => {
                     let col_0 = col.saturating_sub(1);
@@ -928,7 +907,13 @@ impl Session {
 
         let pane_id = match hit_pane_id {
             Some(id) => id,
-            None => return,
+            None => {
+                if is_drag_or_release {
+                    active_tab.active_pane_id
+                } else {
+                    return;
+                }
+            }
         };
 
         if let MouseEventKind::Press(MouseButton::Left) = event.kind {
@@ -980,22 +965,37 @@ impl Session {
                 }
             }
             MouseEventKind::Press(MouseButton::Left) => {
-                let local_col = (col.saturating_sub(pane_cx)).saturating_sub(1) as usize;
-                let local_row = (row.saturating_sub(pane_cy)).saturating_sub(1) as usize;
+                let max_col = pane_cw.saturating_sub(1) as usize;
+                let max_row = pane_ch.saturating_sub(1) as usize;
+                let local_col = ((col.saturating_sub(pane_cx)).saturating_sub(1) as usize).min(max_col);
+                let local_row = ((row.saturating_sub(pane_cy)).saturating_sub(1) as usize).min(max_row);
+                let abs_line = pane.viewport_row_to_abs_line(local_row);
                 if pane.copy_mode.is_none() {
                     pane.copy_mode = Some(CopyModeState::new(local_col, local_row));
                 }
                 if let Some(cm) = &mut pane.copy_mode {
                     cm.cursor_col = local_col;
                     cm.cursor_row = local_row;
-                    cm.start_selection();
+                    cm.selection_anchor = Some((local_col, abs_line));
                 }
                 pane.viewport.damage.mark_all(pane.viewport.height as usize);
                 self.needs_render = true;
             }
             MouseEventKind::Drag(MouseButton::Left) => {
-                let local_col = (col.saturating_sub(pane_cx)).saturating_sub(1) as usize;
-                let local_row = (row.saturating_sub(pane_cy)).saturating_sub(1) as usize;
+                // Auto-scroll when dragging past top or bottom of pane
+                if row <= pane_cy + 1 {
+                    pane.scroll_up(1);
+                } else if row >= pane_cy + pane_ch {
+                    if pane.viewport.scroll_offset > 0 {
+                        pane.scroll_down(1);
+                    }
+                }
+
+                let max_col = pane_cw.saturating_sub(1) as usize;
+                let max_row = pane_ch.saturating_sub(1) as usize;
+                let local_col = ((col.saturating_sub(pane_cx)).saturating_sub(1) as usize).min(max_col);
+                let local_row = ((row.saturating_sub(pane_cy)).saturating_sub(1) as usize).min(max_row);
+                let abs_line = pane.viewport_row_to_abs_line(local_row);
                 if pane.copy_mode.is_none() {
                     pane.copy_mode = Some(CopyModeState::new(local_col, local_row));
                 }
@@ -1003,17 +1003,19 @@ impl Session {
                     cm.cursor_col = local_col;
                     cm.cursor_row = local_row;
                     if cm.selection_anchor.is_none() {
-                        cm.start_selection();
+                        cm.selection_anchor = Some((local_col, abs_line));
                     }
                 }
                 pane.viewport.damage.mark_all(pane.viewport.height as usize);
                 self.needs_render = true;
             }
             MouseEventKind::Release(MouseButton::Left) => {
-                let selection = pane.copy_mode.as_ref().and_then(|cm| {
-                    cm.selection_anchor.map(|anchor| (anchor, (cm.cursor_col, cm.cursor_row)))
-                });
                 let is_live = pane.viewport.scroll_offset == 0;
+                let cur_row = pane.copy_mode.as_ref().map_or(0, |cm| cm.cursor_row);
+                let cur_abs_line = pane.viewport_row_to_abs_line(cur_row);
+                let selection = pane.copy_mode.as_ref().and_then(|cm| {
+                    cm.selection_anchor.map(|anchor| (anchor, (cm.cursor_col, cur_abs_line)))
+                });
                 let mut copied_text = None;
                 if let Some((anchor, target)) = selection {
                     if anchor != target {
@@ -1189,24 +1191,22 @@ impl Session {
                         break;
                     }
                     let line_idx = start_line + r;
-                    if line_idx < head {
-                        let line_cells = pane.buffer.get_line(line_idx);
-                        let front_row = self.compositor.front_row_mut(screen_r);
-                        let copy_len = line_cells.len().min(inner_w);
-                        if is_single_pane {
-                            front_row[..copy_len].copy_from_slice(&line_cells[..copy_len]);
-                            if copy_len < inner_w {
-                                front_row[copy_len..inner_w].fill(TerminalCell::default());
+                    let line_cells = pane.get_abs_line_cells(line_idx);
+                    let front_row = self.compositor.front_row_mut(screen_r);
+                    let copy_len = line_cells.len().min(inner_w);
+                    if is_single_pane {
+                        front_row[..copy_len].copy_from_slice(&line_cells[..copy_len]);
+                        if copy_len < inner_w {
+                            front_row[copy_len..inner_w].fill(TerminalCell::default());
+                        }
+                    } else {
+                        for c in 0..copy_len {
+                            if inner_x + c < self.screen_cols as usize {
+                                front_row[inner_x + c] = line_cells[c];
                             }
-                        } else {
-                            for c in 0..copy_len {
-                                if inner_x + c < self.screen_cols as usize {
-                                    front_row[inner_x + c] = line_cells[c];
-                                }
-                            }
-                            for c in (inner_x + copy_len)..(inner_x + inner_w).min(self.screen_cols as usize) {
-                                front_row[c] = TerminalCell::default();
-                            }
+                        }
+                        for c in (inner_x + copy_len)..(inner_x + inner_w).min(self.screen_cols as usize) {
+                            front_row[c] = TerminalCell::default();
                         }
                     }
                     self.compositor.damage.mark_row(screen_r);
@@ -1217,30 +1217,32 @@ impl Session {
             // Apply visual selection highlight if copy mode has an active selection
             if let Some(ref cm) = pane.copy_mode {
                 if let Some(anchor) = cm.selection_anchor {
-                    let target = (cm.cursor_col, cm.cursor_row);
+                    let cur_abs_line = pane.viewport_row_to_abs_line(cm.cursor_row);
+                    let target = (cm.cursor_col, cur_abs_line);
                     let (p1, p2) = if anchor.1 < target.1 || (anchor.1 == target.1 && anchor.0 <= target.0) {
                         (anchor, target)
                     } else {
                         (target, anchor)
                     };
-                    for r in p1.1..=p2.1 {
-                        if r >= inner_h {
-                            break;
+                    for r in 0..inner_h {
+                        let r_abs_line = pane.viewport_row_to_abs_line(r);
+                        if r_abs_line < p1.1 || r_abs_line > p2.1 {
+                            continue;
                         }
                         let screen_r = inner_y + r;
                         if screen_r >= self.screen_rows as usize {
                             break;
                         }
-                        let c_start = if r == p1.1 { p1.0 } else { 0 };
-                        let c_end = if r == p2.1 { (p2.0 + 1).min(inner_w) } else { inner_w };
+                        let c_start = if r_abs_line == p1.1 { p1.0 } else { 0 };
+                        let c_end = if r_abs_line == p2.1 { (p2.0 + 1).min(inner_w) } else { inner_w };
+                        if c_start >= c_end || c_start >= inner_w {
+                            continue;
+                        }
                         let front_row = self.compositor.front_row_mut(screen_r);
-                        for c in c_start..c_end {
-                            let sc = inner_x + c;
-                            if sc < self.screen_cols as usize {
-                                front_row[sc].attr |= 4; // reverse video
-                                front_row[sc].bg_color = 0x283457FF; // TokyoNight selection blue
-                                front_row[sc].fg_color = 0xFFFFFFFF;
-                            }
+                        for sc in (inner_x + c_start)..(inner_x + c_end).min(self.screen_cols as usize) {
+                            front_row[sc].attr |= 4; // reverse video
+                            front_row[sc].bg_color = 0x283457FF; // TokyoNight selection blue
+                            front_row[sc].fg_color = 0xFFFFFFFF;
                         }
                         self.compositor.damage.mark_row(screen_r);
                     }
@@ -2285,14 +2287,14 @@ mod tests {
             row: 5,
         });
 
-        // Verify selection_anchor is exactly local_row=3, NOT local_row + 10 = 13!
+        // Verify selection_anchor stores the absolute buffer line index (line 30)
         {
             let active_tab = &session.tabs[session.active_tab_idx];
             let pane = active_tab.panes.get(&pane_id).unwrap();
             let cm = pane.copy_mode.as_ref().unwrap();
             assert_eq!(cm.cursor_col, 0);
             assert_eq!(cm.cursor_row, 3);
-            assert_eq!(cm.selection_anchor, Some((0, 3)), "Anchor must match clicked position without scroll_offset offset");
+            assert_eq!(cm.selection_anchor, Some((0, 30)), "Anchor must store the absolute buffer line index");
         }
 
         // Mouse Drag to col=12, row=5 ("history line")
@@ -2316,5 +2318,77 @@ mod tests {
         });
 
         assert_eq!(session.clipboard_buffer, "history line");
+    }
+
+    #[test]
+    fn test_mouse_drag_cross_window_scrolling_selection() {
+        use nix::unistd::pipe;
+        use calloop::EventLoop;
+
+        let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
+        let loop_handle = event_loop.handle();
+        let (stdout_r, stdout_w) = pipe().unwrap();
+        let _keep_stdout_alive = stdout_r;
+
+        let mut session = Session::new(loop_handle, stdout_w, 80, 24, String::new());
+        let (pty_r, pty_w) = pipe().unwrap();
+        let _keep_pty_alive = pty_r;
+
+        let viewport = Viewport::new(0, 1, 80, 23);
+        let pane_id = session.add_pane(pty_w, viewport).unwrap();
+
+        // Populate pane buffer with 100 lines of history
+        {
+            let active_tab = &mut session.tabs[session.active_tab_idx];
+            let pane = active_tab.panes.get_mut(&pane_id).unwrap();
+            for i in 0..100 {
+                let mut line = vec![TerminalCell::default(); 80];
+                let text = format!("long history line {:03}", i);
+                for (ci, ch) in text.chars().enumerate() {
+                    line[ci] = TerminalCell::new(ch, 0xFFFFFFFF, 0x00000000);
+                }
+                pane.buffer.append_line(&line);
+            }
+        }
+
+        // 1. Mouse Press at col=1, row=15 while on live screen (scroll_offset == 0)
+        // Row 15 corresponds to live grid row 13 (pane_cy=1, col/row 1-based)
+        session.handle_mouse_event(&MouseEvent {
+            kind: MouseEventKind::Press(MouseButton::Left),
+            col: 1,
+            row: 15,
+        });
+
+        // 2. Drag to the top border (row=1) multiple times to auto-scroll up into history
+        // Each drag at top border scrolls up by 1 line
+        for _ in 0..30 {
+            session.handle_mouse_event(&MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                col: 1,
+                row: 1, // top border -> auto-scrolls up
+            });
+        }
+
+        // Verify that pane has scrolled up by 30 lines
+        {
+            let active_tab = &session.tabs[session.active_tab_idx];
+            let pane = active_tab.panes.get(&pane_id).unwrap();
+            assert_eq!(pane.viewport.scroll_offset, 30);
+            let cm = pane.copy_mode.as_ref().unwrap();
+            // Anchor must still be locked to line 100 + 13 = 113!
+            assert_eq!(cm.selection_anchor, Some((0, 113)));
+        }
+
+        // 3. User releases mouse button at col=21, row=2 (top row of scrolled viewport)
+        session.handle_mouse_event(&MouseEvent {
+            kind: MouseEventKind::Release(MouseButton::Left),
+            col: 21,
+            row: 2,
+        });
+
+        // The copied text must span across multiple screens from line 47 up to line 113!
+        let lines: Vec<&str> = session.clipboard_buffer.lines().collect();
+        assert!(lines.len() >= 30, "Selection must span across scrolled history (actual lines: {})", lines.len());
+        assert!(lines.first().unwrap().contains("long history line"));
     }
 }

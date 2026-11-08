@@ -406,13 +406,20 @@ fn main() -> io::Result<()> {
                                 return Ok(PostAction::Continue);
                             }
                             b'v' | b' ' => {
+                                let mut start_sel = None;
                                 if let Some(cm) = &mut pane.copy_mode {
                                     if cm.selection_anchor.is_none() {
-                                        cm.start_selection();
+                                        start_sel = Some((cm.cursor_col, cm.cursor_row));
                                     } else {
                                         cm.clear_selection();
                                     }
                                     session.needs_render = true;
+                                }
+                                if let Some((col, row)) = start_sel {
+                                    let abs_line = pane.viewport_row_to_abs_line(row);
+                                    if let Some(cm) = &mut pane.copy_mode {
+                                        cm.selection_anchor = Some((col, abs_line));
+                                    }
                                 }
                             }
                             b'/' => {
@@ -454,8 +461,11 @@ fn main() -> io::Result<()> {
                                 }
                             }
                             b'y' | b'\r' | b'\n' => {
+                                let cur_abs_line = pane.viewport_row_to_abs_line(
+                                    pane.copy_mode.as_ref().map_or(0, |cm| cm.cursor_row)
+                                );
                                 let selection = pane.copy_mode.as_ref().and_then(|cm| {
-                                    cm.selection_anchor.map(|anchor| (anchor, (cm.cursor_col, cm.cursor_row)))
+                                    cm.selection_anchor.map(|anchor| (anchor, (cm.cursor_col, cur_abs_line)))
                                 });
                                 if let Some((anchor, target)) = selection {
                                     let text = pane.extract_selected_text(anchor, target);
