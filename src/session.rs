@@ -1216,22 +1216,80 @@ impl Session {
                 }
                 r#"{"status":"error","message":"tab not found"}"#.to_string()
             }
-            "list-panes" => {
-                let active_tab = &self.tabs[self.active_tab_idx];
-                let mut list = Vec::new();
-                for (id, pane) in &active_tab.panes {
-                    list.push(format!(
-                        r#"{{"id":{},"x":{},"y":{},"width":{},"height":{},"active":{},"bytes":{},"cursor_col":{},"cursor_row":{}}}"#,
-                        id,
-                        pane.viewport.x,
-                        pane.viewport.y,
-                        pane.viewport.width,
-                        pane.viewport.height,
-                        *id == active_tab.active_pane_id,
-                        self.bytes_ingested,
-                        pane.grid.cursor_col,
-                        pane.grid.cursor_row,
+            "choose-tree" | "select" => {
+                self.open_choose_tree();
+                r#"{"status":"ok","message":"choose-tree opened"}"#.to_string()
+            }
+            "list-tree" | "tree" => {
+                let mut tabs_json = Vec::new();
+                for (tab_idx, tab) in self.tabs.iter().enumerate() {
+                    let mut panes_json = Vec::new();
+                    let mut pane_ids: Vec<u32> = tab.panes.keys().copied().collect();
+                    pane_ids.sort();
+                    for &p_id in &pane_ids {
+                        let pane = &tab.panes[&p_id];
+                        let proc_name = get_pane_process_name(&pane.pty_master)
+                            .unwrap_or_else(|| "shell".to_string());
+                        panes_json.push(format!(
+                            r#"{{"id":{},"active":{},"process":"{}","width":{},"height":{}}}"#,
+                            p_id,
+                            p_id == tab.active_pane_id,
+                            proc_name,
+                            pane.viewport.width,
+                            pane.viewport.height
+                        ));
+                    }
+                    tabs_json.push(format!(
+                        r#"{{"id":{},"title":"{}","active":{},"panes":[{}]}}"#,
+                        tab.id,
+                        tab.title,
+                        tab_idx == self.active_tab_idx,
+                        panes_json.join(",")
                     ));
+                }
+                format!(r#"{{"status":"ok","tree":[{}]}}"#, tabs_json.join(","))
+            }
+            "list-panes" => {
+                let all = parts.iter().any(|&p| p == "-a" || p == "--all");
+                let mut list = Vec::new();
+                if all {
+                    for (tab_idx, tab) in self.tabs.iter().enumerate() {
+                        let is_active_tab = tab_idx == self.active_tab_idx;
+                        let mut pids: Vec<u32> = tab.panes.keys().copied().collect();
+                        pids.sort();
+                        for id in pids {
+                            let pane = &tab.panes[&id];
+                            let proc_name = get_pane_process_name(&pane.pty_master)
+                                .unwrap_or_else(|| "shell".to_string());
+                            list.push(format!(
+                                r#"{{"id":{},"tab_id":{},"process":"{}","x":{},"y":{},"width":{},"height":{},"active":{}}}"#,
+                                id,
+                                tab.id,
+                                proc_name,
+                                pane.viewport.x,
+                                pane.viewport.y,
+                                pane.viewport.width,
+                                pane.viewport.height,
+                                is_active_tab && id == tab.active_pane_id,
+                            ));
+                        }
+                    }
+                } else {
+                    let active_tab = &self.tabs[self.active_tab_idx];
+                    for (id, pane) in &active_tab.panes {
+                        list.push(format!(
+                            r#"{{"id":{},"x":{},"y":{},"width":{},"height":{},"active":{},"bytes":{},"cursor_col":{},"cursor_row":{}}}"#,
+                            id,
+                            pane.viewport.x,
+                            pane.viewport.y,
+                            pane.viewport.width,
+                            pane.viewport.height,
+                            *id == active_tab.active_pane_id,
+                            self.bytes_ingested,
+                            pane.grid.cursor_col,
+                            pane.grid.cursor_row,
+                        ));
+                    }
                 }
                 format!(r#"{{"status":"ok","panes":[{}]}}"#, list.join(","))
             }
@@ -1260,19 +1318,72 @@ impl Session {
                     Err(e) => format!(r#"{{"status":"error","message":"{}"}}"#, e),
                 }
             }
-            "focus-pane" => {
+            "focus" | "focus-pane" => {
                 if parts.len() < 2 {
-                    return r#"{"status":"error","message":"missing pane_id"}"#.to_string();
+                    return r#"{"status":"error","message":"missing target (pane id, tab id, or process/title)"}"#.to_string();
                 }
-                if let Ok(target_id) = parts[1].parse::<u32>() {
-                    let active_tab = &mut self.tabs[self.active_tab_idx];
-                    if active_tab.panes.contains_key(&target_id) {
-                        active_tab.active_pane_id = target_id;
+                let query = parts[1];
+
+                // 1. Try parsing as numeric ID
+                if let Ok(num) = query.parse::<u32>() {
+                    // Check if matching any pane across all tabs
+                    for (tab_idx, tab) in self.tabs.iter_mut().enumerate() {
+                        if tab.panes.contains_key(&num) {
+                            let tab_id = tab.id;
+                            tab.active_pane_id = num;
+                            self.switch_to_tab(tab_idx);
+                            self.close_choose_tree();
+                            self.needs_render = true;
+                            return format!(r#"{{"status":"ok","focused_pane":{},"tab_id":{}}}"#, num, tab_id);
+                        }
+                    }
+
+                    // Check if matching tab ID
+                    if let Some(pos) = self.tabs.iter().position(|t| t.id == num) {
+                        self.switch_to_tab(pos);
+                        self.close_choose_tree();
                         self.needs_render = true;
-                        return r#"{"status":"ok"}"#.to_string();
+                        return format!(r#"{{"status":"ok","focused_tab":{}}}"#, num);
                     }
                 }
-                r#"{"status":"error","message":"pane not found"}"#.to_string()
+
+                // 2. Try matching tab title (e.g. "logs" or "#logs")
+                let query_clean = query.trim_start_matches('#');
+                if let Some(pos) = self.tabs.iter().position(|t| {
+                    t.title.eq_ignore_ascii_case(query)
+                        || t.title.trim_start_matches('#').eq_ignore_ascii_case(query_clean)
+                }) {
+                    let tab_id = self.tabs[pos].id;
+                    self.switch_to_tab(pos);
+                    self.close_choose_tree();
+                    self.needs_render = true;
+                    return format!(r#"{{"status":"ok","focused_tab":{}}}"#, tab_id);
+                }
+
+                // 3. Try matching pane process name
+                for (tab_idx, tab) in self.tabs.iter_mut().enumerate() {
+                    for (&p_id, pane) in &tab.panes {
+                        let proc_name = get_pane_process_name(&pane.pty_master)
+                            .or_else(|| {
+                                pane.program_status
+                                    .root
+                                    .as_ref()
+                                    .and_then(|r| r.app.clone().or_else(|| r.title.clone()))
+                            });
+                        if let Some(name) = proc_name {
+                            if name.eq_ignore_ascii_case(query) {
+                                let tab_id = tab.id;
+                                tab.active_pane_id = p_id;
+                                self.switch_to_tab(tab_idx);
+                                self.close_choose_tree();
+                                self.needs_render = true;
+                                return format!(r#"{{"status":"ok","focused_pane":{},"process":"{}","tab_id":{}}}"#, p_id, name, tab_id);
+                            }
+                        }
+                    }
+                }
+
+                format!(r#"{{"status":"error","message":"target '{}' not found"}}"#, query)
             }
             "close-pane" => {
                 let target_id = if parts.len() > 1 {
@@ -1740,5 +1851,73 @@ mod tests {
         assert!(session.choose_tree.is_none());
         assert_eq!(session.active_tab_idx, 0);
         assert_eq!(session.tabs[0].active_pane_id, p1);
+    }
+
+    #[test]
+    fn test_control_command_focus_and_tree() {
+        use nix::unistd::pipe;
+        use calloop::EventLoop;
+
+        let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
+        let loop_handle = event_loop.handle();
+        let (stdout_r, stdout_w) = pipe().unwrap();
+        let _keep_stdout_alive = stdout_r;
+
+        let mut session = Session::new(loop_handle, stdout_w, 120, 40, String::new());
+
+        // Tab 1 (id 1): Pane 1
+        let (pty_r1, pty_w1) = pipe().unwrap();
+        let _keep1 = pty_r1;
+        let p1 = session.add_pane(pty_w1, Viewport::new(0, 0, 120, 39)).unwrap();
+
+        // Split Tab 1 into Pane 2
+        let (pty_r2, pty_w2) = pipe().unwrap();
+        let _keep2 = pty_r2;
+        let p2 = session.split_active_pane(SplitAxis::Vertical, pty_w2).unwrap();
+
+        // Tab 2 (id 2, title "metrics"): Pane 3
+        let _ = session.create_new_tab(Some("metrics")).unwrap();
+        let (pty_r3, pty_w3) = pipe().unwrap();
+        let _keep3 = pty_r3;
+        let p3 = session.add_pane(pty_w3, Viewport::new(0, 0, 120, 39)).unwrap();
+
+        assert_eq!(session.active_tab_idx, 1);
+        assert_eq!(session.tabs[1].active_pane_id, p3);
+
+        // 1. Cross-tab focus pane by ID via "focus <pane_id>"
+        let res = session.dispatch_control_command(&format!("focus {}", p1));
+        assert!(res.contains(r#"status":"ok"#), "Result was: {}", res);
+        assert_eq!(session.active_tab_idx, 0, "Should have switched to Tab 0");
+        assert_eq!(session.tabs[0].active_pane_id, p1, "Should have focused Pane 1");
+
+        // 2. Focus pane in current tab via "focus-pane <pane_id>"
+        let res = session.dispatch_control_command(&format!("focus-pane {}", p2));
+        assert!(res.contains(r#"status":"ok"#));
+        assert_eq!(session.active_tab_idx, 0);
+        assert_eq!(session.tabs[0].active_pane_id, p2);
+
+        // 3. Focus tab by title via "focus metrics"
+        let res = session.dispatch_control_command("focus metrics");
+        assert!(res.contains(r#"status":"ok"#));
+        assert_eq!(session.active_tab_idx, 1);
+
+        // 4. Test "list-tree" returns JSON containing both tabs and all 3 panes
+        let tree_res = session.dispatch_control_command("list-tree");
+        assert!(tree_res.contains(r#""tree":[{"#));
+        assert!(tree_res.contains(r#""title":"metrics"#));
+        assert!(tree_res.contains(&format!(r#""id":{}"#, p1)));
+        assert!(tree_res.contains(&format!(r#""id":{}"#, p2)));
+        assert!(tree_res.contains(&format!(r#""id":{}"#, p3)));
+
+        // 5. Test "list-panes -a" lists all 3 panes across both tabs
+        let all_panes_res = session.dispatch_control_command("list-panes -a");
+        assert!(all_panes_res.contains(&format!(r#""id":{}"#, p1)));
+        assert!(all_panes_res.contains(&format!(r#""id":{}"#, p2)));
+        assert!(all_panes_res.contains(&format!(r#""id":{}"#, p3)));
+
+        // 6. Test "choose-tree" command opens the modal overlay
+        let ct_res = session.dispatch_control_command("choose-tree");
+        assert!(ct_res.contains(r#""status":"ok"#));
+        assert!(session.choose_tree.is_some());
     }
 }

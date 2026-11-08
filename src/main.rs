@@ -80,17 +80,21 @@ USAGE:
 
 COMMANDS:
     (no command)            Launch smux multiplexer session
+    focus <TARGET>          Focus pane or tab across the session (by ID, title, or process)
+    choose-tree             Open interactive choose-tree UI in active session
+    list-tree               List hierarchical tree of tabs and panes as JSON
     list-tabs               List all tabs
     new-tab [TITLE]         Create a new tab
-    select-tab <ID>         Switch to tab
+    select-tab <ID>         Switch to tab by ID
     close-tab [ID]          Close tab
-    list-panes              List all panes in active tab
+    list-panes [-a]         List panes (use -a to list across all tabs)
     split-pane [-v|-h]      Split active pane vertically or horizontally
-    focus-pane <ID>         Focus pane
+    focus-pane <ID>         Focus pane by ID across tabs
     close-pane [ID]         Close pane
     send-keys <KEYS>        Send raw keys to active pane
 
 KEYBINDINGS:
+    Ctrl+B w / W            Open interactive choose-tree window & pane selector
     Ctrl+B %                Split pane vertically
     Ctrl+B "                Split pane horizontally
     Ctrl+B c                Create new tab
