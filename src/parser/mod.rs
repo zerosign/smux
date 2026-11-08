@@ -150,6 +150,12 @@ impl SmuxParser {
                         self.intermediates = [0; 4];
                         self.inter_len = 0;
                         self.state = ParserState::Escape;
+                        // Fast chaining: if next byte is '[', enter CsiEntry directly
+                        if i < len && bytes[i] == b'[' {
+                            i += 1;
+                            self.params.reset();
+                            self.state = ParserState::CsiEntry;
+                        }
                     } else if b < 0x20 || b == 0x7F {
                         // C0 control character or DEL
                         if b != 0x7F {
@@ -304,40 +310,46 @@ impl SmuxParser {
                 }
 
                 ParserState::CsiParam => {
-                    let b = bytes[i];
-                    i += 1;
+                    while i < len {
+                        let b = bytes[i];
+                        i += 1;
 
-                    match b {
-                        b'0'..=b'9' => {
-                            self.params.push_digit(b - b'0');
-                        }
-                        b';' => {
-                            self.params.next_param();
-                        }
-                        b':' => {
-                            self.params.next_subparam();
-                        }
-                        0x20..=0x2F => {
-                            if (self.inter_len as usize) < self.intermediates.len() {
-                                self.intermediates[self.inter_len as usize] = b;
-                                self.inter_len += 1;
+                        match b {
+                            b'0'..=b'9' => {
+                                self.params.push_digit(b - b'0');
                             }
-                            self.state = ParserState::CsiIntermediate;
-                        }
-                        0x40..=0x7E => {
-                            self.params.finalize();
-                            handler.csi_dispatch(&self.params, &self.intermediates[..self.inter_len as usize], b);
-                            self.state = ParserState::Ground;
-                        }
-                        0x1B => {
-                            self.inter_len = 0;
-                            self.state = ParserState::Escape;
-                        }
-                        0x00..=0x1F => {
-                            handler.execute(b);
-                        }
-                        _ => {
-                            self.state = ParserState::CsiIgnore;
+                            b';' => {
+                                self.params.next_param();
+                            }
+                            b':' => {
+                                self.params.next_subparam();
+                            }
+                            0x20..=0x2F => {
+                                if (self.inter_len as usize) < self.intermediates.len() {
+                                    self.intermediates[self.inter_len as usize] = b;
+                                    self.inter_len += 1;
+                                }
+                                self.state = ParserState::CsiIntermediate;
+                                break;
+                            }
+                            0x40..=0x7E => {
+                                self.params.finalize();
+                                handler.csi_dispatch(&self.params, &self.intermediates[..self.inter_len as usize], b);
+                                self.state = ParserState::Ground;
+                                break;
+                            }
+                            0x1B => {
+                                self.inter_len = 0;
+                                self.state = ParserState::Escape;
+                                break;
+                            }
+                            0x00..=0x1F => {
+                                handler.execute(b);
+                            }
+                            _ => {
+                                self.state = ParserState::CsiIgnore;
+                                break;
+                            }
                         }
                     }
                 }

@@ -8,6 +8,25 @@ use crate::pen::Pen;
 use crate::ring::Buffer;
 
 #[inline(always)]
+pub fn fast_char_width(c: char) -> usize {
+    let cp = c as u32;
+    // Fast-path 1: Standard printable 7-bit ASCII
+    if cp >= 0x20 && cp <= 0x7E {
+        return 1;
+    }
+    // Fast-path 2: Box Drawing & Block Elements (0x2500..=0x259F)
+    if cp >= 0x2500 && cp <= 0x259F {
+        return 1;
+    }
+    // Fast-path 3: Common CJK Unified Ideographs (0x4E00..=0x9FFF) & Hangul Syllables (0xAC00..=0xD7A3)
+    if (cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0xAC00 && cp <= 0xD7A3) {
+        return 2;
+    }
+    // Fallback to unicode_width for full East Asian Width tables, combining marks, emojis
+    unicode_width::UnicodeWidthChar::width(c).unwrap_or(1)
+}
+
+#[inline(always)]
 pub fn xterm_256_to_rgb(idx: u8) -> u32 {
     if idx < 16 {
         const ANSI16: [u32; 16] = [
@@ -449,22 +468,55 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                 let pen_fg = self.grid.pen.fg;
                 let pen_bg = self.grid.pen.bg;
 
-                for (offset, &b) in chunk.iter().enumerate() {
-                    let cell_idx = start_idx + offset;
-                    if self.grid.cells[cell_idx].flags == 1 && (self.grid.cursor_col + offset) > 0 {
-                        self.grid.cells[cell_idx - 1] = TerminalCell::default();
+                // Quick scan: check if the overwrite range contains or borders any wide characters
+                let mut has_wide = false;
+                if (start_idx > 0 && self.grid.cells[start_idx].flags == 1)
+                    || (end_idx < self.grid.cells.len() && self.grid.cells[end_idx - 1].width == 2)
+                {
+                    has_wide = true;
+                } else {
+                    for c in &self.grid.cells[start_idx..end_idx] {
+                        if c.flags != 0 || c.width > 1 {
+                            has_wide = true;
+                            break;
+                        }
                     }
-                    let was_wide = self.grid.cells[cell_idx].width == 2;
-                    self.grid.cells[cell_idx] = TerminalCell {
-                        codepoint: b as u32,
+                }
+
+                if !has_wide {
+                    // Vectorized fast-path: contiguous 16-byte stores with zero per-cell branching
+                    let template = TerminalCell {
+                        codepoint: 0,
                         attr: pen_attr,
                         width: 1,
                         flags: 0,
                         fg_color: pen_fg,
                         bg_color: pen_bg,
                     };
-                    if was_wide && cell_idx + 1 < self.grid.cells.len() {
-                        self.grid.cells[cell_idx + 1] = TerminalCell::default();
+                    for (offset, &b) in chunk.iter().enumerate() {
+                        let mut cell = template;
+                        cell.codepoint = b as u32;
+                        self.grid.cells[start_idx + offset] = cell;
+                    }
+                } else {
+                    // Safe fallback for wide-character overwrites
+                    for (offset, &b) in chunk.iter().enumerate() {
+                        let cell_idx = start_idx + offset;
+                        if self.grid.cells[cell_idx].flags == 1 && (self.grid.cursor_col + offset) > 0 {
+                            self.grid.cells[cell_idx - 1] = TerminalCell::default();
+                        }
+                        let was_wide = self.grid.cells[cell_idx].width == 2;
+                        self.grid.cells[cell_idx] = TerminalCell {
+                            codepoint: b as u32,
+                            attr: pen_attr,
+                            width: 1,
+                            flags: 0,
+                            fg_color: pen_fg,
+                            bg_color: pen_bg,
+                        };
+                        if was_wide && cell_idx + 1 < self.grid.cells.len() {
+                            self.grid.cells[cell_idx + 1] = TerminalCell::default();
+                        }
                     }
                 }
 
@@ -527,7 +579,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             c
         };
 
-        let char_w = unicode_width::UnicodeWidthChar::width(c).unwrap_or(1);
+        let char_w = fast_char_width(c);
         if char_w == 0 {
             return;
         }
