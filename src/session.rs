@@ -71,7 +71,9 @@ impl Pane {
             ));
         }
         let head = self.buffer.head();
-        let max_scroll = head.saturating_sub(self.grid.height);
+        let total_lines = head + self.grid.height;
+        let vh = self.viewport.height as usize;
+        let max_scroll = total_lines.saturating_sub(vh);
         self.viewport.scroll_offset = (self.viewport.scroll_offset + lines).min(max_scroll);
         if let Some(cm) = &mut self.copy_mode {
             cm.scroll_offset = self.viewport.scroll_offset;
@@ -100,13 +102,10 @@ impl Pane {
     pub fn viewport_row_to_abs_line(&self, r: usize) -> usize {
         let head = self.buffer.head();
         let scroll_offset = self.viewport.scroll_offset;
-        if scroll_offset == 0 {
-            head + r
-        } else {
-            let vh = self.viewport.height as usize;
-            let start_line = head.saturating_sub(vh + scroll_offset);
-            start_line + r
-        }
+        let vh = self.viewport.height as usize;
+        let total_lines = head + self.grid.height;
+        let start_line = total_lines.saturating_sub(vh + scroll_offset);
+        start_line + r
     }
 
     #[inline(always)]
@@ -1184,7 +1183,8 @@ impl Session {
                 pane.viewport.damage.clear();
             } else {
                 let head = pane.buffer.head();
-                let start_line = head.saturating_sub(inner_h + scroll_offset);
+                let total_lines = head + pane.grid.height;
+                let start_line = total_lines.saturating_sub(inner_h + scroll_offset);
                 for r in 0..inner_h {
                     let screen_r = inner_y + r;
                     if screen_r >= self.screen_rows as usize {
@@ -2294,7 +2294,7 @@ mod tests {
             let cm = pane.copy_mode.as_ref().unwrap();
             assert_eq!(cm.cursor_col, 0);
             assert_eq!(cm.cursor_row, 3);
-            assert_eq!(cm.selection_anchor, Some((0, 30)), "Anchor must store the absolute buffer line index");
+            assert_eq!(cm.selection_anchor, Some((0, 53)), "Anchor must store the absolute buffer line index");
         }
 
         // Mouse Drag to col=12, row=5 ("history line")

@@ -126,6 +126,7 @@ pub struct PaneGrid {
     pub insert_mode: bool,
     pub saved_primary: Option<SavedPrimaryGrid>,
     pub saved_cursor_pos: (usize, usize),
+    pub saved_pen: Pen,
     pub row_offset: usize,
     pub sync_output: bool,
     pub is_ascii_active: bool,
@@ -161,6 +162,7 @@ impl PaneGrid {
             insert_mode: false,
             saved_primary: None,
             saved_cursor_pos: (0, 0),
+            saved_pen: Pen::DEFAULT,
             row_offset: 0,
             sync_output: false,
             is_ascii_active: true,
@@ -303,6 +305,7 @@ impl PaneGrid {
         viewport.cursor_col = 0;
         viewport.cursor_row = 0;
         self.saved_cursor_pos = (0, 0);
+        self.saved_pen = Pen::DEFAULT;
         self.alternate_screen = false;
         self.saved_primary = None;
         self.row_offset = 0;
@@ -375,6 +378,41 @@ impl PaneGrid {
             }
             return;
         }
+
+        self.normalize_rows();
+        viewport.damage.mark_all(self.height);
+
+        let src_start = (top + n) * self.width;
+        let dst_start = top * self.width;
+        let count = (bottom - top + 1 - n) * self.width;
+        if count > 0 {
+            self.cells.copy_within(src_start..src_start + count, dst_start);
+        }
+
+        let empty = self.erase_cell();
+        let clear_start = (bottom + 1 - n) * self.width;
+        let clear_end = (bottom + 1) * self.width;
+        for c in &mut self.cells[clear_start..clear_end] {
+            *c = empty;
+        }
+
+        for r in top..=bottom {
+            viewport.damage.mark_row(r);
+        }
+    }
+
+    #[inline(always)]
+    pub fn delete_line_region(
+        &mut self,
+        top: usize,
+        bottom: usize,
+        n: usize,
+        viewport: &mut Viewport,
+    ) {
+        if top >= bottom || bottom >= self.height || n == 0 {
+            return;
+        }
+        let n = n.min(bottom - top + 1);
 
         self.normalize_rows();
         viewport.damage.mark_all(self.height);
@@ -537,6 +575,15 @@ impl<'a> VteDispatcher<'a> {
                         self.grid.cursor_row = 0;
                         self.grid.row_offset = 0;
                         self.grid.alternate_screen = true;
+                        self.grid.clear_all_wide();
+                        self.viewport.damage.mark_all(self.grid.height);
+                    } else if mode == 1049 {
+                        for c in &mut self.grid.cells {
+                            *c = TerminalCell::default();
+                        }
+                        self.grid.cursor_col = 0;
+                        self.grid.cursor_row = 0;
+                        self.grid.row_offset = 0;
                         self.grid.clear_all_wide();
                         self.viewport.damage.mark_all(self.grid.height);
                     }
@@ -913,6 +960,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                             }
                         }
                         self.viewport.damage.mark_row(cur_row);
+                        self.grid.clear_row_wide(cur_row);
                         for r in (cur_row + 1)..self.grid.height {
                             let rs = self.grid.row_start(r);
                             for c in &mut self.grid.cells[rs..rs + self.grid.width] {
@@ -938,6 +986,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                             *c = empty;
                         }
                         self.viewport.damage.mark_row(cur_row);
+                        self.grid.clear_row_wide(cur_row);
                     }
                     2 => {
                         self.grid.row_offset = 0;
@@ -983,6 +1032,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                                 *c = empty;
                             }
                         }
+                        self.grid.clear_row_wide(self.grid.cursor_row);
                     }
                     _ => {}
                 }
@@ -1051,7 +1101,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                 let cur = self.grid.cursor_row;
                 if cur >= self.grid.scroll_top && cur <= self.grid.scroll_bottom {
                     let bot = self.grid.scroll_bottom;
-                    self.grid.scroll_up_region(cur, bot, n, self.scrollback, self.viewport);
+                    self.grid.delete_line_region(cur, bot, n, self.viewport);
                 }
             }
             // Erase Character (ECH)
@@ -1322,6 +1372,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                 self.grid.scroll_bottom = self.grid.height.saturating_sub(1);
                 // Cursor position is NOT changed by DECSTR per VT510 specification.
                 self.grid.saved_cursor_pos = (0, 0);
+                self.grid.saved_pen = Pen::DEFAULT;
                 self.grid.pen = Pen::DEFAULT;
                 self.grid.cursor_style = CursorStyle::DEFAULT;
                 self.grid.mouse_reporting = false;
@@ -1397,11 +1448,13 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             // DECSC - Save Cursor
             b'7' => {
                 self.grid.saved_cursor_pos = (self.grid.cursor_col, self.grid.cursor_row);
+                self.grid.saved_pen = self.grid.pen;
             }
             // DECRC - Restore Cursor
             b'8' => {
                 self.grid.cursor_col = self.grid.saved_cursor_pos.0.min(self.grid.width.saturating_sub(1));
                 self.grid.cursor_row = self.grid.saved_cursor_pos.1.min(self.grid.height.saturating_sub(1));
+                self.grid.pen = self.grid.saved_pen;
                 self.viewport.cursor_col = self.grid.cursor_col as u16;
                 self.viewport.cursor_row = self.grid.cursor_row as u16;
             }
@@ -1699,6 +1752,16 @@ mod tests {
         assert_eq!(dispatcher.scrollback.head(), 1);
         parser.advance(&mut dispatcher, b"\x1b[3J");
         assert_eq!(dispatcher.scrollback.head(), 0);
+
+        // Test Delete Line (DL: \x1b[M) does NOT append to scrollback even at row 0
+        parser.advance(&mut dispatcher, b"\x1b[1;1H\x1b[M");
+        assert_eq!(dispatcher.scrollback.head(), 0, "Delete Line must never pollute scrollback history");
+
+        // Test DECSC (\x1b7) saves pen and DECRC (\x1b8) restores pen
+        parser.advance(&mut dispatcher, b"\x1b[31m\x1b7\x1b[32m");
+        assert_eq!(dispatcher.grid.pen.fg, crate::pen::color::ansi(2)); // Green
+        parser.advance(&mut dispatcher, b"\x1b8");
+        assert_eq!(dispatcher.grid.pen.fg, crate::pen::color::ansi(1)); // Red restored
     }
 
     #[test]

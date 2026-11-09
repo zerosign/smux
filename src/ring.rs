@@ -102,6 +102,12 @@ impl Buffer {
             let dest = self.ptr.as_ptr().add(offset);
             let count = cells.len().min(self.cols);
             std::ptr::copy_nonoverlapping(cells.as_ptr(), dest, count);
+            if count < self.cols {
+                let empty = TerminalCell::default();
+                for i in count..self.cols {
+                    std::ptr::write(dest.add(i), empty);
+                }
+            }
         }
         self.head += 1;
     }
