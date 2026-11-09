@@ -90,6 +90,11 @@ impl Buffer {
     }
 
     #[inline(always)]
+    pub fn clear(&mut self) {
+        self.head = 0;
+    }
+
+    #[inline(always)]
     pub fn append_line(&mut self, cells: &[TerminalCell]) {
         let line_idx = self.head % self.capacity_lines;
         let offset = line_idx * (self.line_bytes / std::mem::size_of::<TerminalCell>());

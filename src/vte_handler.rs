@@ -377,6 +377,7 @@ impl PaneGrid {
         }
 
         self.normalize_rows();
+        viewport.damage.mark_all(self.height);
 
         let src_start = (top + n) * self.width;
         let dst_start = top * self.width;
@@ -427,6 +428,7 @@ impl PaneGrid {
         }
 
         self.normalize_rows();
+        viewport.damage.mark_all(self.height);
 
         let src_start = top * self.width;
         let dst_start = (top + n) * self.width;
@@ -917,6 +919,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                                 *c = empty;
                             }
                             self.viewport.damage.mark_row(r);
+                            self.grid.clear_row_wide(r);
                         }
                     }
                     1 => {
@@ -927,6 +930,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                                 *c = empty;
                             }
                             self.viewport.damage.mark_row(r);
+                            self.grid.clear_row_wide(r);
                         }
                         let r_start = self.grid.row_start(cur_row);
                         let end = (r_start + self.grid.cursor_col + 1).min(r_start + self.grid.width);
@@ -935,12 +939,16 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                         }
                         self.viewport.damage.mark_row(cur_row);
                     }
-                    2 | 3 => {
+                    2 => {
                         self.grid.row_offset = 0;
                         for c in &mut self.grid.cells {
                             *c = empty;
                         }
+                        self.grid.clear_all_wide();
                         self.viewport.damage.mark_all(self.grid.height);
+                    }
+                    3 => {
+                        self.scrollback.clear();
                     }
                     _ => {}
                 }
@@ -993,7 +1001,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                 self.viewport.cursor_row = self.grid.cursor_row as u16;
             }
             // Set Scrolling Region (DECSTBM)
-            b'r' => {
+            b'r' if !is_private => {
                 let top = params.get(0, 1) as usize;
                 let bot = params.get(1, self.grid.height as u16) as usize;
                 let top = if top == 0 { 0 } else { top.saturating_sub(1) }.min(self.grid.height.saturating_sub(1));
@@ -1004,6 +1012,10 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                 } else {
                     self.grid.scroll_top = 0;
                     self.grid.scroll_bottom = self.grid.height.saturating_sub(1);
+                }
+                if self.grid.row_offset != 0 {
+                    self.grid.normalize_rows();
+                    self.viewport.damage.mark_all(self.grid.height);
                 }
                 self.grid.cursor_row = 0;
                 self.grid.cursor_col = 0;
@@ -1222,11 +1234,11 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                 }
             }
             // Save Cursor (ANSI.SYS / SCO: \x1b[s)
-            b's' if intermediates.is_empty() => {
+            b's' if !is_private && intermediates.is_empty() => {
                 self.grid.saved_cursor_pos = (self.grid.cursor_col, self.grid.cursor_row);
             }
             // Restore Cursor (ANSI.SYS / SCO: \x1b[u)
-            b'u' if intermediates.is_empty() => {
+            b'u' if !is_private && intermediates.is_empty() => {
                 self.grid.cursor_col = self.grid.saved_cursor_pos.0.min(self.grid.width.saturating_sub(1));
                 self.grid.cursor_row = self.grid.saved_cursor_pos.1.min(self.grid.height.saturating_sub(1));
                 self.viewport.cursor_col = self.grid.cursor_col as u16;
@@ -1308,10 +1320,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             b'p' if intermediates.first() == Some(&b'!') || params.has_prefix_bang => {
                 self.grid.scroll_top = 0;
                 self.grid.scroll_bottom = self.grid.height.saturating_sub(1);
-                self.grid.cursor_col = 0;
-                self.grid.cursor_row = 0;
-                self.viewport.cursor_col = 0;
-                self.viewport.cursor_row = 0;
+                // Cursor position is NOT changed by DECSTR per VT510 specification.
                 self.grid.saved_cursor_pos = (0, 0);
                 self.grid.pen = Pen::DEFAULT;
                 self.grid.cursor_style = CursorStyle::DEFAULT;
@@ -1670,15 +1679,26 @@ mod tests {
         assert_eq!(dispatcher.grid.cells[4 * 40 + 4].codepoint, 0);
 
         // Test DECSTR (\x1b[!p)
-        parser.advance(&mut dispatcher, b"\x1b[3;8r\x1b[?1h");
+        parser.advance(&mut dispatcher, b"\x1b[3;8r\x1b[?1h\x1b[10;15H");
         assert_eq!(dispatcher.grid.scroll_top, 2);
         assert_eq!(dispatcher.grid.scroll_bottom, 7);
+        assert_eq!(dispatcher.grid.cursor_row, 9);
+        assert_eq!(dispatcher.grid.cursor_col, 14);
         assert!(dispatcher.grid.cursor_key_mode);
 
         parser.advance(&mut dispatcher, b"\x1b[!p");
         assert_eq!(dispatcher.grid.scroll_top, 0);
         assert_eq!(dispatcher.grid.scroll_bottom, 19);
         assert!(!dispatcher.grid.cursor_key_mode);
+        // Cursor position must NOT be reset by DECSTR
+        assert_eq!(dispatcher.grid.cursor_row, 9);
+        assert_eq!(dispatcher.grid.cursor_col, 14);
+
+        // Test ED 3 clears scrollback
+        dispatcher.scrollback.append_line(&vec![TerminalCell::default(); 40]);
+        assert_eq!(dispatcher.scrollback.head(), 1);
+        parser.advance(&mut dispatcher, b"\x1b[3J");
+        assert_eq!(dispatcher.scrollback.head(), 0);
     }
 
     #[test]
