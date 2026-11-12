@@ -335,7 +335,7 @@ impl Session {
         self.tabs.push(tab);
         self.switch_to_tab(tab_idx);
 
-        crate::log!("Created new tab id {} (idx {})", new_tab_id, tab_idx);
+        log::debug!("Created new tab id {} (idx {})", new_tab_id, tab_idx);
         Ok(new_tab_id)
     }
 
@@ -376,7 +376,7 @@ impl Session {
         if idx < self.tabs.len() {
             self.active_tab_idx = idx;
             self.invalidate_all_panes();
-            crate::log!("Switched to tab idx {} (id {})", idx, self.tabs[idx].id);
+            log::debug!("Switched to tab idx {} (id {})", idx, self.tabs[idx].id);
         }
     }
 
@@ -398,7 +398,7 @@ impl Session {
             self.active_tab_idx
         };
         self.switch_to_tab(new_idx);
-        crate::log!("Closed tab idx {}, new active tab idx {}", idx, new_idx);
+        log::debug!("Closed tab idx {}, new active tab idx {}", idx, new_idx);
         true
     }
 
@@ -674,7 +674,7 @@ impl Session {
                     self.close_tab(tab_idx);
                 } else {
                     self.should_exit = true;
-                    crate::log!("Last pane exited in last tab, exiting smux");
+                    log::info!("Last pane exited in last tab, exiting smux");
                 }
             } else if tab_idx == self.active_tab_idx {
                 self.invalidate_all_panes();
@@ -728,7 +728,7 @@ impl Session {
         }
 
         if closed {
-            crate::log!("PTY closed for pane_id {}", pane_id);
+            log::debug!("PTY closed for pane_id {}", pane_id);
             self.close_pane_and_check_exit(pane_id);
         }
     }

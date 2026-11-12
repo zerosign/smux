@@ -880,7 +880,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
 
     fn apc_dispatch(&mut self, payload: &[u8]) {
         if payload.first() == Some(&b'G') {
-            crate::log!("Intercepted Kitty Graphics APC: {} bytes", payload.len());
+            log::debug!("Intercepted Kitty Graphics APC: {} bytes", payload.len());
         }
     }
 
@@ -1259,11 +1259,11 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                 if params.has_prefix_greater || intermediates.first() == Some(&b'>') {
                     let response = b"\x1b[>0;10;0c";
                     let _ = nix::unistd::write(&unsafe { std::os::fd::BorrowedFd::borrow_raw(self.grid.pty_master_fd) }, response);
-                    crate::log!("Replied to DA2 query from PTY fd {}", self.grid.pty_master_fd);
+                    log::trace!("Replied to DA2 query from PTY fd {}", self.grid.pty_master_fd);
                 } else {
                     let response = b"\x1b[?62;1;2;4;6;9;15;22c";
                     let _ = nix::unistd::write(&unsafe { std::os::fd::BorrowedFd::borrow_raw(self.grid.pty_master_fd) }, response);
-                    crate::log!("Replied to DA1 query from PTY fd {}", self.grid.pty_master_fd);
+                    log::trace!("Replied to DA1 query from PTY fd {}", self.grid.pty_master_fd);
                 }
             }
             // Device Status Report (DSR / CPR - \x1b[5n, \x1b[6n)
@@ -1272,7 +1272,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                 if code == 5 {
                     let response = b"\x1b[0n";
                     let _ = nix::unistd::write(&unsafe { std::os::fd::BorrowedFd::borrow_raw(self.grid.pty_master_fd) }, response);
-                    crate::log!("Replied to DSR 5n status query from PTY fd {}", self.grid.pty_master_fd);
+                    log::trace!("Replied to DSR 5n status query from PTY fd {}", self.grid.pty_master_fd);
                 } else if code == 6 {
                     let response = if is_private {
                         format!("\x1b[?{};{}R", self.grid.cursor_row + 1, self.grid.cursor_col + 1)
@@ -1280,7 +1280,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                         format!("\x1b[{};{}R", self.grid.cursor_row + 1, self.grid.cursor_col + 1)
                     };
                     let _ = nix::unistd::write(&unsafe { std::os::fd::BorrowedFd::borrow_raw(self.grid.pty_master_fd) }, response.as_bytes());
-                    crate::log!("Replied to CPR query from PTY fd {}: {}", self.grid.pty_master_fd, response);
+                    log::trace!("Replied to CPR query from PTY fd {}: {}", self.grid.pty_master_fd, response);
                 }
             }
             // Save Cursor (ANSI.SYS / SCO: \x1b[s)
@@ -1298,7 +1298,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             b'u' if is_private => {
                 let response = b"\x1b[?0u";
                 let _ = nix::unistd::write(&unsafe { std::os::fd::BorrowedFd::borrow_raw(self.grid.pty_master_fd) }, response);
-                crate::log!("Replied to Kitty keyboard query from PTY fd {}", self.grid.pty_master_fd);
+                log::trace!("Replied to Kitty keyboard query from PTY fd {}", self.grid.pty_master_fd);
             }
             // Kitty keyboard protocol flags
             b'u' if intermediates.first() == Some(&b'=') || intermediates.first() == Some(&b'>') || intermediates.first() == Some(&b'<') => {}

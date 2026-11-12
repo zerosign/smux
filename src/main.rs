@@ -19,7 +19,7 @@ pub mod pty;
 pub mod session;
 pub mod choose_tree;
 pub mod ipc;
-pub mod log;
+pub mod logger;
 
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::fd::{AsRawFd, BorrowedFd};
@@ -110,6 +110,7 @@ KEYBINDINGS:
 }
 
 fn main() -> io::Result<()> {
+    crate::logger::init();
     let args: Vec<String> = std::env::args().skip(1).collect();
 
     if !args.is_empty() {
@@ -161,7 +162,7 @@ fn main() -> io::Result<()> {
         sock_path.to_string_lossy().to_string(),
     );
 
-    crate::log!("smux launched: size={}x{}, sock={}", cols, rows, sock_path.display());
+    log::info!("smux launched: size={}x{}, sock={}", cols, rows, sock_path.display());
 
     // Initial Login Shell
     let pty_pair = open_nonblocking_pty(cols, rows.saturating_sub(1))?;
@@ -187,7 +188,7 @@ fn main() -> io::Result<()> {
                 _ => return Ok(PostAction::Continue),
             };
 
-            crate::log!("stdin read {} bytes: {:?}", n, &buf[..n]);
+            log::trace!("stdin read {} bytes: {:?}", n, &buf[..n]);
 
             let bytes = &buf[..n];
 
@@ -598,7 +599,7 @@ fn main() -> io::Result<()> {
                                             let next_pos = (pos + 1) % pane_ids.len();
                                             active_tab.active_pane_id = pane_ids[next_pos];
                                             session.needs_render = true;
-                                            crate::log!("Switched active pane focus to {}", active_tab.active_pane_id);
+                                            log::debug!("Switched active pane focus to {}", active_tab.active_pane_id);
                                         }
                                     }
                                 }
@@ -720,7 +721,7 @@ fn main() -> io::Result<()> {
             .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
 
         if session.should_exit {
-            crate::log!("Session should_exit is true, exiting event loop");
+            log::info!("Session should_exit is true, exiting event loop");
             break;
         }
 
