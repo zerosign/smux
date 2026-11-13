@@ -13,6 +13,10 @@ pub enum Action {
     FocusPaneRight,
     FocusPaneUp,
     FocusPaneDown,
+    ResizePaneLeft,
+    ResizePaneRight,
+    ResizePaneUp,
+    ResizePaneDown,
     ToggleZoom,
     EnterCopyMode,
     PasteBuffer,
@@ -82,6 +86,13 @@ impl TmuxKeybindingEngine {
         table.bind('l', Action::FocusPaneRight);
         table.bind('k', Action::FocusPaneUp);
         table.bind('j', Action::FocusPaneDown);
+        table.bind('H', Action::ResizePaneLeft);
+        table.bind('L', Action::ResizePaneRight);
+        table.bind('K', Action::ResizePaneUp);
+        table.bind('J', Action::ResizePaneDown);
+        table.bind('<', Action::ResizePaneLeft);
+        table.bind('>', Action::ResizePaneRight);
+        table.bind('+', Action::ResizePaneDown);
         table.bind('z', Action::ToggleZoom);
         table.bind(',', Action::RenameTab);
 

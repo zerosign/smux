@@ -5,7 +5,7 @@ use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
 use calloop::generic::Generic;
 use calloop::{Interest, LoopHandle, Mode, PostAction, RegistrationToken};
 
-use crate::bsp::{BspArena, Rect, SplitAxis};
+use crate::bsp::{BspArena, Rect, ResizeDirection, SplitAxis};
 use crate::cell::TerminalCell;
 use crate::choose_tree::{get_pane_process_name, ChooseTreeEntry, ChooseTreeState, ChooseTreeTarget};
 use crate::compositor::{Compositor, Viewport};
@@ -234,6 +234,25 @@ impl Tab {
             }
         }
     }
+
+    pub fn resize_active_pane(&mut self, dir: ResizeDirection, delta: u16) -> bool {
+        if self.panes.len() <= 1 || self.zoomed_pane.is_some() {
+            return false;
+        }
+        if self.bsp_arena.resize_pane(self.active_pane_id, dir, delta) {
+            self.apply_layout_and_notify_children();
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SplitDragState {
+    pub split_node_id: usize,
+    pub axis: SplitAxis,
+    pub bounds: Rect,
 }
 
 pub struct Session {
@@ -256,6 +275,7 @@ pub struct Session {
     pub clipboard_buffer: String,
     pub tab_renaming: Option<String>,
     pub choose_tree: Option<ChooseTreeState>,
+    pub split_drag: Option<SplitDragState>,
 }
 
 impl Session {
@@ -287,6 +307,7 @@ impl Session {
             clipboard_buffer: String::new(),
             tab_renaming: None,
             choose_tree: None,
+            split_drag: None,
         }
     }
 
@@ -400,6 +421,15 @@ impl Session {
         self.switch_to_tab(new_idx);
         log::debug!("Closed tab idx {}, new active tab idx {}", idx, new_idx);
         true
+    }
+
+    pub fn resize_active_pane(&mut self, dir: ResizeDirection, delta: u16) {
+        if let Some(tab) = self.tabs.get_mut(self.active_tab_idx) {
+            if tab.resize_active_pane(dir, delta) {
+                self.invalidate_all_panes();
+                self.needs_render = true;
+            }
+        }
     }
 
     pub fn handle_resize(&mut self, new_cols: u16, new_rows: u16) {
@@ -599,46 +629,131 @@ impl Session {
             return;
         }
         let cur_id = active_tab.active_pane_id;
-        let (cur_x, cur_y) = match active_tab.panes.get(&cur_id) {
-            Some(p) => (
-                p.viewport.x as i32 + p.viewport.width as i32 / 2,
-                p.viewport.y as i32 + p.viewport.height as i32 / 2,
-            ),
+        let cur_vp = match active_tab.panes.get(&cur_id) {
+            Some(p) => &p.viewport,
             None => return,
         };
 
+        let cur_cx = cur_vp.x as i32 + cur_vp.width as i32 / 2;
+        let cur_cy = cur_vp.y as i32 + cur_vp.height as i32 / 2;
+
         let mut best_id = None;
-        let mut min_dist = i32::MAX;
+        let mut min_cost = i64::MAX;
 
         for (&pane_id, pane) in &active_tab.panes {
             if pane_id == cur_id {
                 continue;
             }
-            let px = pane.viewport.x as i32 + pane.viewport.width as i32 / 2;
-            let py = pane.viewport.y as i32 + pane.viewport.height as i32 / 2;
+            let p_vp = &pane.viewport;
+            let pcx = p_vp.x as i32 + p_vp.width as i32 / 2;
+            let pcy = p_vp.y as i32 + p_vp.height as i32 / 2;
 
-            let dx = px - cur_x;
-            let dy = py - cur_y;
-
-            let matches = match (dir_x, dir_y) {
-                (-1, 0) => dx < 0,
-                (1, 0) => dx > 0,
-                (0, -1) => dy < 0,
-                (0, 1) => dy > 0,
-                _ => false,
+            let (matches, cost) = match (dir_x, dir_y) {
+                // Moving Left
+                (-1, 0) => {
+                    let is_left = (p_vp.x + p_vp.width <= cur_vp.x + cur_vp.width) && (pcx < cur_cx);
+                    if !is_left {
+                        (false, 0)
+                    } else {
+                        let y_overlap = (cur_vp.y + cur_vp.height)
+                            .min(p_vp.y + p_vp.height)
+                            .saturating_sub(cur_vp.y.max(p_vp.y));
+                        let edge_dist = cur_vp.x.saturating_sub(p_vp.x + p_vp.width);
+                        let cost = if y_overlap > 0 {
+                            (edge_dist as i64) * 10 - (y_overlap as i64)
+                        } else {
+                            let y_gap = if p_vp.y >= cur_vp.y + cur_vp.height {
+                                p_vp.y - (cur_vp.y + cur_vp.height)
+                            } else {
+                                cur_vp.y - (p_vp.y + p_vp.height)
+                            };
+                            100_000 + (edge_dist as i64) * 10 + (y_gap as i64) * 100
+                        };
+                        (true, cost)
+                    }
+                }
+                // Moving Right
+                (1, 0) => {
+                    let is_right = (p_vp.x >= cur_vp.x + 1) && (pcx > cur_cx);
+                    if !is_right {
+                        (false, 0)
+                    } else {
+                        let y_overlap = (cur_vp.y + cur_vp.height)
+                            .min(p_vp.y + p_vp.height)
+                            .saturating_sub(cur_vp.y.max(p_vp.y));
+                        let edge_dist = p_vp.x.saturating_sub(cur_vp.x + cur_vp.width);
+                        let cost = if y_overlap > 0 {
+                            (edge_dist as i64) * 10 - (y_overlap as i64)
+                        } else {
+                            let y_gap = if p_vp.y >= cur_vp.y + cur_vp.height {
+                                p_vp.y - (cur_vp.y + cur_vp.height)
+                            } else {
+                                cur_vp.y - (p_vp.y + p_vp.height)
+                            };
+                            100_000 + (edge_dist as i64) * 10 + (y_gap as i64) * 100
+                        };
+                        (true, cost)
+                    }
+                }
+                // Moving Up
+                (0, -1) => {
+                    let is_up = (p_vp.y + p_vp.height <= cur_vp.y + cur_vp.height) && (pcy < cur_cy);
+                    if !is_up {
+                        (false, 0)
+                    } else {
+                        let x_overlap = (cur_vp.x + cur_vp.width)
+                            .min(p_vp.x + p_vp.width)
+                            .saturating_sub(cur_vp.x.max(p_vp.x));
+                        let edge_dist = cur_vp.y.saturating_sub(p_vp.y + p_vp.height);
+                        let cost = if x_overlap > 0 {
+                            (edge_dist as i64) * 10 - (x_overlap as i64)
+                        } else {
+                            let x_gap = if p_vp.x >= cur_vp.x + cur_vp.width {
+                                p_vp.x - (cur_vp.x + cur_vp.width)
+                            } else {
+                                cur_vp.x - (p_vp.x + p_vp.width)
+                            };
+                            100_000 + (edge_dist as i64) * 10 + (x_gap as i64) * 100
+                        };
+                        (true, cost)
+                    }
+                }
+                // Moving Down
+                (0, 1) => {
+                    let is_down = (p_vp.y >= cur_vp.y + 1) && (pcy > cur_cy);
+                    if !is_down {
+                        (false, 0)
+                    } else {
+                        let x_overlap = (cur_vp.x + cur_vp.width)
+                            .min(p_vp.x + p_vp.width)
+                            .saturating_sub(cur_vp.x.max(p_vp.x));
+                        let edge_dist = p_vp.y.saturating_sub(cur_vp.y + cur_vp.height);
+                        let cost = if x_overlap > 0 {
+                            (edge_dist as i64) * 10 - (x_overlap as i64)
+                        } else {
+                            let x_gap = if p_vp.x >= cur_vp.x + cur_vp.width {
+                                p_vp.x - (cur_vp.x + cur_vp.width)
+                            } else {
+                                cur_vp.x - (p_vp.x + p_vp.width)
+                            };
+                            100_000 + (edge_dist as i64) * 10 + (x_gap as i64) * 100
+                        };
+                        (true, cost)
+                    }
+                }
+                _ => (false, 0),
             };
 
-            if matches {
-                let dist = dx * dx + dy * dy;
-                if dist < min_dist {
-                    min_dist = dist;
-                    best_id = Some(pane_id);
-                }
+            if matches && cost < min_cost {
+                min_cost = cost;
+                best_id = Some(pane_id);
             }
         }
 
         if let Some(id) = best_id {
+            active_tab.zoomed_pane = None;
             active_tab.active_pane_id = id;
+            self.invalidate_all_panes();
             self.needs_render = true;
         }
     }
@@ -887,6 +1002,73 @@ impl Session {
                 _ => {}
             }
             return;
+        }
+
+        // 1.5. Split divider drag handling
+        if let Some(drag) = self.split_drag {
+            match event.kind {
+                MouseEventKind::Drag(MouseButton::Left) => {
+                    let col_0 = col.saturating_sub(1);
+                    let row_0 = row.saturating_sub(1);
+                    match drag.axis {
+                        SplitAxis::Vertical => {
+                            let available = drag.bounds.width.saturating_sub(1);
+                            if available >= 8 {
+                                let target_w = col_0.saturating_sub(drag.bounds.x);
+                                let min_w = 4.0;
+                                let max_w = (available as f32) - 4.0;
+                                let clamped_w = (target_w as f32).clamp(min_w, max_w);
+                                let new_ratio = clamped_w / (available as f32);
+                                let active_tab = &mut self.tabs[self.active_tab_idx];
+                                active_tab.bsp_arena.set_split_ratio(drag.split_node_id, new_ratio);
+                                active_tab.apply_layout_and_notify_children();
+                                self.invalidate_all_panes();
+                                self.needs_render = true;
+                            }
+                        }
+                        SplitAxis::Horizontal => {
+                            let available = drag.bounds.height.saturating_sub(1);
+                            if available >= 4 {
+                                let target_h = row_0.saturating_sub(drag.bounds.y);
+                                let min_h = 2.0;
+                                let max_h = (available as f32) - 2.0;
+                                let clamped_h = (target_h as f32).clamp(min_h, max_h);
+                                let new_ratio = clamped_h / (available as f32);
+                                let active_tab = &mut self.tabs[self.active_tab_idx];
+                                active_tab.bsp_arena.set_split_ratio(drag.split_node_id, new_ratio);
+                                active_tab.apply_layout_and_notify_children();
+                                self.invalidate_all_panes();
+                                self.needs_render = true;
+                            }
+                        }
+                    }
+                    return;
+                }
+                MouseEventKind::Release(MouseButton::Left) => {
+                    self.split_drag = None;
+                    self.needs_render = true;
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        // Check if mouse press lands on a split divider
+        if let MouseEventKind::Press(MouseButton::Left) = event.kind {
+            let active_tab = &self.tabs[self.active_tab_idx];
+            if active_tab.panes.len() > 1 && active_tab.zoomed_pane.is_none() {
+                let col_0 = col.saturating_sub(1);
+                let row_0 = row.saturating_sub(1);
+                if let Some((node_id, axis)) = active_tab.bsp_arena.find_divider_at(col_0, row_0) {
+                    let bounds = active_tab.bsp_arena.nodes[node_id].rect();
+                    self.split_drag = Some(SplitDragState {
+                        split_node_id: node_id,
+                        axis,
+                        bounds,
+                    });
+                    return;
+                }
+            }
         }
 
         // 2. Pane hit-testing
@@ -2390,5 +2572,140 @@ mod tests {
         let lines: Vec<&str> = session.clipboard_buffer.lines().collect();
         assert!(lines.len() >= 30, "Selection must span across scrolled history (actual lines: {})", lines.len());
         assert!(lines.first().unwrap().contains("long history line"));
+    }
+
+    #[test]
+    fn test_split_resize_via_keybinding_and_mouse_drag() {
+        use nix::unistd::pipe;
+        use calloop::EventLoop;
+
+        let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
+        let loop_handle = event_loop.handle();
+        let (stdout_r, stdout_w) = pipe().unwrap();
+        let _keep_stdout_alive = stdout_r;
+
+        let mut session = Session::new(loop_handle, stdout_w, 120, 40, String::new());
+
+        let (pty_r1, pty_w1) = pipe().unwrap();
+        let _keep1 = pty_r1;
+        let p1 = session.add_pane(pty_w1, Viewport::new(0, 0, 120, 39)).unwrap();
+
+        let (pty_r2, pty_w2) = pipe().unwrap();
+        let _keep2 = pty_r2;
+        let p2 = session.split_active_pane(SplitAxis::Vertical, pty_w2).unwrap();
+
+        // Initially: Pane 1 has width 60, Pane 2 has width 59, divider at col 60 (1-based col 61)
+        {
+            let tab = &session.tabs[0];
+            assert_eq!(tab.panes.get(&p1).unwrap().viewport.width, 60);
+            assert_eq!(tab.panes.get(&p2).unwrap().viewport.width, 59);
+        }
+
+        // 1. Keybinding resize: Resize right by 10 columns
+        session.resize_active_pane(ResizeDirection::Right, 10);
+        {
+            let tab = &session.tabs[0];
+            assert_eq!(tab.panes.get(&p1).unwrap().viewport.width, 70);
+            assert_eq!(tab.panes.get(&p2).unwrap().viewport.width, 49);
+            assert_eq!(tab.panes.get(&p2).unwrap().viewport.x, 71);
+        }
+
+        // 2. Keybinding resize: Resize left by 20 columns
+        session.resize_active_pane(ResizeDirection::Left, 20);
+        {
+            let tab = &session.tabs[0];
+            assert_eq!(tab.panes.get(&p1).unwrap().viewport.width, 50);
+            assert_eq!(tab.panes.get(&p2).unwrap().viewport.width, 69);
+            assert_eq!(tab.panes.get(&p2).unwrap().viewport.x, 51);
+        }
+
+        // 3. Mouse border dragging: Divider is at col 50 (1-based col 51)
+        // Click on the divider line
+        session.handle_mouse_event(&MouseEvent {
+            kind: MouseEventKind::Press(MouseButton::Left),
+            col: 51,
+            row: 10,
+        });
+        assert!(session.split_drag.is_some(), "Mouse press on divider must initiate split_drag");
+
+        // Drag divider to 1-based col 81 (target_w = 80)
+        session.handle_mouse_event(&MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            col: 81,
+            row: 10,
+        });
+        {
+            let tab = &session.tabs[0];
+            assert_eq!(tab.panes.get(&p1).unwrap().viewport.width, 80);
+            assert_eq!(tab.panes.get(&p2).unwrap().viewport.width, 39);
+            assert_eq!(tab.panes.get(&p2).unwrap().viewport.x, 81);
+        }
+
+        // Release mouse button
+        session.handle_mouse_event(&MouseEvent {
+            kind: MouseEventKind::Release(MouseButton::Left),
+            col: 81,
+            row: 10,
+        });
+        assert!(session.split_drag.is_none(), "Mouse release must clear split_drag");
+    }
+
+    #[test]
+    fn test_focus_pane_direction_navigation() {
+        use nix::unistd::pipe;
+        use calloop::EventLoop;
+
+        let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
+        let loop_handle = event_loop.handle();
+        let (stdout_r, stdout_w) = pipe().unwrap();
+        let _keep_stdout_alive = stdout_r;
+
+        let mut session = Session::new(loop_handle, stdout_w, 120, 40, String::new());
+
+        let (pty_r1, pty_w1) = pipe().unwrap();
+        let _keep1 = pty_r1;
+        let p1 = session.add_pane(pty_w1, Viewport::new(0, 0, 120, 39)).unwrap();
+
+        // Split vertically: p1 (left), p2 (right)
+        let (pty_r2, pty_w2) = pipe().unwrap();
+        let _keep2 = pty_r2;
+        let p2 = session.split_active_pane(SplitAxis::Vertical, pty_w2).unwrap();
+
+        assert_eq!(session.tabs[0].active_pane_id, p2);
+
+        // Move Left -> p1
+        session.focus_pane_direction(-1, 0);
+        assert_eq!(session.tabs[0].active_pane_id, p1);
+
+        // Move Right -> p2
+        session.focus_pane_direction(1, 0);
+        assert_eq!(session.tabs[0].active_pane_id, p2);
+
+        // Split horizontally: p2 (top-right), p3 (bottom-right)
+        let (pty_r3, pty_w3) = pipe().unwrap();
+        let _keep3 = pty_r3;
+        let p3 = session.split_active_pane(SplitAxis::Horizontal, pty_w3).unwrap();
+        assert_eq!(session.tabs[0].active_pane_id, p3);
+
+        // Move Up -> p2
+        session.focus_pane_direction(0, -1);
+        assert_eq!(session.tabs[0].active_pane_id, p2);
+
+        // Move Down -> p3
+        session.focus_pane_direction(0, 1);
+        assert_eq!(session.tabs[0].active_pane_id, p3);
+
+        // Move Left from p3 -> p1 (overlapping full vertical span on left)
+        session.focus_pane_direction(-1, 0);
+        assert_eq!(session.tabs[0].active_pane_id, p1);
+
+        // Test zoom interaction: Zoom p1, then navigate right -> should unzoom and switch to right pane
+        session.toggle_zoom_active_pane();
+        assert_eq!(session.tabs[0].zoomed_pane, Some(p1));
+
+        session.focus_pane_direction(1, 0);
+        assert_eq!(session.tabs[0].zoomed_pane, None, "Navigating panes must unzoom");
+        let active = session.tabs[0].active_pane_id;
+        assert!(active == p2 || active == p3, "Navigating right must focus one of the right panes");
     }
 }

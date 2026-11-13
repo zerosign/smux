@@ -28,7 +28,7 @@ use calloop::generic::Generic;
 use calloop::signals::{Signal, Signals};
 use calloop::{EventLoop, Interest, Mode, PostAction};
 
-use crate::bsp::SplitAxis;
+use crate::bsp::{ResizeDirection, SplitAxis};
 use crate::compositor::Viewport;
 use crate::ipc::{create_ipc_listener, run_client_command};
 use crate::keybindings::{Action, InputEvent, KeyState, TmuxKeybindingEngine};
@@ -71,6 +71,36 @@ pub fn adjust_input_for_cursor_mode<'a>(bytes: &'a [u8], cursor_key_mode: bool) 
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArrowAction {
+    Navigate(i32, i32),
+    Resize(ResizeDirection, u16),
+}
+
+pub fn parse_arrow_sequence(seq: &[u8]) -> Option<ArrowAction> {
+    // 1. Shift / Alt / Shift+Alt / Shift+Ctrl + Arrow keys resize active pane (5 cells)
+    if seq.starts_with(b"\x1b[1;3A") || seq.starts_with(b"\x1b[1;2A") || seq.starts_with(b"\x1b[1;4A") || seq.starts_with(b"\x1b[1;6A") {
+        Some(ArrowAction::Resize(ResizeDirection::Up, 5))
+    } else if seq.starts_with(b"\x1b[1;3B") || seq.starts_with(b"\x1b[1;2B") || seq.starts_with(b"\x1b[1;4B") || seq.starts_with(b"\x1b[1;6B") {
+        Some(ArrowAction::Resize(ResizeDirection::Down, 5))
+    } else if seq.starts_with(b"\x1b[1;3C") || seq.starts_with(b"\x1b[1;2C") || seq.starts_with(b"\x1b[1;4C") || seq.starts_with(b"\x1b[1;6C") {
+        Some(ArrowAction::Resize(ResizeDirection::Right, 5))
+    } else if seq.starts_with(b"\x1b[1;3D") || seq.starts_with(b"\x1b[1;2D") || seq.starts_with(b"\x1b[1;4D") || seq.starts_with(b"\x1b[1;6D") {
+        Some(ArrowAction::Resize(ResizeDirection::Left, 5))
+    // 2. Plain Arrows, SS3 Mode Arrows, and Ctrl+Arrows navigate active pane focus
+    } else if seq.starts_with(b"\x1b[A") || seq.starts_with(b"\x1bOA") || seq.starts_with(b"\x1b[1;5A") {
+        Some(ArrowAction::Navigate(0, -1))
+    } else if seq.starts_with(b"\x1b[B") || seq.starts_with(b"\x1bOB") || seq.starts_with(b"\x1b[1;5B") {
+        Some(ArrowAction::Navigate(0, 1))
+    } else if seq.starts_with(b"\x1b[C") || seq.starts_with(b"\x1bOC") || seq.starts_with(b"\x1b[1;5C") {
+        Some(ArrowAction::Navigate(1, 0))
+    } else if seq.starts_with(b"\x1b[D") || seq.starts_with(b"\x1bOD") || seq.starts_with(b"\x1b[1;5D") {
+        Some(ArrowAction::Navigate(-1, 0))
+    } else {
+        None
+    }
+}
+
 fn print_help() {
     println!(
         r#"smux - Ultra-fast, lightweight Linux terminal multiplexer
@@ -99,11 +129,17 @@ KEYBINDINGS:
     Ctrl+B "                Split pane horizontally
     Ctrl+B c                Create new tab
     Ctrl+B n / p            Next / Previous tab
-    Ctrl+B o / Arrows       Switch active pane focus
+    Ctrl+B Arrows           Navigate active pane focus (Up / Down / Left / Right)
+    Ctrl+B Ctrl+Arrows      Navigate active pane focus (Up / Down / Left / Right)
+    Ctrl+B h / j / k / l    Navigate active pane focus
+    Ctrl+B o                Cycle active pane focus
+    Ctrl+B H / J / K / L    Resize active pane (Left / Down / Up / Right)
+    Ctrl+B < / > / +        Resize active pane
+    Ctrl+B Alt/Shift+Arrows Resize active pane
     Ctrl+B x                Close active pane
     Ctrl+B [                Enter scrollback / copy mode (Esc or q to exit)
     Mouse Wheel             Scroll buffer history / switch tabs (Row 1)
-    Mouse Left Drag         Select text in buffer
+    Mouse Left Drag         Select text / Drag split border to resize
     Mouse Left Release      Copy selection to Wayland clipboard (OSC 52)
 "#
     );
@@ -488,23 +524,24 @@ fn main() -> io::Result<()> {
                 return Ok(PostAction::Continue);
             }
 
-            // Intercept Arrow keys when Prefix is active for directional pane navigation
-            if key_engine.state == KeyState::PrefixActive {
-                if bytes.starts_with(b"\x1b[A") || bytes.starts_with(b"\x1bOA") {
+            // Intercept Arrow keys for directional pane navigation / resizing:
+            // 1) When Prefix is already active (e.g. user pressed Ctrl+B then Arrow Key)
+            // 2) When Prefix and Arrow Key arrive in the same packet (e.g. b"\x02\x1b[A" or b"\x02\x1b[1;5A")
+            let arrow_candidate = if key_engine.state == KeyState::PrefixActive {
+                Some(bytes)
+            } else if bytes.starts_with(b"\x02") && bytes.len() > 1 {
+                Some(&bytes[1..])
+            } else {
+                None
+            };
+
+            if let Some(seq) = arrow_candidate {
+                if let Some(action) = parse_arrow_sequence(seq) {
                     key_engine.state = KeyState::Normal;
-                    session.focus_pane_direction(0, -1);
-                    return Ok(PostAction::Continue);
-                } else if bytes.starts_with(b"\x1b[B") || bytes.starts_with(b"\x1bOB") {
-                    key_engine.state = KeyState::Normal;
-                    session.focus_pane_direction(0, 1);
-                    return Ok(PostAction::Continue);
-                } else if bytes.starts_with(b"\x1b[C") || bytes.starts_with(b"\x1bOC") {
-                    key_engine.state = KeyState::Normal;
-                    session.focus_pane_direction(1, 0);
-                    return Ok(PostAction::Continue);
-                } else if bytes.starts_with(b"\x1b[D") || bytes.starts_with(b"\x1bOD") {
-                    key_engine.state = KeyState::Normal;
-                    session.focus_pane_direction(-1, 0);
+                    match action {
+                        ArrowAction::Navigate(dx, dy) => session.focus_pane_direction(dx, dy),
+                        ArrowAction::Resize(dir, delta) => session.resize_active_pane(dir, delta),
+                    }
                     return Ok(PostAction::Continue);
                 }
             }
@@ -614,6 +651,18 @@ fn main() -> io::Result<()> {
                                 }
                                 Action::FocusPaneDown => {
                                     session.focus_pane_direction(0, 1);
+                                }
+                                Action::ResizePaneLeft => {
+                                    session.resize_active_pane(ResizeDirection::Left, 5);
+                                }
+                                Action::ResizePaneRight => {
+                                    session.resize_active_pane(ResizeDirection::Right, 5);
+                                }
+                                Action::ResizePaneUp => {
+                                    session.resize_active_pane(ResizeDirection::Up, 5);
+                                }
+                                Action::ResizePaneDown => {
+                                    session.resize_active_pane(ResizeDirection::Down, 5);
                                 }
                                 Action::EnterCopyMode => {
                                     let active_tab = &mut session.tabs[session.active_tab_idx];
@@ -778,5 +827,41 @@ mod tests {
         // Non-arrow input is preserved even when cursor_key_mode is true
         let text = b"hello world\n";
         assert_eq!(adjust_input_for_cursor_mode(text, true).as_ref(), text);
+    }
+
+    #[test]
+    fn test_parse_arrow_sequence_navigation_and_resizing() {
+        // Plain Arrow Keys -> Navigate
+        assert_eq!(parse_arrow_sequence(b"\x1b[A"), Some(ArrowAction::Navigate(0, -1)));
+        assert_eq!(parse_arrow_sequence(b"\x1b[B"), Some(ArrowAction::Navigate(0, 1)));
+        assert_eq!(parse_arrow_sequence(b"\x1b[C"), Some(ArrowAction::Navigate(1, 0)));
+        assert_eq!(parse_arrow_sequence(b"\x1b[D"), Some(ArrowAction::Navigate(-1, 0)));
+
+        // SS3 Mode Arrow Keys -> Navigate
+        assert_eq!(parse_arrow_sequence(b"\x1bOA"), Some(ArrowAction::Navigate(0, -1)));
+        assert_eq!(parse_arrow_sequence(b"\x1bOB"), Some(ArrowAction::Navigate(0, 1)));
+        assert_eq!(parse_arrow_sequence(b"\x1bOC"), Some(ArrowAction::Navigate(1, 0)));
+        assert_eq!(parse_arrow_sequence(b"\x1bOD"), Some(ArrowAction::Navigate(-1, 0)));
+
+        // Ctrl + Arrow Keys -> Navigate
+        assert_eq!(parse_arrow_sequence(b"\x1b[1;5A"), Some(ArrowAction::Navigate(0, -1)));
+        assert_eq!(parse_arrow_sequence(b"\x1b[1;5B"), Some(ArrowAction::Navigate(0, 1)));
+        assert_eq!(parse_arrow_sequence(b"\x1b[1;5C"), Some(ArrowAction::Navigate(1, 0)));
+        assert_eq!(parse_arrow_sequence(b"\x1b[1;5D"), Some(ArrowAction::Navigate(-1, 0)));
+
+        // Alt / Shift + Arrow Keys -> Resize
+        assert_eq!(parse_arrow_sequence(b"\x1b[1;3A"), Some(ArrowAction::Resize(ResizeDirection::Up, 5)));
+        assert_eq!(parse_arrow_sequence(b"\x1b[1;3B"), Some(ArrowAction::Resize(ResizeDirection::Down, 5)));
+        assert_eq!(parse_arrow_sequence(b"\x1b[1;3C"), Some(ArrowAction::Resize(ResizeDirection::Right, 5)));
+        assert_eq!(parse_arrow_sequence(b"\x1b[1;3D"), Some(ArrowAction::Resize(ResizeDirection::Left, 5)));
+
+        assert_eq!(parse_arrow_sequence(b"\x1b[1;2A"), Some(ArrowAction::Resize(ResizeDirection::Up, 5)));
+        assert_eq!(parse_arrow_sequence(b"\x1b[1;2B"), Some(ArrowAction::Resize(ResizeDirection::Down, 5)));
+        assert_eq!(parse_arrow_sequence(b"\x1b[1;2C"), Some(ArrowAction::Resize(ResizeDirection::Right, 5)));
+        assert_eq!(parse_arrow_sequence(b"\x1b[1;2D"), Some(ArrowAction::Resize(ResizeDirection::Left, 5)));
+
+        // Unrelated input -> None
+        assert_eq!(parse_arrow_sequence(b"x"), None);
+        assert_eq!(parse_arrow_sequence(b""), None);
     }
 }

@@ -21,6 +21,14 @@ pub enum SplitAxis {
     Vertical,   // Split horizontally into Left and Right (vertical split line)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResizeDirection {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum BspNode {
     Empty,
@@ -258,6 +266,132 @@ impl BspArena {
         self.find_first_leaf_pane(parent_idx)
     }
 
+    pub fn find_divider_at(&self, col: u16, row: u16) -> Option<(NodeId, SplitAxis)> {
+        if self.root == NULL_NODE {
+            return None;
+        }
+        self.find_divider_in_node(self.root, col, row)
+    }
+
+    fn find_divider_in_node(&self, node_idx: NodeId, col: u16, row: u16) -> Option<(NodeId, SplitAxis)> {
+        if node_idx >= self.nodes.len() {
+            return None;
+        }
+        match &self.nodes[node_idx] {
+            BspNode::Empty | BspNode::Leaf { .. } => None,
+            BspNode::Split { axis, left, right, rect, .. } => {
+                let left_id = *left;
+                let right_id = *right;
+                let left_rect = self.nodes[left_id].rect();
+                let split_axis = *axis;
+
+                // Check child subtrees first so deeper/nested dividers take precedence
+                if let Some(res) = self.find_divider_in_node(left_id, col, row) {
+                    return Some(res);
+                }
+                if let Some(res) = self.find_divider_in_node(right_id, col, row) {
+                    return Some(res);
+                }
+
+                match split_axis {
+                    SplitAxis::Vertical => {
+                        let div_col = left_rect.x + left_rect.width;
+                        if col == div_col && row >= rect.y && row < rect.y + rect.height {
+                            return Some((node_idx, split_axis));
+                        }
+                    }
+                    SplitAxis::Horizontal => {
+                        let div_row = left_rect.y + left_rect.height;
+                        if row == div_row && col >= rect.x && col < rect.x + rect.width {
+                            return Some((node_idx, split_axis));
+                        }
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    pub fn set_split_ratio(&mut self, node_idx: NodeId, new_ratio: f32) {
+        if node_idx >= self.nodes.len() {
+            return;
+        }
+        let (rect, axis) = match &mut self.nodes[node_idx] {
+            BspNode::Split { ratio, rect, axis, .. } => {
+                let available = match axis {
+                    SplitAxis::Vertical => rect.width.saturating_sub(1),
+                    SplitAxis::Horizontal => rect.height.saturating_sub(1),
+                };
+                let min_cells = match axis {
+                    SplitAxis::Vertical => 4,
+                    SplitAxis::Horizontal => 2,
+                };
+                let clamped = if available >= 2 * min_cells {
+                    let min_r = (min_cells as f32) / (available as f32);
+                    new_ratio.clamp(min_r, 1.0 - min_r)
+                } else {
+                    0.5
+                };
+                *ratio = clamped;
+                (*rect, *axis)
+            }
+            _ => return,
+        };
+        let _ = axis;
+        self.compute_node_layout(node_idx, rect);
+    }
+
+    pub fn resize_pane(&mut self, target_pane_id: u32, dir: ResizeDirection, delta: u16) -> bool {
+        let leaf_idx = match self.find_leaf(target_pane_id) {
+            Some(idx) => idx,
+            None => return false,
+        };
+
+        let target_axis = match dir {
+            ResizeDirection::Left | ResizeDirection::Right => SplitAxis::Vertical,
+            ResizeDirection::Up | ResizeDirection::Down => SplitAxis::Horizontal,
+        };
+
+        let mut curr = leaf_idx;
+        while let Some(parent_idx) = {
+            let p = self.nodes[curr].parent();
+            if p != NULL_NODE && p < self.nodes.len() {
+                Some(p)
+            } else {
+                None
+            }
+        } {
+            if let BspNode::Split { axis, ratio, rect, .. } = self.nodes[parent_idx] {
+                if axis == target_axis {
+                    let available = match axis {
+                        SplitAxis::Vertical => rect.width.saturating_sub(1),
+                        SplitAxis::Horizontal => rect.height.saturating_sub(1),
+                    };
+                    let min_cells = match axis {
+                        SplitAxis::Vertical => 4,
+                        SplitAxis::Horizontal => 2,
+                    };
+                    if available < 2 * min_cells {
+                        return false;
+                    }
+
+                    let delta_ratio = (delta as f32) / (available as f32);
+
+                    let new_ratio = match dir {
+                        ResizeDirection::Right | ResizeDirection::Down => ratio + delta_ratio,
+                        ResizeDirection::Left | ResizeDirection::Up => ratio - delta_ratio,
+                    };
+
+                    self.set_split_ratio(parent_idx, new_ratio);
+                    return true;
+                }
+            }
+            curr = parent_idx;
+        }
+
+        false
+    }
+
     pub fn compute_layout(&mut self, bounds: Rect) {
         if self.root != NULL_NODE {
             self.compute_node_layout(self.root, bounds);
@@ -374,5 +508,35 @@ mod tests {
         let active2 = arena.remove_pane(2);
         assert_eq!(active2, Some(1));
         assert_eq!(arena.collect_leaf_rects(), vec![(1, Rect::new(0, 0, 120, 40))]);
+    }
+
+    #[test]
+    fn test_bsp_divider_hit_testing_and_resizing() {
+        let mut arena = BspArena::new(1, Rect::new(0, 0, 120, 40));
+        let (r1, r2) = arena.split_pane(1, 2, SplitAxis::Vertical, 0.5).unwrap();
+        // r1: (0, 0, 60, 40), r2: (61, 0, 59, 40) -> vertical divider at col 60
+        assert_eq!(r1.width, 60);
+        assert_eq!(r2.x, 61);
+
+        // Divider is at col 60, rows 0..40
+        assert_eq!(arena.find_divider_at(60, 10), Some((arena.root, SplitAxis::Vertical)));
+        assert_eq!(arena.find_divider_at(59, 10), None);
+        assert_eq!(arena.find_divider_at(61, 10), None);
+
+        // Drag divider to col 80
+        let available = 119.0;
+        let new_ratio = 80.0 / available;
+        arena.set_split_ratio(arena.root, new_ratio);
+        let leaves = arena.collect_leaf_rects();
+        assert_eq!(leaves[0].1.width, 80);
+        assert_eq!(leaves[1].1.x, 81);
+        assert_eq!(leaves[1].1.width, 39);
+
+        // Resize pane 1 Left by 10 cols
+        assert!(arena.resize_pane(1, ResizeDirection::Left, 10));
+        let leaves2 = arena.collect_leaf_rects();
+        assert_eq!(leaves2[0].1.width, 70);
+        assert_eq!(leaves2[1].1.x, 71);
+        assert_eq!(leaves2[1].1.width, 49);
     }
 }
