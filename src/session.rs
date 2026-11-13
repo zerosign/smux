@@ -32,6 +32,9 @@ pub struct Pane {
     pub copy_mode: Option<CopyModeState>,
     pub grid: PaneGrid,
     pub parser: crate::parser::SmuxParser,
+    /// Paste output staged when a large delivery hit EAGAIN on the non-blocking PTY;
+    /// drained on event-loop writability retries so large pastes are never truncated.
+    pub pending_out: Vec<u8>,
 }
 
 impl Pane {
@@ -50,6 +53,7 @@ impl Pane {
             copy_mode: None,
             grid,
             parser,
+            pending_out: Vec::new(),
         })
     }
 
@@ -276,6 +280,18 @@ pub struct Session {
     pub tab_renaming: Option<String>,
     pub choose_tree: Option<ChooseTreeState>,
     pub split_drag: Option<SplitDragState>,
+    /// Inside a host bracketed paste (`\x1b[200~` received, awaiting `\x1b[201~`).
+    pub pasting: bool,
+    /// Accumulated paste content (markers stripped); delivered as one unit on end marker.
+    pub paste_buf: Vec<u8>,
+    /// Watermark into paste_buf: first offset that may contain a (split) end marker.
+    pub paste_scan_from: usize,
+    /// 2..=5 trailing bytes of a start marker split across reads. Never holds a lone
+    /// ESC (that is forwarded instantly — holding it would add latency to Esc).
+    pub marker_carry: Vec<u8>,
+    /// timerfd used to retry pending paste output every 25 ms; disarmed (zero interval) when idle.
+    pub flush_tfd: i32,
+    pub flush_armed: bool,
 }
 
 impl Session {
@@ -308,6 +324,17 @@ impl Session {
             tab_renaming: None,
             choose_tree: None,
             split_drag: None,
+            pasting: false,
+            paste_buf: Vec::new(),
+            paste_scan_from: 0,
+            marker_carry: Vec::new(),
+            flush_tfd: unsafe {
+                nix::libc::timerfd_create(
+                    nix::libc::CLOCK_MONOTONIC,
+                    nix::libc::TFD_NONBLOCK | nix::libc::TFD_CLOEXEC,
+                )
+            },
+            flush_armed: false,
         }
     }
 
@@ -846,6 +873,10 @@ impl Session {
             log::debug!("PTY closed for pane_id {}", pane_id);
             self.close_pane_and_check_exit(pane_id);
         }
+
+        // The child just produced output: it is likely also reading its input —
+        // a free opportunity to drain pending paste output (no-op when idle).
+        self.flush_pending_outputs();
     }
 
     pub fn open_choose_tree(&mut self) {
@@ -1747,6 +1778,287 @@ impl Session {
                 r#"{"status":"error","message":"active pane not found"}"#.to_string()
             }
             _ => format!(r#"{{"status":"error","message":"unknown command: {}"}}"#, parts[0]),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bracketed paste (DEC mode 2004)
+// ---------------------------------------------------------------------------
+
+/// CSI 200 ~ — start of a bracketed paste.
+const PASTE_START: &[u8; 6] = b"\x1b[200~";
+/// CSI 201 ~ — end of a bracketed paste.
+const PASTE_END: &[u8; 6] = b"\x1b[201~";
+
+/// Outcome of a non-blocking PTY write.
+enum WriteOutcome {
+    /// Everything was accepted by the PTY input buffer.
+    Drained,
+    /// PTY buffer full; remainder must be retried later (per-pane `pending_out`).
+    Partial(Vec<u8>),
+}
+
+/// Write as much of `data` as the PTY accepts, without ever blocking the event
+/// loop. Partial writes and `EAGAIN` are expected for large pastes (the PTY
+/// input buffer is only a few KB); `EIO` (child gone) drops the remainder.
+fn write_all_nonblocking(fd: &OwnedFd, mut data: &[u8]) -> WriteOutcome {
+    loop {
+        match nix::unistd::write(fd, data) {
+            Ok(0) => return WriteOutcome::Drained,
+            Ok(n) => {
+                data = &data[n..];
+                if data.is_empty() {
+                    return WriteOutcome::Drained;
+                }
+            }
+            Err(nix::errno::Errno::EAGAIN) => return WriteOutcome::Partial(data.to_vec()),
+            Err(nix::errno::Errno::EINTR) => continue,
+            Err(_) => return WriteOutcome::Drained, // e.g. EIO: pane closing
+        }
+    }
+}
+
+/// First index of `needle` in `hay[offset..]`.
+fn find_subslice_from(hay: &[u8], offset: usize, needle: &[u8]) -> Option<usize> {
+    if hay.len() < needle.len() {
+        return None;
+    }
+    let mut i = offset.min(hay.len().saturating_sub(needle.len()));
+    while i + needle.len() <= hay.len() {
+        if hay[i] == needle[0] && &hay[i..i + needle.len()] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Length (0, or 2..=5) of a trailing slice of `rest` that is a strict prefix
+/// of the start marker. A 1-byte match (bare ESC) is deliberately excluded:
+/// Esc keypresses must be forwarded instantly (keyboard latency), and foot
+/// emits the 6-byte marker in a single atomic write, so a 1-byte split is not
+/// a realistic paste source.
+fn partial_marker_suffix(rest: &[u8]) -> usize {
+    for keep in (2..PASTE_START.len()).rev() {
+        if rest.len() >= keep && PASTE_START.starts_with(&rest[rest.len() - keep..]) {
+            return keep;
+        }
+    }
+    0
+}
+
+/// Defensive: remove any complete end marker from paste content. Unreachable
+/// through foot's normal paste (it strips ESC from clipboard data, see
+/// `foot/selection.c:2272-2281`); protects against raw/no-strip paste sources.
+fn strip_paste_end(content: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(content.len());
+    let mut i = 0;
+    while i < content.len() {
+        if content[i] == PASTE_END[0]
+            && i + PASTE_END.len() <= content.len()
+            && &content[i..i + PASTE_END.len()] == PASTE_END
+        {
+            i += PASTE_END.len();
+        } else {
+            out.push(content[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+impl Session {
+    /// Consume bracketed-paste framing from a host-stdin chunk.
+    ///
+    /// Returns `None` when the chunk is untouched (keystroke fast path: no ESC
+    /// in the chunk, no paste in progress, no carry) — callers forward the
+    /// original slice with zero copying. Returns `Some(bytes)` for the bytes
+    /// that still belong on the normal key path (possibly empty: the whole
+    /// chunk was paste).
+    ///
+    /// Complete pastes are delivered to the active pane as a single unit:
+    /// wrapped in `\x1b[200~ … \x1b[201~` when the child requested DEC 2004,
+    /// plain bytes otherwise. Paste content is data: the keybinding engine,
+    /// prompts, and mouse handling never see it.
+    pub fn ingest_stdin(&mut self, chunk: &[u8]) -> Option<Vec<u8>> {
+        if !self.pasting && self.marker_carry.is_empty() && !chunk.contains(&0x1b) {
+            return None;
+        }
+        let mut buf = std::mem::take(&mut self.marker_carry);
+        buf.extend_from_slice(chunk);
+        let mut out = Vec::with_capacity(buf.len());
+        loop {
+            if self.pasting {
+                self.paste_buf.extend_from_slice(&buf); // keep ALL bytes: no per-read loss
+                match find_subslice_from(&self.paste_buf, self.paste_scan_from, PASTE_END) {
+                    Some(i) => {
+                        let content = strip_paste_end(&self.paste_buf[..i]);
+                        self.deliver_paste(&content);
+                        // Keep only bytes after the end marker for rescanning.
+                        buf = self.paste_buf.split_off(i + PASTE_END.len());
+                        self.pasting = false;
+                        self.paste_buf.clear();
+                        self.paste_scan_from = 0;
+                    }
+                    None => {
+                        // The end marker may be split across reads: rescan the
+                        // last 5 bytes (max marker prefix) on the next chunk.
+                        self.paste_scan_from =
+                            self.paste_buf.len().saturating_sub(PASTE_END.len() - 1);
+                        return Some(out);
+                    }
+                }
+            } else {
+                match find_subslice_from(&buf, 0, PASTE_START) {
+                    Some(i) => {
+                        out.extend_from_slice(&buf[..i]); // pre-paste bytes -> key path
+                        self.pasting = true;
+                        self.paste_scan_from = 0;
+                        buf.drain(..i + PASTE_START.len());
+                    }
+                    None => {
+                        let keep = partial_marker_suffix(&buf);
+                        let split = buf.len() - keep;
+                        out.extend_from_slice(&buf[..split]);
+                        buf.drain(..split);
+                        self.marker_carry = buf; // 2..=5 bytes, or empty
+                        return Some(out);
+                    }
+                }
+            }
+            if buf.is_empty() {
+                return Some(out);
+            }
+        }
+    }
+
+    /// Deliver a paste to the active pane as one content unit (tmux
+    /// `paste-buffer -p` semantics): framed when the child requested DEC 2004,
+    /// plain bytes otherwise. Never dropped, never reordered, never truncated.
+    pub fn deliver_paste(&mut self, content: &[u8]) {
+        let pane_id = self.tabs[self.active_tab_idx].active_pane_id;
+        let bracketed = self.tabs[self.active_tab_idx]
+            .panes
+            .get(&pane_id)
+            .map_or(false, |pane| pane.grid.bracketed_paste);
+        if bracketed {
+            let mut frame = Vec::with_capacity(content.len() + 12);
+            frame.extend_from_slice(PASTE_START);
+            frame.extend_from_slice(content);
+            frame.extend_from_slice(PASTE_END);
+            log::debug!("paste delivered: {} bytes (bracketed)", frame.len());
+            self.write_to_pane(pane_id, &frame);
+        } else {
+            log::debug!("paste delivered: {} bytes (plain)", content.len());
+            self.write_to_pane(pane_id, content);
+        }
+    }
+
+    /// Ordered non-blocking write to a pane's PTY. Anything the PTY cannot
+    /// accept right now is staged in `pane.pending_out` and retried by the
+    /// flush timer: never spins on `EAGAIN`, never blocks the event loop,
+    /// never reorders behind later writes.
+    pub fn write_to_pane(&mut self, pane_id: u32, data: &[u8]) {
+        let needs_flush;
+        {
+            let tab = &mut self.tabs[self.active_tab_idx];
+            let pane = match tab.panes.get_mut(&pane_id) {
+                Some(pane) => pane,
+                None => return,
+            };
+            if pane.pending_out.is_empty() {
+                match write_all_nonblocking(&pane.pty_master, data) {
+                    WriteOutcome::Drained => needs_flush = false,
+                    WriteOutcome::Partial(rest) => {
+                        pane.pending_out = rest;
+                        needs_flush = true;
+                    }
+                }
+            } else {
+                // Preserve ordering: queue behind pending output, then drain.
+                pane.pending_out.extend_from_slice(data);
+                let pending = std::mem::take(&mut pane.pending_out);
+                match write_all_nonblocking(&pane.pty_master, &pending) {
+                    WriteOutcome::Drained => {}
+                    WriteOutcome::Partial(rest) => pane.pending_out = rest,
+                }
+                needs_flush = !pane.pending_out.is_empty();
+            }
+        }
+        if needs_flush {
+            self.arm_flush_timer();
+        }
+    }
+
+    /// Arm the 25 ms repeating flush timer (no-op when already armed).
+    fn arm_flush_timer(&mut self) {
+        if self.flush_armed || self.flush_tfd < 0 {
+            return;
+        }
+        self.set_flush_timer(25_000_000); // 25 ms
+        self.flush_armed = true;
+    }
+
+    /// Disarm the flush timer (zero interval: the event loop never wakes for it).
+    fn disarm_flush_timer(&mut self) {
+        if !self.flush_armed || self.flush_tfd < 0 {
+            return;
+        }
+        self.set_flush_timer(0);
+        self.flush_armed = false;
+    }
+
+    fn set_flush_timer(&mut self, interval_ns: i64) {
+        let ts = |nsec: i64| nix::libc::timespec {
+            tv_sec: 0,
+            tv_nsec: nsec,
+        };
+        let spec = nix::libc::itimerspec {
+            it_interval: ts(interval_ns),
+            it_value: ts(interval_ns),
+        };
+        unsafe {
+            nix::libc::timerfd_settime(self.flush_tfd, 0, &spec, std::ptr::null_mut());
+        }
+    }
+
+    /// Retry pending paste output on every pane; dispatched from the flush
+    /// timerfd source. Disarms itself once everything is drained.
+    pub fn flush_pending_outputs(&mut self) {
+        // Drain expirations unconditionally so Level-mode readiness clears
+        // (an expiration already elapsed stays readable until read, even after
+        // the timer is disarmed).
+        if self.flush_tfd >= 0 {
+            let mut expirations: u64 = 0;
+            unsafe {
+                nix::libc::read(
+                    self.flush_tfd,
+                    &mut expirations as *mut u64 as *mut nix::libc::c_void,
+                    8,
+                );
+            }
+        }
+        if !self.flush_armed {
+            return;
+        }
+        let mut any_pending = false;
+        for tab in &mut self.tabs {
+            for pane in tab.panes.values_mut() {
+                if pane.pending_out.is_empty() {
+                    continue;
+                }
+                match write_all_nonblocking(&pane.pty_master, &pane.pending_out) {
+                    WriteOutcome::Drained => pane.pending_out.clear(),
+                    WriteOutcome::Partial(rest) => {
+                        pane.pending_out = rest;
+                        any_pending = true;
+                    }
+                }
+            }
+        }
+        if !any_pending {
+            self.disarm_flush_timer();
         }
     }
 }
@@ -2707,5 +3019,222 @@ mod tests {
         assert_eq!(session.tabs[0].zoomed_pane, None, "Navigating panes must unzoom");
         let active = session.tabs[0].active_pane_id;
         assert!(active == p2 || active == p3, "Navigating right must focus one of the right panes");
+    }
+
+    // -----------------------------------------------------------------------
+    // Bracketed paste (DEC 2004)
+    // -----------------------------------------------------------------------
+
+    /// Drain a non-blocking pipe, simulating a child reading its stdin.
+    fn drain(fd: &std::os::fd::OwnedFd, into: &mut Vec<u8>, cap: usize) {
+        let mut buf = [0u8; 65536];
+        loop {
+            match nix::unistd::read(fd, &mut buf) {
+                Ok(0) => break,
+                Ok(n) => into.extend_from_slice(&buf[..n]),
+                Err(nix::errno::Errno::EAGAIN) => break,
+                Err(e) => panic!("read failed: {e}"),
+            }
+            if into.len() >= cap {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn test_paste_framed_delivery_when_child_requests_2004() {
+        let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
+        let (stdout_r, stdout_w) = pipe().unwrap();
+        let _keep_stdout = stdout_r;
+        let mut session = Session::new(event_loop.handle(), stdout_w, 120, 40, String::new());
+        let (pty_r, pty_w) = nix::unistd::pipe2(nix::fcntl::OFlag::O_NONBLOCK).unwrap();
+        let pane_id = session.add_pane(pty_w, Viewport::new(0, 0, 120, 40)).unwrap();
+        session.tabs[session.active_tab_idx]
+            .panes
+            .get_mut(&pane_id)
+            .unwrap()
+            .grid
+            .bracketed_paste = true;
+
+        let key_path = session.ingest_stdin(b"\x1b[200~hello\r\nworld\x1b[201~");
+        assert_eq!(key_path, Some(Vec::<u8>::new()), "paste bytes must not reach the key path");
+        assert!(!session.pasting);
+
+        let mut received = Vec::new();
+        drain(&pty_r, &mut received, usize::MAX);
+        assert_eq!(received, b"\x1b[200~hello\r\nworld\x1b[201~");
+    }
+
+    #[test]
+    fn test_paste_plain_delivery_when_child_opted_out() {
+        let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
+        let (stdout_r, stdout_w) = pipe().unwrap();
+        let _keep_stdout = stdout_r;
+        let mut session = Session::new(event_loop.handle(), stdout_w, 120, 40, String::new());
+        let (pty_r, pty_w) = nix::unistd::pipe2(nix::fcntl::OFlag::O_NONBLOCK).unwrap();
+        session.add_pane(pty_w, Viewport::new(0, 0, 120, 40)).unwrap();
+
+        let key_path = session.ingest_stdin(b"\x1b[200~abc\x1b[201~");
+        assert_eq!(key_path, Some(Vec::<u8>::new()));
+
+        let mut received = Vec::new();
+        drain(&pty_r, &mut received, usize::MAX);
+        assert_eq!(received, b"abc", "markers must be stripped for non-bracketed children");
+    }
+
+    #[test]
+    fn test_paste_split_start_marker_across_reads() {
+        let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
+        let (stdout_r, stdout_w) = pipe().unwrap();
+        let _keep_stdout = stdout_r;
+        let mut session = Session::new(event_loop.handle(), stdout_w, 120, 40, String::new());
+        let (pty_r, pty_w) = nix::unistd::pipe2(nix::fcntl::OFlag::O_NONBLOCK).unwrap();
+        session.add_pane(pty_w, Viewport::new(0, 0, 120, 40)).unwrap();
+        session.tabs[session.active_tab_idx]
+            .panes
+            .values_mut()
+            .next()
+            .unwrap()
+            .grid
+            .bracketed_paste = true;
+
+        let r1 = session.ingest_stdin(b"abc\x1b[2");
+        assert_eq!(r1, Some(b"abc".to_vec()), "bytes before the marker are keystrokes, not paste");
+        assert!(
+            !session.pasting,
+            "incomplete start marker must not begin paste mode yet"
+        );
+        assert_eq!(
+            session.marker_carry,
+            b"\x1b[2".to_vec(),
+            "split marker bytes held in carry"
+        );
+
+        let r2 = session.ingest_stdin(b"00~def\x1b[201~");
+        assert_eq!(r2, Some(Vec::<u8>::new()));
+
+        let mut received = Vec::new();
+        drain(&pty_r, &mut received, usize::MAX);
+        assert_eq!(received, b"\x1b[200~def\x1b[201~", "carry completes the marker; paste content is only 'def'");
+    }
+
+    #[test]
+    fn test_paste_split_end_marker_watermark() {
+        let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
+        let (stdout_r, stdout_w) = pipe().unwrap();
+        let _keep_stdout = stdout_r;
+        let mut session = Session::new(event_loop.handle(), stdout_w, 120, 40, String::new());
+        let (pty_r, pty_w) = nix::unistd::pipe2(nix::fcntl::OFlag::O_NONBLOCK).unwrap();
+        session.add_pane(pty_w, Viewport::new(0, 0, 120, 40)).unwrap();
+
+        assert_eq!(session.ingest_stdin(b"\x1b[200~hello wor"), Some(Vec::<u8>::new()));
+        assert_eq!(session.ingest_stdin(b"ld\x1b[20"), Some(Vec::<u8>::new()));
+        assert_eq!(session.ingest_stdin(b"1~"), Some(Vec::<u8>::new()));
+        assert!(!session.pasting);
+
+        let mut received = Vec::new();
+        drain(&pty_r, &mut received, usize::MAX);
+        assert_eq!(received, b"hello world", "no byte may be lost at read boundaries");
+    }
+
+    #[test]
+    fn test_paste_empty_frame_delivered_not_dropped() {
+        let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
+        let (stdout_r, stdout_w) = pipe().unwrap();
+        let _keep_stdout = stdout_r;
+        let mut session = Session::new(event_loop.handle(), stdout_w, 120, 40, String::new());
+        let (pty_r, pty_w) = nix::unistd::pipe2(nix::fcntl::OFlag::O_NONBLOCK).unwrap();
+        session.add_pane(pty_w, Viewport::new(0, 0, 120, 40)).unwrap();
+        session.tabs[session.active_tab_idx]
+            .panes
+            .values_mut()
+            .next()
+            .unwrap()
+            .grid
+            .bracketed_paste = true;
+
+        let key_path = session.ingest_stdin(b"\x1b[200~\x1b[201~");
+        assert_eq!(key_path, Some(Vec::<u8>::new()));
+
+        let mut received = Vec::new();
+        drain(&pty_r, &mut received, usize::MAX);
+        assert_eq!(received, b"\x1b[200~\x1b[201~", "empty framed paste (image-paste trigger) must be delivered");
+    }
+
+    #[test]
+    fn test_lone_esc_forwarded_instantly() {
+        let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
+        let (stdout_r, stdout_w) = pipe().unwrap();
+        let _keep_stdout = stdout_r;
+        let mut session = Session::new(event_loop.handle(), stdout_w, 120, 40, String::new());
+        let (_pty_r, pty_w) = nix::unistd::pipe2(nix::fcntl::OFlag::O_NONBLOCK).unwrap();
+        session.add_pane(pty_w, Viewport::new(0, 0, 120, 40)).unwrap();
+
+        let r = session.ingest_stdin(b"\x1b");
+        assert_eq!(r, Some(b"\x1b".to_vec()), "Esc keypress must not be held back");
+        assert!(session.marker_carry.is_empty());
+    }
+
+    #[test]
+    fn test_paste_end_without_start_passthrough() {
+        let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
+        let (stdout_r, stdout_w) = pipe().unwrap();
+        let _keep_stdout = stdout_r;
+        let mut session = Session::new(event_loop.handle(), stdout_w, 120, 40, String::new());
+        let (_pty_r, pty_w) = nix::unistd::pipe2(nix::fcntl::OFlag::O_NONBLOCK).unwrap();
+        session.add_pane(pty_w, Viewport::new(0, 0, 120, 40)).unwrap();
+
+        let r = session.ingest_stdin(b"hi\x1b[201~");
+        assert_eq!(r, Some(b"hi\x1b[201~".to_vec()));
+        assert!(!session.pasting);
+    }
+
+    #[test]
+    fn test_paste_prefix_byte_is_data_not_command() {
+        let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
+        let (stdout_r, stdout_w) = pipe().unwrap();
+        let _keep_stdout = stdout_r;
+        let mut session = Session::new(event_loop.handle(), stdout_w, 120, 40, String::new());
+        let (pty_r, pty_w) = nix::unistd::pipe2(nix::fcntl::OFlag::O_NONBLOCK).unwrap();
+        session.add_pane(pty_w, Viewport::new(0, 0, 120, 40)).unwrap();
+
+        // 0x02 (the smux prefix byte) inside a paste is content, never a command.
+        let key_path = session.ingest_stdin(b"\x1b[200~a\x02b\x1b[201~");
+        assert_eq!(key_path, Some(Vec::<u8>::new()));
+
+        let mut received = Vec::new();
+        drain(&pty_r, &mut received, usize::MAX);
+        assert_eq!(received, b"a\x02b");
+    }
+
+    #[test]
+    fn test_large_paste_pending_queue_no_truncation() {
+        let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
+        let (stdout_r, stdout_w) = pipe().unwrap();
+        let _keep_stdout = stdout_r;
+        let mut session = Session::new(event_loop.handle(), stdout_w, 120, 40, String::new());
+        let (pty_r, pty_w) = nix::unistd::pipe2(nix::fcntl::OFlag::O_NONBLOCK).unwrap();
+        session.add_pane(pty_w, Viewport::new(0, 0, 120, 40)).unwrap();
+
+        let big = vec![b'x'; 200_000];
+        session.deliver_paste(&big);
+
+        let mut received = Vec::new();
+        while received.len() < big.len() {
+            drain(&pty_r, &mut received, big.len());
+            if received.len() >= big.len() {
+                break;
+            }
+            // Simulate the flush timer tick (25 ms in production).
+            session.flush_pending_outputs();
+        }
+        assert_eq!(received.len(), big.len(), "large paste must not be truncated by EAGAIN");
+        assert!(session.tabs[session.active_tab_idx]
+            .panes
+            .values_mut()
+            .next()
+            .unwrap()
+            .pending_out
+            .is_empty());
     }
 }

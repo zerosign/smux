@@ -226,7 +226,21 @@ fn main() -> io::Result<()> {
 
             log::trace!("stdin read {} bytes: {:?}", n, &buf[..n]);
 
-            let bytes = &buf[..n];
+            // Bracketed paste framing (DEC 2004) is consumed FIRST: while a paste
+            // is in flight its bytes are data — the keybinding engine, prompts,
+            // and mouse sniffing never see them. Returns None when the chunk is
+            // untouched (keystroke fast path, zero copy).
+            let rewritten: Vec<u8>;
+            let bytes: &[u8] = match session.ingest_stdin(&buf[..n]) {
+                Some(v) => {
+                    if v.is_empty() {
+                        return Ok(PostAction::Continue);
+                    }
+                    rewritten = v;
+                    &rewritten
+                }
+                None => &buf[..n],
+            };
 
             // Check if mouse event
             if bytes.starts_with(b"\x1b[<") {
@@ -340,10 +354,16 @@ fn main() -> io::Result<()> {
             // prefix byte (0x02 = Ctrl+B), write the entire chunk atomically to the PTY master.
             // This preserves multi-byte ANSI sequences (Arrow keys, F-keys) for interactive apps like nvtop.
             if !is_scrolled && key_engine.state == KeyState::Normal && !bytes.contains(&key_engine.prefix_byte) {
-                let active_tab = &session.tabs[session.active_tab_idx];
-                if let Some(pane) = active_tab.panes.get(&active_tab.active_pane_id) {
-                    let adjusted = adjust_input_for_cursor_mode(bytes, pane.grid.cursor_key_mode);
-                    let _ = nix::unistd::write(&pane.pty_master, &adjusted);
+                let (pane_id, cursor_key_mode) = {
+                    let active_tab = &session.tabs[session.active_tab_idx];
+                    match active_tab.panes.get(&active_tab.active_pane_id) {
+                        Some(pane) => (Some(active_tab.active_pane_id), pane.grid.cursor_key_mode),
+                        None => (None, false),
+                    }
+                };
+                if let Some(pane_id) = pane_id {
+                    let adjusted = adjust_input_for_cursor_mode(bytes, cursor_key_mode);
+                    session.write_to_pane(pane_id, &adjusted);
                 }
                 return Ok(PostAction::Continue);
             }
@@ -557,10 +577,20 @@ fn main() -> io::Result<()> {
                         InputEvent::Execute(action) => {
                             // Flush any accumulated pass-through bytes before executing multiplexer action
                             if !pass_buf.is_empty() {
-                                let active_tab = &session.tabs[session.active_tab_idx];
-                                if let Some(pane) = active_tab.panes.get(&active_tab.active_pane_id) {
-                                    let adjusted = adjust_input_for_cursor_mode(&pass_buf, pane.grid.cursor_key_mode);
-                                    let _ = nix::unistd::write(&pane.pty_master, &adjusted);
+                                let target = {
+                                    let active_tab = &session.tabs[session.active_tab_idx];
+                                    active_tab
+                                        .panes
+                                        .get(&active_tab.active_pane_id)
+                                        .map(|pane| {
+                                            (
+                                                active_tab.active_pane_id,
+                                                adjust_input_for_cursor_mode(&pass_buf, pane.grid.cursor_key_mode),
+                                            )
+                                        })
+                                };
+                                if let Some((pane_id, adjusted)) = target {
+                                    session.write_to_pane(pane_id, &adjusted);
                                 }
                                 pass_buf.clear();
                             }
@@ -676,10 +706,8 @@ fn main() -> io::Result<()> {
                                 }
                                 Action::PasteBuffer => {
                                     if !session.clipboard_buffer.is_empty() {
-                                        let active_tab = &session.tabs[session.active_tab_idx];
-                                        if let Some(pane) = active_tab.panes.get(&active_tab.active_pane_id) {
-                                            let _ = nix::unistd::write(&pane.pty_master, session.clipboard_buffer.as_bytes());
-                                        }
+                                        let content = session.clipboard_buffer.clone();
+                                        session.deliver_paste(content.as_bytes());
                                     }
                                 }
                                 Action::RenameTab => {
@@ -699,12 +727,37 @@ fn main() -> io::Result<()> {
             }
 
             if !pass_buf.is_empty() {
-                let active_tab = &session.tabs[session.active_tab_idx];
-                if let Some(pane) = active_tab.panes.get(&active_tab.active_pane_id) {
-                    let adjusted = adjust_input_for_cursor_mode(&pass_buf, pane.grid.cursor_key_mode);
-                    let _ = nix::unistd::write(&pane.pty_master, &adjusted);
+                let target = {
+                    let active_tab = &session.tabs[session.active_tab_idx];
+                    active_tab
+                        .panes
+                        .get(&active_tab.active_pane_id)
+                        .map(|pane| {
+                            (
+                                active_tab.active_pane_id,
+                                adjust_input_for_cursor_mode(&pass_buf, pane.grid.cursor_key_mode),
+                            )
+                        })
+                };
+                if let Some((pane_id, adjusted)) = target {
+                    session.write_to_pane(pane_id, &adjusted);
                 }
             }
+            Ok(PostAction::Continue)
+        })
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+
+    // Paste-output flusher: a timerfd ticked at 25 ms, armed only while a pane
+    // has pending paste output (non-blocking PTY writes that hit EAGAIN).
+    // Disarmed (zero interval) whenever drained, so the loop never wakes for it.
+    let flush_source = Generic::new(
+        unsafe { BorrowedFd::borrow_raw(session.flush_tfd) },
+        Interest::READ,
+        Mode::Level,
+    );
+    loop_handle
+        .insert_source(flush_source, move |_readiness, _fd, session| {
+            session.flush_pending_outputs();
             Ok(PostAction::Continue)
         })
         .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;

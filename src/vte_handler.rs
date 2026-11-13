@@ -133,6 +133,8 @@ pub struct PaneGrid {
     pub fast_ascii_eligible: bool,
     pub has_wide_chars: bool,
     pub wide_row_mask: [u64; 4],
+    /// XTSAVE (`CSI ? P s s`): last saved value per DEC private mode.
+    pub xtsaved_dec: Vec<(u16, bool)>,
 }
 
 impl PaneGrid {
@@ -169,6 +171,7 @@ impl PaneGrid {
             fast_ascii_eligible: true,
             has_wide_chars: false,
             wide_row_mask: [0; 4],
+            xtsaved_dec: Vec::new(),
         }
     }
 
@@ -324,6 +327,7 @@ impl PaneGrid {
         self.bracketed_paste = false;
         self.focus_reporting = false;
         self.insert_mode = false;
+        self.xtsaved_dec.clear();
         self.update_fast_ascii_flag();
         self.clear_all_wide();
         viewport.damage.mark_all(self.height);
@@ -546,6 +550,21 @@ impl<'a> VteDispatcher<'a> {
     pub fn sync_cursor(&mut self) {
         self.viewport.cursor_col = self.grid.cursor_col as u16;
         self.viewport.cursor_row = self.grid.cursor_row as u16;
+    }
+
+    /// Current value of a tracked DEC private mode (XTSAVE reads this).
+    pub fn dec_mode_value(&self, mode: u16) -> bool {
+        match mode {
+            1 => self.grid.cursor_key_mode,
+            7 => self.grid.auto_wrap,
+            25 => self.grid.cursor_style.visible,
+            1000 | 1002 | 1003 | 1006 => self.grid.mouse_reporting,
+            1004 => self.grid.focus_reporting,
+            2004 => self.grid.bracketed_paste,
+            2026 => self.grid.sync_output,
+            1049 | 1047 | 47 => self.grid.alternate_screen,
+            _ => false,
+        }
     }
 
     pub fn set_dec_mode(&mut self, mode: u16, enable: bool) {
@@ -1287,6 +1306,17 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             b's' if !is_private && intermediates.is_empty() => {
                 self.grid.saved_cursor_pos = (self.grid.cursor_col, self.grid.cursor_row);
             }
+            // XTSAVE (\x1b[? Ps s): save current DEC private mode values
+            b's' if is_private => {
+                for idx in 0..params.len() {
+                    let mode = params.values[idx];
+                    let value = self.dec_mode_value(mode);
+                    match self.grid.xtsaved_dec.iter_mut().find(|(m, _)| *m == mode) {
+                        Some(entry) => entry.1 = value,
+                        None => self.grid.xtsaved_dec.push((mode, value)),
+                    }
+                }
+            }
             // Restore Cursor (ANSI.SYS / SCO: \x1b[u)
             b'u' if !is_private && intermediates.is_empty() => {
                 self.grid.cursor_col = self.grid.saved_cursor_pos.0.min(self.grid.width.saturating_sub(1));
@@ -1294,11 +1324,27 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                 self.viewport.cursor_col = self.grid.cursor_col as u16;
                 self.viewport.cursor_row = self.grid.cursor_row as u16;
             }
-            // Kitty keyboard protocol query (\x1b[?u)
-            b'u' if is_private => {
+            // Kitty keyboard protocol query (\x1b[?u — no parameters)
+            b'u' if is_private && params.len() == 0 => {
                 let response = b"\x1b[?0u";
                 let _ = nix::unistd::write(&unsafe { std::os::fd::BorrowedFd::borrow_raw(self.grid.pty_master_fd) }, response);
                 log::trace!("Replied to Kitty keyboard query from PTY fd {}", self.grid.pty_master_fd);
+            }
+            // XTRESTORE (\x1b[? Ps u): restore saved DEC private mode values
+            b'u' if is_private => {
+                for idx in 0..params.len() {
+                    let mode = params.values[idx];
+                    if let Some((_, saved)) = self
+                        .grid
+                        .xtsaved_dec
+                        .iter()
+                        .rev()
+                        .find(|(m, _)| *m == mode)
+                        .copied()
+                    {
+                        self.set_dec_mode(mode, saved);
+                    }
+                }
             }
             // Kitty keyboard protocol flags
             b'u' if intermediates.first() == Some(&b'=') || intermediates.first() == Some(&b'>') || intermediates.first() == Some(&b'<') => {}
@@ -1667,6 +1713,71 @@ mod tests {
         parser.advance(&mut dispatcher, b"\x1b]11;?\x1b\\");
         let n = nix::unistd::read(&pipe_r, &mut buf).unwrap();
         assert_eq!(&buf[..n], b"\x1b]11;rgb:0000/0000/0000\x1b\\");
+    }
+
+    #[test]
+    fn test_xtsave_xtrestore_bracketed_paste() {
+        let mut grid = PaneGrid::new(40, 20, -1);
+        let mut scrollback = Buffer::new(100, 40).unwrap();
+        let mut viewport = Viewport::new(0, 0, 40, 20);
+        let mut status = PaneRecordStore::new();
+
+        let mut parser = SmuxParser::new();
+        let mut dispatcher = VteDispatcher {
+            grid: &mut grid,
+            scrollback: &mut scrollback,
+            viewport: &mut viewport,
+            status_store: &mut status,
+        };
+
+        // Enable + save (2004 on), disable, restore.
+        parser.advance(&mut dispatcher, b"\x1b[?2004h\x1b[?2004s");
+        assert!(dispatcher.grid.bracketed_paste);
+
+        parser.advance(&mut dispatcher, b"\x1b[?2004l");
+        assert!(!dispatcher.grid.bracketed_paste);
+
+        parser.advance(&mut dispatcher, b"\x1b[?2004u");
+        assert!(
+            dispatcher.grid.bracketed_paste,
+            "XTRESTORE must restore the saved 2004 state"
+        );
+    }
+
+    #[test]
+    fn test_kitty_query_answered_only_without_params() {
+        use std::os::fd::AsRawFd;
+        // \x1b[?u (no params) is the kitty keyboard query -> answered.
+        // \x1b[?2004u (XTRESTORE) must NOT be answered with the kitty reply.
+        let (pipe_r, pipe_w) = nix::unistd::pipe2(nix::fcntl::OFlag::O_NONBLOCK).unwrap();
+        let pipe_w_fd = pipe_w.as_raw_fd();
+
+        let mut grid = PaneGrid::new(40, 20, pipe_w_fd);
+        let mut scrollback = Buffer::new(100, 40).unwrap();
+        let mut viewport = Viewport::new(0, 0, 40, 20);
+        let mut status = PaneRecordStore::new();
+
+        let mut parser = SmuxParser::new();
+        let mut dispatcher = VteDispatcher {
+            grid: &mut grid,
+            scrollback: &mut scrollback,
+            viewport: &mut viewport,
+            status_store: &mut status,
+        };
+
+        // Bare kitty query -> answered.
+        parser.advance(&mut dispatcher, b"\x1b[?u");
+        let mut buf = [0u8; 32];
+        let n = nix::unistd::read(&pipe_r, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"\x1b[?0u");
+
+        // XTRESTORE with params -> must not produce a kitty reply.
+        parser.advance(&mut dispatcher, b"\x1b[?2004u");
+        match nix::unistd::read(&pipe_r, &mut buf) {
+            Err(nix::errno::Errno::EAGAIN) => {} // correct: nothing written
+            Ok(n) => panic!("XTRESTORE must not be answered as a kitty query: {:?}", &buf[..n]),
+            Err(e) => panic!("unexpected error: {e}"),
+        }
     }
 
     #[test]

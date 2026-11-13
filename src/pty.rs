@@ -99,8 +99,10 @@ impl TerminalGuard {
         tcsetattr(unsafe { BorrowedFd::borrow_raw(stdin_fd) }, SetArg::TCSANOW, &raw)
             .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
 
-        // Enter alternate screen, hide cursor initially, enable SGR button-event mouse tracking (wheel + drag)
-        print!("\x1b[?1049h\x1b[?1000h\x1b[?1002h\x1b[?1006h");
+        // Enter alternate screen, bracketed paste (DEC 2004: host frames all pastes so smux
+        // can re-frame them atomically for children that request it), hide cursor initially,
+        // enable SGR button-event mouse tracking (wheel + drag)
+        print!("\x1b[?1049h\x1b[?2004h\x1b[?1000h\x1b[?1002h\x1b[?1006h");
         let _ = io::Write::flush(&mut io::stdout());
 
         Ok(Self {
@@ -112,8 +114,8 @@ impl TerminalGuard {
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
-        // Exit alternate screen, restore cursor, disable SGR mouse
-        print!("\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?25h\x1b[0 q\x1b[?1049l");
+        // Exit alternate screen, disable bracketed paste, restore cursor, disable SGR mouse
+        print!("\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?2004l\x1b[?25h\x1b[0 q\x1b[?1049l");
         let _ = io::Write::flush(&mut io::stdout());
         let _ = tcsetattr(
             unsafe { BorrowedFd::borrow_raw(self.stdin_fd) },
