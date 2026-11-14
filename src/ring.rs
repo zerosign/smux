@@ -1,11 +1,9 @@
 use std::ffi::CStr;
 use std::io;
-use std::num::NonZeroUsize;
 use std::ptr::NonNull;
 
-use nix::sys::memfd::{memfd_create, MFdFlags};
-use nix::sys::mman::{madvise, mmap, mmap_anonymous, munmap, MapFlags, MmapAdvise, ProtFlags};
-use nix::unistd::ftruncate;
+use rustix::fs::{ftruncate, memfd_create, MemfdFlags};
+use rustix::mm::{madvise, mmap, mmap_anonymous, munmap, Advice, MapFlags, ProtFlags};
 
 use crate::cell::TerminalCell;
 
@@ -33,46 +31,41 @@ impl Buffer {
         let total_bytes = (raw_total + page_size - 1) & !(page_size - 1);
 
         let name = CStr::from_bytes_with_nul(b"smux_history\0").unwrap();
-        let mfd = memfd_create(name, MFdFlags::MFD_CLOEXEC)
+        let mfd = memfd_create(name, MemfdFlags::CLOEXEC)
             .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
 
-        ftruncate(&mfd, total_bytes as i64)
+        ftruncate(&mfd, total_bytes as u64)
             .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
-
-        let reserve_len = NonZeroUsize::new(total_bytes * 2)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "zero size"))?;
 
         let reserve_ptr = unsafe {
             mmap_anonymous(
-                None,
-                reserve_len,
-                ProtFlags::PROT_NONE,
-                MapFlags::MAP_PRIVATE | MapFlags::MAP_ANONYMOUS,
+                std::ptr::null_mut(),
+                total_bytes * 2,
+                ProtFlags::empty(),
+                MapFlags::PRIVATE,
             )
             .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?
         };
 
-        let chunk_len = NonZeroUsize::new(total_bytes).unwrap();
-
         let _m1 = unsafe {
             mmap(
-                NonZeroUsize::new(reserve_ptr.as_ptr() as usize),
-                chunk_len,
-                ProtFlags::PROT_READ | ProtFlags::PROT_WRITE,
-                MapFlags::MAP_SHARED | MapFlags::MAP_FIXED,
+                reserve_ptr,
+                total_bytes,
+                ProtFlags::READ | ProtFlags::WRITE,
+                MapFlags::SHARED | MapFlags::FIXED,
                 &mfd,
                 0,
             )
             .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?
         };
 
-        let second_addr = reserve_ptr.as_ptr() as usize + total_bytes;
+        let second_addr = (reserve_ptr as usize + total_bytes) as *mut std::ffi::c_void;
         let _m2 = unsafe {
             mmap(
-                NonZeroUsize::new(second_addr),
-                chunk_len,
-                ProtFlags::PROT_READ | ProtFlags::PROT_WRITE,
-                MapFlags::MAP_SHARED | MapFlags::MAP_FIXED,
+                second_addr,
+                total_bytes,
+                ProtFlags::READ | ProtFlags::WRITE,
+                MapFlags::SHARED | MapFlags::FIXED,
                 &mfd,
                 0,
             )
@@ -80,7 +73,7 @@ impl Buffer {
         };
 
         Ok(Self {
-            ptr: reserve_ptr.cast(),
+            ptr: NonNull::new(reserve_ptr.cast()).unwrap(),
             capacity_lines,
             cols,
             line_bytes,
@@ -139,7 +132,7 @@ impl Buffer {
         }
         let bytes = pages_to_reclaim * 4096;
         unsafe {
-            madvise(self.ptr.cast(), bytes, MmapAdvise::MADV_DONTNEED)
+            madvise(self.ptr.as_ptr().cast(), bytes, Advice::LinuxDontNeed)
                 .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
         }
         Ok(())
@@ -161,7 +154,7 @@ impl Buffer {
 impl Drop for Buffer {
     fn drop(&mut self) {
         unsafe {
-            let _ = munmap(self.ptr.cast(), self.total_bytes * 2);
+            let _ = munmap(self.ptr.as_ptr().cast(), self.total_bytes * 2);
         }
     }
 }

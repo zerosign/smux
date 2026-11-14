@@ -37,8 +37,6 @@ use crate::pty::{open_nonblocking_pty, spawn_login_shell, TerminalGuard};
 use crate::session::Session;
 use crate::tabbar::TabBarPosition;
 
-nix::ioctl_read_bad!(tiocgwinsz, nix::libc::TIOCGWINSZ, nix::pty::Winsize);
-
 #[inline]
 pub fn adjust_input_for_cursor_mode<'a>(bytes: &'a [u8], cursor_key_mode: bool) -> std::borrow::Cow<'a, [u8]> {
     if !cursor_key_mode {
@@ -165,20 +163,14 @@ fn main() -> io::Result<()> {
     // 2. Multiplexer Host Mode
     println!("Launching smux...");
 
-    let stdout_raw = std::io::stdout().as_raw_fd();
-    let stdout_fd = nix::unistd::dup(unsafe { BorrowedFd::borrow_raw(stdout_raw) })
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
-    let mut ws = nix::pty::Winsize {
-        ws_row: 0,
-        ws_col: 0,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
-    unsafe {
-        let _ = tiocgwinsz(stdout_raw, &mut ws);
-    }
-    let cols = if ws.ws_col > 0 { ws.ws_col } else { 120 };
-    let rows = if ws.ws_row > 0 { ws.ws_row } else { 40 };
+    let stdout_fd = rustix::io::dup(rustix::stdio::stdout())?;
+    let ws = rustix::termios::tcgetwinsize(rustix::stdio::stdout()).ok();
+    let (cols, rows) = ws.map_or((120, 40), |w| {
+        (
+            if w.ws_col > 0 { w.ws_col } else { 120 },
+            if w.ws_row > 0 { w.ws_row } else { 40 },
+        )
+    });
 
     // Setup EventLoop
     let mut event_loop: EventLoop<Session> = EventLoop::try_new()
@@ -219,7 +211,7 @@ fn main() -> io::Result<()> {
     loop_handle
         .insert_source(stdin_source, move |_readiness, fd, session| {
             let mut buf = [0u8; 1024];
-            let n = match nix::unistd::read(fd, &mut buf) {
+            let n = match rustix::io::read(fd, &mut buf) {
                 Ok(n) if n > 0 => n,
                 _ => return Ok(PostAction::Continue),
             };
@@ -751,7 +743,7 @@ fn main() -> io::Result<()> {
     // has pending paste output (non-blocking PTY writes that hit EAGAIN).
     // Disarmed (zero interval) whenever drained, so the loop never wakes for it.
     let flush_source = Generic::new(
-        unsafe { BorrowedFd::borrow_raw(session.flush_tfd) },
+        session.flush_tfd.try_clone().unwrap(),
         Interest::READ,
         Mode::Level,
     );
@@ -789,18 +781,10 @@ fn main() -> io::Result<()> {
         .insert_source(signals, move |event, _metadata, session| {
             match event.signal() {
                 Signal::SIGWINCH => {
-                    let stdout_raw = std::io::stdout().as_raw_fd();
-                    let mut new_ws = nix::pty::Winsize {
-                        ws_row: 0,
-                        ws_col: 0,
-                        ws_xpixel: 0,
-                        ws_ypixel: 0,
-                    };
-                    unsafe {
-                        let _ = tiocgwinsz(stdout_raw, &mut new_ws);
-                    }
-                    if new_ws.ws_col > 0 && new_ws.ws_row > 0 {
-                        session.handle_resize(new_ws.ws_col, new_ws.ws_row);
+                    if let Ok(new_ws) = rustix::termios::tcgetwinsize(rustix::stdio::stdout()) {
+                        if new_ws.ws_col > 0 && new_ws.ws_row > 0 {
+                            session.handle_resize(new_ws.ws_col, new_ws.ws_row);
+                        }
                     }
                 }
                 Signal::SIGINT | Signal::SIGTERM => {}

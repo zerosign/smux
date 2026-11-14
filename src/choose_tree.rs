@@ -299,8 +299,8 @@ impl ChooseTreeState {
 }
 
 pub fn get_pane_process_name(pty_master: &OwnedFd) -> Option<String> {
-    if let Ok(pgrp) = nix::unistd::tcgetpgrp(pty_master) {
-        let pgrp_raw: i32 = pgrp.as_raw();
+    if let Ok(pgrp) = rustix::termios::tcgetpgrp(pty_master) {
+        let pgrp_raw: i32 = pgrp.as_raw_pid();
         if pgrp_raw > 0 {
             if let Ok(comm) = std::fs::read_to_string(format!("/proc/{pgrp_raw}/comm")) {
                 let trimmed = comm.trim();

@@ -1,6 +1,7 @@
 use std::io::{self, IoSlice};
 use std::os::fd::OwnedFd;
-use nix::sys::uio::writev;
+use rustix::event::{poll, PollFd, PollFlags};
+use rustix::io::{write, writev, Errno};
 
 use crate::cursor::{CursorStyle, PhysicalCursor};
 use crate::pen::Pen;
@@ -240,15 +241,15 @@ impl HostStdout {
             match writev(&self.fd, &slices) {
                 Ok(0) => break,
                 Ok(n) => bytes = &bytes[n..],
-                Err(nix::errno::Errno::EAGAIN) | Err(nix::errno::Errno::EINTR) => {
-                    use std::os::fd::AsRawFd;
-                    let mut pollfd = [nix::poll::PollFd::new(
-                        unsafe { std::os::fd::BorrowedFd::borrow_raw(self.fd.as_raw_fd()) },
-                        nix::poll::PollFlags::POLLOUT,
-                    )];
-                    let _ = nix::poll::poll(&mut pollfd, nix::poll::PollTimeout::from(10u16));
+                Err(Errno::AGAIN) | Err(Errno::INTR) => {
+                    let mut pollfd = [PollFd::new(&self.fd, PollFlags::OUT)];
+                    let timeout = rustix::time::Timespec {
+                        tv_sec: 0,
+                        tv_nsec: 10_000_000,
+                    };
+                    let _ = poll(&mut pollfd, Some(&timeout));
                 }
-                Err(e) => return Err(io::Error::from_raw_os_error(e as i32)),
+                Err(e) => return Err(e.into()),
             }
         }
         Ok(total - bytes.len())
@@ -261,11 +262,11 @@ impl HostStdout {
     pub fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
         let mut slice = data;
         while !slice.is_empty() {
-            match nix::unistd::write(&self.fd, slice) {
+            match write(&self.fd, slice) {
                 Ok(0) => break,
                 Ok(n) => slice = &slice[n..],
-                Err(nix::errno::Errno::EAGAIN) | Err(nix::errno::Errno::EINTR) => continue,
-                Err(e) => return Err(io::Error::from_raw_os_error(e as i32)),
+                Err(Errno::AGAIN) | Err(Errno::INTR) => continue,
+                Err(e) => return Err(e.into()),
             }
         }
         Ok(())

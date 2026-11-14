@@ -20,8 +20,6 @@ use crate::sink::{FrameBuffer, FrameScope, HostStdout};
 use crate::tabbar::{TabBar, TabBarAction, TabBarPosition};
 use crate::vte_handler::{PaneGrid, VteDispatcher};
 
-nix::ioctl_write_ptr_bad!(tiocswinsz, nix::libc::TIOCSWINSZ, nix::pty::Winsize);
-
 pub struct Pane {
     pub id: u32,
     pub pty_master: OwnedFd,
@@ -227,15 +225,13 @@ impl Tab {
             let (cw, ch) = pane.content_size(is_single);
             pane.grid.resize(cw as usize, ch as usize);
             pane.viewport.damage.mark_all(ch as usize);
-            let child_ws = nix::pty::Winsize {
+            let child_ws = rustix::termios::Winsize {
                 ws_row: ch,
                 ws_col: cw,
                 ws_xpixel: 0,
                 ws_ypixel: 0,
             };
-            unsafe {
-                let _ = tiocswinsz(pane.pty_master.as_raw_fd(), &child_ws);
-            }
+            let _ = rustix::termios::tcsetwinsize(&pane.pty_master, child_ws);
         }
     }
 
@@ -290,7 +286,7 @@ pub struct Session {
     /// ESC (that is forwarded instantly — holding it would add latency to Esc).
     pub marker_carry: Vec<u8>,
     /// timerfd used to retry pending paste output every 25 ms; disarmed (zero interval) when idle.
-    pub flush_tfd: i32,
+    pub flush_tfd: OwnedFd,
     pub flush_armed: bool,
 }
 
@@ -328,12 +324,11 @@ impl Session {
             paste_buf: Vec::new(),
             paste_scan_from: 0,
             marker_carry: Vec::new(),
-            flush_tfd: unsafe {
-                nix::libc::timerfd_create(
-                    nix::libc::CLOCK_MONOTONIC,
-                    nix::libc::TFD_NONBLOCK | nix::libc::TFD_CLOEXEC,
-                )
-            },
+            flush_tfd: rustix::time::timerfd_create(
+                rustix::time::TimerfdClockId::Monotonic,
+                rustix::time::TimerfdFlags::NONBLOCK | rustix::time::TimerfdFlags::CLOEXEC,
+            )
+            .expect("timerfd_create failed"),
             flush_armed: false,
         }
     }
@@ -486,15 +481,13 @@ impl Session {
                     pane.viewport.height = available_h;
                     pane.grid.resize(new_cols as usize, available_h as usize);
                     pane.viewport.damage.mark_all(available_h as usize);
-                    let child_ws = nix::pty::Winsize {
+                    let child_ws = rustix::termios::Winsize {
                         ws_row: available_h,
                         ws_col: new_cols,
                         ws_xpixel: 0,
                         ws_ypixel: 0,
                     };
-                    unsafe {
-                        let _ = tiocswinsz(pane.pty_master.as_raw_fd(), &child_ws);
-                    }
+                    let _ = rustix::termios::tcsetwinsize(&pane.pty_master, child_ws);
                 }
             } else {
                 tab.apply_layout_and_notify_children();
@@ -636,15 +629,13 @@ impl Session {
                 pane.viewport.height = available_h;
                 pane.grid.resize(active_cols as usize, available_h as usize);
                 pane.viewport.damage.mark_all(available_h as usize);
-                let child_ws = nix::pty::Winsize {
+                let child_ws = rustix::termios::Winsize {
                     ws_row: available_h,
                     ws_col: active_cols,
                     ws_xpixel: 0,
                     ws_ypixel: 0,
                 };
-                unsafe {
-                    let _ = tiocswinsz(pane.pty_master.as_raw_fd(), &child_ws);
-                }
+                let _ = rustix::termios::tcsetwinsize(&pane.pty_master, child_ws);
             }
         }
         self.invalidate_all_panes();
@@ -832,7 +823,7 @@ impl Session {
             if let Some(pane) = tab.panes.get_mut(&pane_id) {
                 let mut any_read = false;
                 loop {
-                    match nix::unistd::read(&pane.pty_master, &mut read_buf) {
+                    match rustix::io::read(&pane.pty_master, &mut read_buf) {
                         Ok(n) if n > 0 => {
                             any_read = true;
                             self.bytes_ingested += n;
@@ -851,8 +842,8 @@ impl Session {
                             closed = true;
                             break;
                         }
-                        Err(nix::errno::Errno::EAGAIN) => break,
-                        Err(nix::errno::Errno::EIO) => {
+                        Err(rustix::io::Errno::AGAIN) => break,
+                        Err(rustix::io::Errno::IO) => {
                             closed = true;
                             break;
                         }
@@ -1153,7 +1144,7 @@ impl Session {
                 pane_cw,
                 pane_ch,
             ) {
-                let _ = nix::unistd::write(&pane.pty_master, sgr_seq.as_bytes());
+                let _ = rustix::io::write(&pane.pty_master, sgr_seq.as_bytes());
             }
             return;
         }
@@ -1162,7 +1153,7 @@ impl Session {
         match event.kind {
             MouseEventKind::Press(MouseButton::WheelUp) => {
                 if pane.grid.alternate_screen {
-                    let _ = nix::unistd::write(&pane.pty_master, b"\x1bOA\x1bOA\x1bOA");
+                    let _ = rustix::io::write(&pane.pty_master, b"\x1bOA\x1bOA\x1bOA");
                 } else {
                     pane.scroll_up(5);
                     self.needs_render = true;
@@ -1170,7 +1161,7 @@ impl Session {
             }
             MouseEventKind::Press(MouseButton::WheelDown) => {
                 if pane.grid.alternate_screen {
-                    let _ = nix::unistd::write(&pane.pty_master, b"\x1bOB\x1bOB\x1bOB");
+                    let _ = rustix::io::write(&pane.pty_master, b"\x1bOB\x1bOB\x1bOB");
                 } else {
                     pane.scroll_down(5);
                     self.needs_render = true;
@@ -1771,8 +1762,8 @@ impl Session {
                 let keys = parts[1..].join(" ");
                 let active_tab = &self.tabs[self.active_tab_idx];
                 if let Some(pane) = active_tab.panes.get(&active_tab.active_pane_id) {
-                    let _ = nix::unistd::write(&pane.pty_master, keys.as_bytes());
-                    let _ = nix::unistd::write(&pane.pty_master, b"\r");
+                    let _ = rustix::io::write(&pane.pty_master, keys.as_bytes());
+                    let _ = rustix::io::write(&pane.pty_master, b"\r");
                     return r#"{"status":"ok"}"#.to_string();
                 }
                 r#"{"status":"error","message":"active pane not found"}"#.to_string()
@@ -1804,7 +1795,7 @@ enum WriteOutcome {
 /// input buffer is only a few KB); `EIO` (child gone) drops the remainder.
 fn write_all_nonblocking(fd: &OwnedFd, mut data: &[u8]) -> WriteOutcome {
     loop {
-        match nix::unistd::write(fd, data) {
+        match rustix::io::write(fd, data) {
             Ok(0) => return WriteOutcome::Drained,
             Ok(n) => {
                 data = &data[n..];
@@ -1812,8 +1803,8 @@ fn write_all_nonblocking(fd: &OwnedFd, mut data: &[u8]) -> WriteOutcome {
                     return WriteOutcome::Drained;
                 }
             }
-            Err(nix::errno::Errno::EAGAIN) => return WriteOutcome::Partial(data.to_vec()),
-            Err(nix::errno::Errno::EINTR) => continue,
+            Err(rustix::io::Errno::AGAIN) => return WriteOutcome::Partial(data.to_vec()),
+            Err(rustix::io::Errno::INTR) => continue,
             Err(_) => return WriteOutcome::Drained, // e.g. EIO: pane closing
         }
     }
@@ -1993,7 +1984,7 @@ impl Session {
 
     /// Arm the 25 ms repeating flush timer (no-op when already armed).
     fn arm_flush_timer(&mut self) {
-        if self.flush_armed || self.flush_tfd < 0 {
+        if self.flush_armed {
             return;
         }
         self.set_flush_timer(25_000_000); // 25 ms
@@ -2002,7 +1993,7 @@ impl Session {
 
     /// Disarm the flush timer (zero interval: the event loop never wakes for it).
     fn disarm_flush_timer(&mut self) {
-        if !self.flush_armed || self.flush_tfd < 0 {
+        if !self.flush_armed {
             return;
         }
         self.set_flush_timer(0);
@@ -2010,17 +2001,19 @@ impl Session {
     }
 
     fn set_flush_timer(&mut self, interval_ns: i64) {
-        let ts = |nsec: i64| nix::libc::timespec {
+        let ts = rustix::time::Timespec {
             tv_sec: 0,
-            tv_nsec: nsec,
+            tv_nsec: interval_ns as _,
         };
-        let spec = nix::libc::itimerspec {
-            it_interval: ts(interval_ns),
-            it_value: ts(interval_ns),
+        let spec = rustix::time::Itimerspec {
+            it_interval: ts,
+            it_value: ts,
         };
-        unsafe {
-            nix::libc::timerfd_settime(self.flush_tfd, 0, &spec, std::ptr::null_mut());
-        }
+        let _ = rustix::time::timerfd_settime(
+            &self.flush_tfd,
+            rustix::time::TimerfdTimerFlags::empty(),
+            &spec,
+        );
     }
 
     /// Retry pending paste output on every pane; dispatched from the flush
@@ -2029,16 +2022,8 @@ impl Session {
         // Drain expirations unconditionally so Level-mode readiness clears
         // (an expiration already elapsed stays readable until read, even after
         // the timer is disarmed).
-        if self.flush_tfd >= 0 {
-            let mut expirations: u64 = 0;
-            unsafe {
-                nix::libc::read(
-                    self.flush_tfd,
-                    &mut expirations as *mut u64 as *mut nix::libc::c_void,
-                    8,
-                );
-            }
-        }
+        let mut expirations = 0u64;
+        let _ = rustix::io::read(&self.flush_tfd, bytemuck::bytes_of_mut(&mut expirations));
         if !self.flush_armed {
             return;
         }
@@ -2067,7 +2052,7 @@ impl Session {
 mod tests {
     use super::*;
     use calloop::EventLoop;
-    use nix::unistd::pipe;
+    use rustix::pipe::pipe;
 
     #[test]
     fn test_mouse_wheel_buffer_scrolling() {
@@ -2436,7 +2421,6 @@ mod tests {
 
     #[test]
     fn test_choose_tree_ui_workflow() {
-        use nix::unistd::pipe;
         use calloop::EventLoop;
 
         let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
@@ -2501,7 +2485,6 @@ mod tests {
 
     #[test]
     fn test_control_command_focus_and_tree() {
-        use nix::unistd::pipe;
         use calloop::EventLoop;
 
         let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
@@ -2569,7 +2552,6 @@ mod tests {
 
     #[test]
     fn test_multipane_tab_switch_and_damage_invalidation() {
-        use nix::unistd::pipe;
         use calloop::EventLoop;
 
         let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
@@ -2637,7 +2619,6 @@ mod tests {
 
     #[test]
     fn test_extract_selected_text_live_and_scrollback() {
-        use nix::unistd::pipe;
         let (pty_r, pty_w) = pipe().unwrap();
         let _keep_pty_alive = pty_r;
         let mut pane = Pane::new(1, pty_w, Viewport::new(0, 0, 80, 24), 1000).unwrap();
@@ -2681,7 +2662,6 @@ mod tests {
 
     #[test]
     fn test_mouse_drag_selection_and_copy() {
-        use nix::unistd::pipe;
         use calloop::EventLoop;
 
         let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
@@ -2737,7 +2717,6 @@ mod tests {
 
     #[test]
     fn test_mouse_drag_selection_when_scrolled() {
-        use nix::unistd::pipe;
         use calloop::EventLoop;
 
         let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
@@ -2816,7 +2795,6 @@ mod tests {
 
     #[test]
     fn test_mouse_drag_cross_window_scrolling_selection() {
-        use nix::unistd::pipe;
         use calloop::EventLoop;
 
         let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
@@ -2888,7 +2866,6 @@ mod tests {
 
     #[test]
     fn test_split_resize_via_keybinding_and_mouse_drag() {
-        use nix::unistd::pipe;
         use calloop::EventLoop;
 
         let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
@@ -2964,7 +2941,6 @@ mod tests {
 
     #[test]
     fn test_focus_pane_direction_navigation() {
-        use nix::unistd::pipe;
         use calloop::EventLoop;
 
         let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
@@ -3029,10 +3005,10 @@ mod tests {
     fn drain(fd: &std::os::fd::OwnedFd, into: &mut Vec<u8>, cap: usize) {
         let mut buf = [0u8; 65536];
         loop {
-            match nix::unistd::read(fd, &mut buf) {
+            match rustix::io::read(fd, &mut buf) {
                 Ok(0) => break,
                 Ok(n) => into.extend_from_slice(&buf[..n]),
-                Err(nix::errno::Errno::EAGAIN) => break,
+                Err(rustix::io::Errno::AGAIN) => break,
                 Err(e) => panic!("read failed: {e}"),
             }
             if into.len() >= cap {
@@ -3047,7 +3023,7 @@ mod tests {
         let (stdout_r, stdout_w) = pipe().unwrap();
         let _keep_stdout = stdout_r;
         let mut session = Session::new(event_loop.handle(), stdout_w, 120, 40, String::new());
-        let (pty_r, pty_w) = nix::unistd::pipe2(nix::fcntl::OFlag::O_NONBLOCK).unwrap();
+        let (pty_r, pty_w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
         let pane_id = session.add_pane(pty_w, Viewport::new(0, 0, 120, 40)).unwrap();
         session.tabs[session.active_tab_idx]
             .panes
@@ -3071,7 +3047,7 @@ mod tests {
         let (stdout_r, stdout_w) = pipe().unwrap();
         let _keep_stdout = stdout_r;
         let mut session = Session::new(event_loop.handle(), stdout_w, 120, 40, String::new());
-        let (pty_r, pty_w) = nix::unistd::pipe2(nix::fcntl::OFlag::O_NONBLOCK).unwrap();
+        let (pty_r, pty_w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
         session.add_pane(pty_w, Viewport::new(0, 0, 120, 40)).unwrap();
 
         let key_path = session.ingest_stdin(b"\x1b[200~abc\x1b[201~");
@@ -3088,7 +3064,7 @@ mod tests {
         let (stdout_r, stdout_w) = pipe().unwrap();
         let _keep_stdout = stdout_r;
         let mut session = Session::new(event_loop.handle(), stdout_w, 120, 40, String::new());
-        let (pty_r, pty_w) = nix::unistd::pipe2(nix::fcntl::OFlag::O_NONBLOCK).unwrap();
+        let (pty_r, pty_w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
         session.add_pane(pty_w, Viewport::new(0, 0, 120, 40)).unwrap();
         session.tabs[session.active_tab_idx]
             .panes
@@ -3124,7 +3100,7 @@ mod tests {
         let (stdout_r, stdout_w) = pipe().unwrap();
         let _keep_stdout = stdout_r;
         let mut session = Session::new(event_loop.handle(), stdout_w, 120, 40, String::new());
-        let (pty_r, pty_w) = nix::unistd::pipe2(nix::fcntl::OFlag::O_NONBLOCK).unwrap();
+        let (pty_r, pty_w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
         session.add_pane(pty_w, Viewport::new(0, 0, 120, 40)).unwrap();
 
         assert_eq!(session.ingest_stdin(b"\x1b[200~hello wor"), Some(Vec::<u8>::new()));
@@ -3143,7 +3119,7 @@ mod tests {
         let (stdout_r, stdout_w) = pipe().unwrap();
         let _keep_stdout = stdout_r;
         let mut session = Session::new(event_loop.handle(), stdout_w, 120, 40, String::new());
-        let (pty_r, pty_w) = nix::unistd::pipe2(nix::fcntl::OFlag::O_NONBLOCK).unwrap();
+        let (pty_r, pty_w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
         session.add_pane(pty_w, Viewport::new(0, 0, 120, 40)).unwrap();
         session.tabs[session.active_tab_idx]
             .panes
@@ -3167,7 +3143,7 @@ mod tests {
         let (stdout_r, stdout_w) = pipe().unwrap();
         let _keep_stdout = stdout_r;
         let mut session = Session::new(event_loop.handle(), stdout_w, 120, 40, String::new());
-        let (_pty_r, pty_w) = nix::unistd::pipe2(nix::fcntl::OFlag::O_NONBLOCK).unwrap();
+        let (_pty_r, pty_w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
         session.add_pane(pty_w, Viewport::new(0, 0, 120, 40)).unwrap();
 
         let r = session.ingest_stdin(b"\x1b");
@@ -3181,7 +3157,7 @@ mod tests {
         let (stdout_r, stdout_w) = pipe().unwrap();
         let _keep_stdout = stdout_r;
         let mut session = Session::new(event_loop.handle(), stdout_w, 120, 40, String::new());
-        let (_pty_r, pty_w) = nix::unistd::pipe2(nix::fcntl::OFlag::O_NONBLOCK).unwrap();
+        let (_pty_r, pty_w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
         session.add_pane(pty_w, Viewport::new(0, 0, 120, 40)).unwrap();
 
         let r = session.ingest_stdin(b"hi\x1b[201~");
@@ -3195,7 +3171,7 @@ mod tests {
         let (stdout_r, stdout_w) = pipe().unwrap();
         let _keep_stdout = stdout_r;
         let mut session = Session::new(event_loop.handle(), stdout_w, 120, 40, String::new());
-        let (pty_r, pty_w) = nix::unistd::pipe2(nix::fcntl::OFlag::O_NONBLOCK).unwrap();
+        let (pty_r, pty_w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
         session.add_pane(pty_w, Viewport::new(0, 0, 120, 40)).unwrap();
 
         // 0x02 (the smux prefix byte) inside a paste is content, never a command.
@@ -3213,7 +3189,7 @@ mod tests {
         let (stdout_r, stdout_w) = pipe().unwrap();
         let _keep_stdout = stdout_r;
         let mut session = Session::new(event_loop.handle(), stdout_w, 120, 40, String::new());
-        let (pty_r, pty_w) = nix::unistd::pipe2(nix::fcntl::OFlag::O_NONBLOCK).unwrap();
+        let (pty_r, pty_w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
         session.add_pane(pty_w, Viewport::new(0, 0, 120, 40)).unwrap();
 
         let big = vec![b'x'; 200_000];

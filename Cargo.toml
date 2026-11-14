@@ -5,21 +5,21 @@ edition = "2024"
 
 [dependencies]
 bytemuck = { version = "1.25.2", features = ["derive"] }
-calloop = { version = "0.14.5", features = ["signals", "nix"] }
+calloop = { version = "0.14.5", features = ["signals"] }
 unicode-width = "0.2"
 log = "0.4"
 env_logger = { version = "0.11", default-features = false }
-nix = { path = "../nix", features = [
-    "mman",
-    "event",
-    "signal",
-    "term",
-    "poll",
+rustix = { path = "../rustix", features = [
     "fs",
+    "pty",
+    "termios",
+    "pipe",
+    "mm",
+    "time",
+    "event",
     "process",
-    "uio",
-    "resource",
-    "ioctl",
+    "stdio",
+    "std",
 ] }
 
 [profile.release]

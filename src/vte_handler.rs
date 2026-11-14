@@ -542,6 +542,16 @@ pub struct VteDispatcher<'a> {
 
 impl<'a> VteDispatcher<'a> {
     #[inline(always)]
+    fn write_pty_response(&self, data: &[u8]) {
+        if self.grid.pty_master_fd >= 0 {
+            unsafe {
+                let fd = std::os::fd::BorrowedFd::borrow_raw(self.grid.pty_master_fd);
+                let _ = rustix::io::write(fd, data);
+            }
+        }
+    }
+
+    #[inline(always)]
     pub fn print(&mut self, c: char) {
         self.print_char(c);
     }
@@ -883,13 +893,13 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             10 => {
                 if payload == b"?" {
                     let response = b"\x1b]10;rgb:ffff/ffff/ffff\x1b\\";
-                    let _ = nix::unistd::write(&unsafe { std::os::fd::BorrowedFd::borrow_raw(self.grid.pty_master_fd) }, response);
+                    self.write_pty_response(response);
                 }
             }
             11 => {
                 if payload == b"?" {
                     let response = b"\x1b]11;rgb:0000/0000/0000\x1b\\";
-                    let _ = nix::unistd::write(&unsafe { std::os::fd::BorrowedFd::borrow_raw(self.grid.pty_master_fd) }, response);
+                    self.write_pty_response(response);
                 }
             }
             _ => {}
@@ -1167,11 +1177,11 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                 match code {
                     14 => {
                         let resp = format!("\x1b[4;{};{}t", self.grid.height * 16, self.grid.width * 8);
-                        let _ = nix::unistd::write(&unsafe { std::os::fd::BorrowedFd::borrow_raw(self.grid.pty_master_fd) }, resp.as_bytes());
+                        self.write_pty_response(resp.as_bytes());
                     }
                     18 => {
                         let resp = format!("\x1b[8;{};{}t", self.grid.height, self.grid.width);
-                        let _ = nix::unistd::write(&unsafe { std::os::fd::BorrowedFd::borrow_raw(self.grid.pty_master_fd) }, resp.as_bytes());
+                        self.write_pty_response(resp.as_bytes());
                     }
                     _ => {}
                 }
@@ -1277,11 +1287,11 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             b'c' => {
                 if params.has_prefix_greater || intermediates.first() == Some(&b'>') {
                     let response = b"\x1b[>0;10;0c";
-                    let _ = nix::unistd::write(&unsafe { std::os::fd::BorrowedFd::borrow_raw(self.grid.pty_master_fd) }, response);
+                    self.write_pty_response(response);
                     log::trace!("Replied to DA2 query from PTY fd {}", self.grid.pty_master_fd);
                 } else {
                     let response = b"\x1b[?62;1;2;4;6;9;15;22c";
-                    let _ = nix::unistd::write(&unsafe { std::os::fd::BorrowedFd::borrow_raw(self.grid.pty_master_fd) }, response);
+                    self.write_pty_response(response);
                     log::trace!("Replied to DA1 query from PTY fd {}", self.grid.pty_master_fd);
                 }
             }
@@ -1290,7 +1300,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                 let code = params.get(0, 0);
                 if code == 5 {
                     let response = b"\x1b[0n";
-                    let _ = nix::unistd::write(&unsafe { std::os::fd::BorrowedFd::borrow_raw(self.grid.pty_master_fd) }, response);
+                    self.write_pty_response(response);
                     log::trace!("Replied to DSR 5n status query from PTY fd {}", self.grid.pty_master_fd);
                 } else if code == 6 {
                     let response = if is_private {
@@ -1298,7 +1308,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                     } else {
                         format!("\x1b[{};{}R", self.grid.cursor_row + 1, self.grid.cursor_col + 1)
                     };
-                    let _ = nix::unistd::write(&unsafe { std::os::fd::BorrowedFd::borrow_raw(self.grid.pty_master_fd) }, response.as_bytes());
+                    self.write_pty_response(response.as_bytes());
                     log::trace!("Replied to CPR query from PTY fd {}: {}", self.grid.pty_master_fd, response);
                 }
             }
@@ -1327,7 +1337,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             // Kitty keyboard protocol query (\x1b[?u — no parameters)
             b'u' if is_private && params.len() == 0 => {
                 let response = b"\x1b[?0u";
-                let _ = nix::unistd::write(&unsafe { std::os::fd::BorrowedFd::borrow_raw(self.grid.pty_master_fd) }, response);
+                self.write_pty_response(response);
                 log::trace!("Replied to Kitty keyboard query from PTY fd {}", self.grid.pty_master_fd);
             }
             // XTRESTORE (\x1b[? Ps u): restore saved DEC private mode values
@@ -1410,7 +1420,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             // XTVERSION (\x1b[>0q)
             b'q' if intermediates.first() == Some(&b'>') => {
                 let response = b"\x1bP>|smux(0.1)\x1b\\";
-                let _ = nix::unistd::write(&unsafe { std::os::fd::BorrowedFd::borrow_raw(self.grid.pty_master_fd) }, response);
+                self.write_pty_response(response);
             }
             // Soft Terminal Reset (DECSTR: \x1b[!p)
             b'p' if intermediates.first() == Some(&b'!') || params.has_prefix_bang => {
@@ -1685,7 +1695,7 @@ mod tests {
     #[test]
     fn test_vte_dsr_and_color_queries() {
         use std::os::fd::AsRawFd;
-        use nix::unistd::pipe;
+        use rustix::pipe::pipe;
         let (pipe_r, pipe_w) = pipe().unwrap();
         let pipe_w_fd = pipe_w.as_raw_fd();
 
@@ -1706,12 +1716,12 @@ mod tests {
         parser.advance(&mut dispatcher, b"\x1b[5n");
 
         let mut buf = [0u8; 32];
-        let n = nix::unistd::read(&pipe_r, &mut buf).unwrap();
+        let n = rustix::io::read(&pipe_r, &mut buf).unwrap();
         assert_eq!(&buf[..n], b"\x1b[0n");
 
         // Query OSC 11 (\x1b]11;?\x1b\)
         parser.advance(&mut dispatcher, b"\x1b]11;?\x1b\\");
-        let n = nix::unistd::read(&pipe_r, &mut buf).unwrap();
+        let n = rustix::io::read(&pipe_r, &mut buf).unwrap();
         assert_eq!(&buf[..n], b"\x1b]11;rgb:0000/0000/0000\x1b\\");
     }
 
@@ -1749,7 +1759,7 @@ mod tests {
         use std::os::fd::AsRawFd;
         // \x1b[?u (no params) is the kitty keyboard query -> answered.
         // \x1b[?2004u (XTRESTORE) must NOT be answered with the kitty reply.
-        let (pipe_r, pipe_w) = nix::unistd::pipe2(nix::fcntl::OFlag::O_NONBLOCK).unwrap();
+        let (pipe_r, pipe_w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
         let pipe_w_fd = pipe_w.as_raw_fd();
 
         let mut grid = PaneGrid::new(40, 20, pipe_w_fd);
@@ -1768,13 +1778,13 @@ mod tests {
         // Bare kitty query -> answered.
         parser.advance(&mut dispatcher, b"\x1b[?u");
         let mut buf = [0u8; 32];
-        let n = nix::unistd::read(&pipe_r, &mut buf).unwrap();
+        let n = rustix::io::read(&pipe_r, &mut buf).unwrap();
         assert_eq!(&buf[..n], b"\x1b[?0u");
 
         // XTRESTORE with params -> must not produce a kitty reply.
         parser.advance(&mut dispatcher, b"\x1b[?2004u");
-        match nix::unistd::read(&pipe_r, &mut buf) {
-            Err(nix::errno::Errno::EAGAIN) => {} // correct: nothing written
+        match rustix::io::read(&pipe_r, &mut buf) {
+            Err(rustix::io::Errno::AGAIN) => {} // correct: nothing written
             Ok(n) => panic!("XTRESTORE must not be answered as a kitty query: {:?}", &buf[..n]),
             Err(e) => panic!("unexpected error: {e}"),
         }
