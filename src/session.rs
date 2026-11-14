@@ -19,6 +19,7 @@ use crate::simd::diff_and_render_rows;
 use crate::sink::{FrameBuffer, FrameScope, HostStdout};
 use crate::tabbar::{TabBar, TabBarAction, TabBarPosition};
 use crate::vte_handler::{PaneGrid, VteDispatcher};
+use crate::render_policy::RenderGovernor;
 
 pub struct Pane {
     pub id: u32,
@@ -288,6 +289,8 @@ pub struct Session {
     /// timerfd used to retry pending paste output every 25 ms; disarmed (zero interval) when idle.
     pub flush_tfd: OwnedFd,
     pub flush_armed: bool,
+    /// Adaptive rendering governor for sub-millisecond typing latency and flood throttling.
+    pub governor: RenderGovernor,
 }
 
 impl Session {
@@ -330,6 +333,7 @@ impl Session {
             )
             .expect("timerfd_create failed"),
             flush_armed: false,
+            governor: RenderGovernor::default(),
         }
     }
 
@@ -827,6 +831,7 @@ impl Session {
                         Ok(n) if n > 0 => {
                             any_read = true;
                             self.bytes_ingested += n;
+                            self.governor.on_pty_read(n);
                             let slice = &read_buf[..n];
 
                             let mut dispatcher = VteDispatcher {

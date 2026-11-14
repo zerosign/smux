@@ -20,6 +20,7 @@ pub mod session;
 pub mod choose_tree;
 pub mod ipc;
 pub mod logger;
+pub mod render_policy;
 
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::fd::{AsRawFd, BorrowedFd};
@@ -34,6 +35,7 @@ use crate::ipc::{create_ipc_listener, run_client_command};
 use crate::keybindings::{Action, InputEvent, KeyState, TmuxKeybindingEngine};
 use crate::mouse::parse_sgr_mouse;
 use crate::pty::{open_nonblocking_pty, spawn_login_shell, TerminalGuard};
+use crate::render_policy::RenderDecision;
 use crate::session::Session;
 use crate::tabbar::TabBarPosition;
 
@@ -217,6 +219,7 @@ fn main() -> io::Result<()> {
             };
 
             log::trace!("stdin read {} bytes: {:?}", n, &buf[..n]);
+            session.governor.on_stdin(n, session.pasting, std::time::Instant::now());
 
             // Bracketed paste framing (DEC 2004) is consumed FIRST: while a paste
             // is in flight its bytes are data — the keybinding engine, prompts,
@@ -800,7 +803,6 @@ fn main() -> io::Result<()> {
     session.render_frame()?;
 
     // Run Event Loop
-    let mut last_render = std::time::Instant::now();
     loop {
         event_loop
             .dispatch(Some(std::time::Duration::from_millis(8)), &mut session)
@@ -818,24 +820,27 @@ fn main() -> io::Result<()> {
             .map_or(false, |p| p.grid.sync_output);
 
         if session.needs_render {
-            // Drain coalesced PTY packets to prevent rendering incomplete frame bursts
-            for _ in 0..16 {
-                let prev_bytes = session.bytes_ingested;
-                event_loop
-                    .dispatch(Some(std::time::Duration::ZERO), &mut session)
-                    .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
-                if session.bytes_ingested == prev_bytes || session.should_exit {
-                    break;
-                }
-            }
-
             let now = std::time::Instant::now();
-            let elapsed = now.duration_since(last_render);
-            if (!is_syncing && elapsed >= std::time::Duration::from_millis(8))
-                || elapsed >= std::time::Duration::from_millis(50)
-            {
-                session.render_frame()?;
-                last_render = now;
+            match session.governor.evaluate(now, is_syncing) {
+                RenderDecision::Immediate => {
+                    session.render_frame()?;
+                    session.governor.on_render_complete(now);
+                }
+                RenderDecision::BatchDebounced => {
+                    // Drain coalesced PTY packets to prevent rendering incomplete frame bursts
+                    for _ in 0..16 {
+                        let prev_bytes = session.bytes_ingested;
+                        event_loop
+                            .dispatch(Some(std::time::Duration::ZERO), &mut session)
+                            .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+                        if session.bytes_ingested == prev_bytes || session.should_exit {
+                            break;
+                        }
+                    }
+                    session.render_frame()?;
+                    session.governor.on_render_complete(now);
+                }
+                RenderDecision::Wait => {}
             }
         }
     }
