@@ -39,14 +39,35 @@ use crate::render_policy::RenderDecision;
 use crate::session::Session;
 use crate::tabbar::TabBarPosition;
 
+/// Checks whether `bytes` contains any CSI arrow sequence that would need
+/// conversion under DECCKM (cursor key mode). Returns `true` if at least one
+/// sequence `\x1b[<A|B|C|D|H|F>` is found, `false` otherwise.
+#[inline]
+fn contains_cursor_mode_flip(bytes: &[u8]) -> bool {
+    let mut i = 0;
+    while i + 2 < bytes.len() {
+        if bytes[i] == 0x1b && bytes[i + 1] == b'[' {
+            match bytes[i + 2] {
+                b'A' | b'B' | b'C' | b'D' | b'H' | b'F' => return true,
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 #[inline]
 pub fn adjust_input_for_cursor_mode<'a>(bytes: &'a [u8], cursor_key_mode: bool) -> std::borrow::Cow<'a, [u8]> {
-    if !cursor_key_mode {
+    if !cursor_key_mode || bytes.is_empty() || !contains_cursor_mode_flip(bytes) {
         return std::borrow::Cow::Borrowed(bytes);
     }
+
+    // Conversion required: rebuild the chunk with CSI arrows -> SS3 arrows.
+    // Output length always equals input length (3 bytes -> 3 bytes), so one exact
+    // allocation with no reallocation.
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
-    let mut modified = false;
     while i < bytes.len() {
         if i + 2 < bytes.len() && bytes[i] == 0x1b && bytes[i + 1] == b'[' {
             match bytes[i + 2] {
@@ -55,7 +76,6 @@ pub fn adjust_input_for_cursor_mode<'a>(bytes: &'a [u8], cursor_key_mode: bool) 
                     out.push(b'O');
                     out.push(bytes[i + 2]);
                     i += 3;
-                    modified = true;
                     continue;
                 }
                 _ => {}
@@ -64,11 +84,7 @@ pub fn adjust_input_for_cursor_mode<'a>(bytes: &'a [u8], cursor_key_mode: bool) 
         out.push(bytes[i]);
         i += 1;
     }
-    if modified {
-        std::borrow::Cow::Owned(out)
-    } else {
-        std::borrow::Cow::Borrowed(bytes)
-    }
+    std::borrow::Cow::Owned(out)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
