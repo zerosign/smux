@@ -780,42 +780,58 @@ impl Session {
         }
     }
 
+    /// Returns the index of the tab that owns `pane_id`, if any.
+    fn pane_tab_idx(&self, pane_id: u32) -> Option<usize> {
+        self.tabs.iter().position(|tab| tab.panes.contains_key(&pane_id))
+    }
+
+    /// Returns `true` when every tab has zero panes.
+    fn all_tabs_empty(&self) -> bool {
+        self.tabs.iter().all(|tab| tab.panes.is_empty())
+    }
+
     pub fn close_pane_and_check_exit(&mut self, pane_id: u32) {
-        let mut tab_idx_opt = None;
-        for (i, tab) in self.tabs.iter().enumerate() {
-            if tab.panes.contains_key(&pane_id) {
-                tab_idx_opt = Some(i);
-                break;
+        let Some(tab_idx) = self.pane_tab_idx(pane_id) else {
+            log::warn!("close_pane_and_check_exit: pane_id {pane_id} not found");
+            return;
+        };
+
+        let tab = &mut self.tabs[tab_idx];
+
+        // Remove pane and its calloop event source token
+        if let Some(pane) = tab.panes.remove(&pane_id) {
+            if let Some(token) = pane.token {
+                let _ = self.loop_handle.remove(token);
             }
         }
 
-        if let Some(tab_idx) = tab_idx_opt {
-            let tab = &mut self.tabs[tab_idx];
-            if let Some(pane) = tab.panes.remove(&pane_id) {
-                if let Some(token) = pane.token {
-                    let _ = self.loop_handle.remove(token);
-                }
-            }
-            let next_active = tab.bsp_arena.remove_pane(pane_id);
-            if let Some(next_id) = next_active {
-                tab.active_pane_id = next_id;
-            } else if let Some(&fallback_id) = tab.panes.keys().next() {
-                tab.active_pane_id = fallback_id;
-            } else {
-                tab.active_pane_id = 0;
-            }
-            tab.apply_layout_and_notify_children();
+        // Pick new active pane: BSP survivor → first remaining → 0
+        tab.active_pane_id = tab
+            .bsp_arena
+            .remove_pane(pane_id)
+            .or_else(|| tab.panes.keys().next().copied())
+            .unwrap_or(0);
 
-            if tab.panes.is_empty() {
-                if self.tabs.len() > 1 {
-                    self.close_tab(tab_idx);
-                } else {
-                    self.should_exit = true;
-                    log::info!("Last pane exited in last tab, exiting smux");
+        tab.apply_layout_and_notify_children();
+
+        // Empty tab handling
+        if tab.panes.is_empty() {
+            if self.tabs.len() > 1 {
+                if !self.close_tab(tab_idx) {
+                    log::warn!("close_tab({tab_idx}) returned false");
                 }
-            } else if tab_idx == self.active_tab_idx {
-                self.invalidate_all_panes();
+            } else {
+                self.should_exit = true;
+                log::info!("Last pane exited in last tab, exiting smux");
             }
+        } else if tab_idx == self.active_tab_idx {
+            self.invalidate_all_panes();
+        }
+
+        // Safety net: all tabs empty → exit even if close_tab failed
+        if !self.should_exit && self.all_tabs_empty() {
+            self.should_exit = true;
+            log::info!("All tabs empty, exiting smux");
         }
     }
 
