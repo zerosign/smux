@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
-use rustix::process::{waitpid, WaitOptions};
+use rustix::process::{kill_process_group, waitpid, Pid, Signal, WaitOptions};
 
 use calloop::generic::Generic;
 use calloop::{Interest, LoopHandle, Mode, PostAction, RegistrationToken};
@@ -868,6 +868,27 @@ impl Session {
             log::warn!("close_pane_and_check_exit: pane_id {pane_id} not found");
             return;
         };
+        self.close_pane_in_tab(tab_idx, pane_id);
+    }
+
+    /// Force-close a pane: SIGKILL its entire process group, then close it.
+    /// Children are spawned via `setsid()` + `TIOCSCTTY` (see `pty.rs`), so the
+    /// shell is the leader of its own session/process group and `child_pid` is
+    /// also the pgid — killing the group takes down hung fish jobs (e.g. a shell
+    /// stuck waiting on background jobs after `exit`) along with the shell.
+    pub fn force_close_pane(&mut self, pane_id: u32) {
+        let Some(tab_idx) = self.locate_pane(pane_id) else {
+            log::warn!("force_close_pane: pane_id {pane_id} not found");
+            return;
+        };
+        if let Some(child_pid) = self.tabs[tab_idx].panes.get(&pane_id).map(|p| p.child_pid) {
+            // ESRCH just means the group already exited; ignore it.
+            if let Some(pid) = Pid::from_raw(child_pid as i32) {
+                if let Err(err) = kill_process_group(pid, Signal::KILL) {
+                    log::debug!("force_close_pane: killpg({child_pid}) failed: {err}");
+                }
+            }
+        }
         self.close_pane_in_tab(tab_idx, pane_id);
     }
 

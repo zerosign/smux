@@ -5,6 +5,7 @@ pub enum Action {
     NewTab,
     CloseTab,
     ClosePane,
+    ForceClosePane,
     NextTab,
     PrevTab,
     SelectTab(u8),
@@ -80,7 +81,8 @@ impl TmuxKeybindingEngine {
         table.bind('\\', Action::SplitVertical);
         table.bind('"', Action::SplitHorizontal);
         table.bind('-', Action::SplitHorizontal);
-        table.bind('x', Action::ClosePane);
+        table.bind('x', Action::ForceClosePane);
+        table.bind('X', Action::ClosePane);
         table.bind('o', Action::FocusNextPane);
         table.bind('h', Action::FocusPaneLeft);
         table.bind('l', Action::FocusPaneRight);
@@ -176,6 +178,12 @@ mod tests {
         // Choose Tree (Ctrl+B w)
         assert_eq!(engine.process_byte(0x02), None);
         assert_eq!(engine.process_byte(b'w'), Some(InputEvent::Execute(Action::ChooseTree)));
+
+        // Force close pane (Ctrl+B x); graceful close moved to Ctrl+B X
+        assert_eq!(engine.process_byte(0x02), None);
+        assert_eq!(engine.process_byte(b'x'), Some(InputEvent::Execute(Action::ForceClosePane)));
+        assert_eq!(engine.process_byte(0x02), None);
+        assert_eq!(engine.process_byte(b'X'), Some(InputEvent::Execute(Action::ClosePane)));
 
         // Double prefix sends literal 0x02
         assert_eq!(engine.process_byte(0x02), None);

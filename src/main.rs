@@ -662,6 +662,11 @@ fn main() -> io::Result<()> {
                                     let target = active_tab.active_pane_id;
                                     session.close_pane_and_check_exit(target);
                                 }
+                                Action::ForceClosePane => {
+                                    let active_tab = &session.tabs[session.active_tab_idx];
+                                    let target = active_tab.active_pane_id;
+                                    session.force_close_pane(target);
+                                }
                                 Action::Detach => {
                                     session.should_exit = true;
                                 }
