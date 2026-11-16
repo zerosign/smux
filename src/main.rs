@@ -212,10 +212,10 @@ fn main() -> io::Result<()> {
 
     // Initial Login Shell
     let pty_pair = open_nonblocking_pty(cols, rows.saturating_sub(1))?;
-    let _child_pid = spawn_login_shell(pty_pair.slave, &sock_path.to_string_lossy(), 1, 1)?;
+    let child_pid = spawn_login_shell(pty_pair.slave, &sock_path.to_string_lossy(), 1, 1)?;
     let base_y = if session.tab_bar.position == TabBarPosition::Top { 1 } else { 0 };
     let viewport = Viewport::new(0, base_y, cols, rows.saturating_sub(1));
-    session.add_pane(pty_pair.master, viewport)?;
+    session.add_pane(child_pid, pty_pair.master, viewport)?;
 
     // Register Host Stdin with calloop
     let stdin_fd = std::io::stdin().as_raw_fd();
@@ -614,13 +614,13 @@ fn main() -> io::Result<()> {
                                     if let Ok(pair) = open_nonblocking_pty(split_w, split_h) {
                                         let active_tab = &session.tabs[session.active_tab_idx];
                                         let new_id = session.next_pane_id;
-                                        let _ = spawn_login_shell(
+                                        let child_pid = spawn_login_shell(
                                             pair.slave,
                                             &sock_path.to_string_lossy(),
                                             new_id,
                                             active_tab.id,
-                                        );
-                                        let _ = session.split_active_pane(SplitAxis::Vertical, pair.master);
+                                        )?;
+                                        let _ = session.split_active_pane(child_pid, SplitAxis::Vertical, pair.master);
                                     }
                                 }
                                 Action::SplitHorizontal => {
@@ -630,13 +630,13 @@ fn main() -> io::Result<()> {
                                     if let Ok(pair) = open_nonblocking_pty(split_w, split_h) {
                                         let active_tab = &session.tabs[session.active_tab_idx];
                                         let new_id = session.next_pane_id;
-                                        let _ = spawn_login_shell(
+                                        let child_pid = spawn_login_shell(
                                             pair.slave,
                                             &sock_path.to_string_lossy(),
                                             new_id,
                                             active_tab.id,
-                                        );
-                                        let _ = session.split_active_pane(SplitAxis::Horizontal, pair.master);
+                                        )?;
+                                        let _ = session.split_active_pane(child_pid, SplitAxis::Horizontal, pair.master);
                                     }
                                 }
                                 Action::NewTab => {
@@ -794,8 +794,8 @@ fn main() -> io::Result<()> {
         })
         .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
 
-    // Register SignalFd for SIGWINCH (window resize), SIGINT, SIGTERM
-    let signals = Signals::new(&[Signal::SIGWINCH, Signal::SIGINT, Signal::SIGTERM])?;
+    // Register SignalFd for SIGWINCH (window resize), SIGCHLD (child exit), SIGINT, SIGTERM
+    let signals = Signals::new(&[Signal::SIGWINCH, Signal::SIGCHLD, Signal::SIGINT, Signal::SIGTERM])?;
     loop_handle
         .insert_source(signals, move |event, _metadata, session| {
             match event.signal() {
@@ -805,6 +805,11 @@ fn main() -> io::Result<()> {
                             session.handle_resize(new_ws.ws_col, new_ws.ws_row);
                         }
                     }
+                }
+                Signal::SIGCHLD => {
+                    // Reap exited children as a safety net when the PTY master
+                    // does not report EOF/EIO (slave held open by background job).
+                    session.reap_children();
                 }
                 Signal::SIGINT | Signal::SIGTERM => {}
                 _ => {}

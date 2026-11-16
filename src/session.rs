@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
+use rustix::process::{waitpid, WaitOptions};
 
 use calloop::generic::Generic;
 use calloop::{Interest, LoopHandle, Mode, PostAction, RegistrationToken};
@@ -23,6 +24,7 @@ use crate::render_policy::RenderGovernor;
 
 pub struct Pane {
     pub id: u32,
+    pub child_pid: u32,
     pub pty_master: OwnedFd,
     pub token: Option<RegistrationToken>,
     pub buffer: Buffer,
@@ -37,13 +39,20 @@ pub struct Pane {
 }
 
 impl Pane {
-    pub fn new(id: u32, pty_master: OwnedFd, viewport: Viewport, scrollback_limit: usize) -> io::Result<Self> {
+    pub fn new(
+        id: u32,
+        child_pid: u32,
+        pty_master: OwnedFd,
+        viewport: Viewport,
+        scrollback_limit: usize,
+    ) -> io::Result<Self> {
         let buffer = Buffer::new(scrollback_limit, viewport.width as usize)?;
         let pty_raw_fd = pty_master.as_raw_fd();
         let grid = PaneGrid::new(viewport.width as usize, viewport.height as usize, pty_raw_fd);
         let parser = crate::parser::SmuxParser::new();
         Ok(Self {
             id,
+            child_pid,
             pty_master,
             token: None,
             buffer,
@@ -277,6 +286,10 @@ pub struct Session {
     pub tab_renaming: Option<String>,
     pub choose_tree: Option<ChooseTreeState>,
     pub split_drag: Option<SplitDragState>,
+    /// Maps child process PID -> pane ID for SIGCHLD-based exit detection.
+    /// This is a safety net for when the PTY master does not report EOF/EIO
+    /// because the slave fd is still held open by a backgrounded child.
+    pub pid_to_pane: HashMap<u32, u32>,
     /// Inside a host bracketed paste (`\x1b[200~` received, awaiting `\x1b[201~`).
     pub pasting: bool,
     /// Accumulated paste content (markers stripped); delivered as one unit on end marker.
@@ -323,6 +336,7 @@ impl Session {
             tab_renaming: None,
             choose_tree: None,
             split_drag: None,
+            pid_to_pane: HashMap::new(),
             pasting: false,
             paste_buf: Vec::new(),
             paste_scan_from: 0,
@@ -353,11 +367,11 @@ impl Session {
             let pane_id = self.next_pane_id;
             self.next_pane_id += 1;
 
-            let _ = crate::pty::spawn_login_shell(pty_pair.slave, &self.sock_path, pane_id, new_tab_id)?;
+            let child_pid = crate::pty::spawn_login_shell(pty_pair.slave, &self.sock_path, pane_id, new_tab_id)?;
             let viewport = Viewport::new(0, base_y, cols, rows);
             let rect = Rect::new(0, base_y, cols, rows);
             let raw_fd = pty_pair.master.as_raw_fd();
-            let mut pane = Pane::new(pane_id, pty_pair.master, viewport, 2000)?;
+            let mut pane = Pane::new(pane_id, child_pid, pty_pair.master, viewport, 2000)?;
 
             let source = Generic::new(
                 unsafe { BorrowedFd::borrow_raw(raw_fd) },
@@ -377,6 +391,7 @@ impl Session {
             tab.bsp_arena = BspArena::new(pane_id, rect);
             tab.panes.insert(pane_id, pane);
             tab.active_pane_id = pane_id;
+            self.pid_to_pane.insert(child_pid, pane_id);
         }
 
         self.tabs.push(tab);
@@ -510,13 +525,18 @@ impl Session {
         }
     }
 
-    pub fn add_pane(&mut self, pty_master: OwnedFd, viewport: Viewport) -> io::Result<u32> {
+    pub fn add_pane(
+        &mut self,
+        child_pid: u32,
+        pty_master: OwnedFd,
+        viewport: Viewport,
+    ) -> io::Result<u32> {
         let pane_id = self.next_pane_id;
         self.next_pane_id += 1;
 
         let rect = Rect::new(viewport.x, viewport.y, viewport.width, viewport.height);
         let raw_fd = pty_master.as_raw_fd();
-        let mut pane = Pane::new(pane_id, pty_master, viewport, 2000)?;
+        let mut pane = Pane::new(pane_id, child_pid, pty_master, viewport, 2000)?;
 
         let source = Generic::new(
             unsafe { BorrowedFd::borrow_raw(raw_fd) },
@@ -540,6 +560,7 @@ impl Session {
         }
         active_tab.panes.insert(pane_id, pane);
         active_tab.active_pane_id = pane_id;
+        self.pid_to_pane.insert(child_pid, pane_id);
         if active_tab.panes.len() > 1 {
             active_tab.apply_layout_and_notify_children();
         }
@@ -569,7 +590,12 @@ impl Session {
         Some(new_active_id)
     }
 
-    pub fn split_active_pane(&mut self, axis: SplitAxis, pty_master: OwnedFd) -> io::Result<u32> {
+    pub fn split_active_pane(
+        &mut self,
+        child_pid: u32,
+        axis: SplitAxis,
+        pty_master: OwnedFd,
+    ) -> io::Result<u32> {
         let active_tab = &mut self.tabs[self.active_tab_idx];
         let target_pane_id = active_tab.active_pane_id;
         let new_pane_id = self.next_pane_id;
@@ -582,7 +608,7 @@ impl Session {
 
         let raw_fd = pty_master.as_raw_fd();
         let viewport = Viewport::new(r2.x, r2.y, r2.width, r2.height);
-        let mut new_pane = Pane::new(new_pane_id, pty_master, viewport, 2000)?;
+        let mut new_pane = Pane::new(new_pane_id, child_pid, pty_master, viewport, 2000)?;
 
         let source = Generic::new(
             unsafe { BorrowedFd::borrow_raw(raw_fd) },
@@ -603,6 +629,7 @@ impl Session {
         let active_tab = &mut self.tabs[self.active_tab_idx];
         active_tab.panes.insert(new_pane_id, new_pane);
         active_tab.active_pane_id = new_pane_id;
+        self.pid_to_pane.insert(child_pid, new_pane_id);
         active_tab.apply_layout_and_notify_children();
 
         self.invalidate_all_panes();
@@ -793,6 +820,11 @@ impl Session {
     /// Close a pane inside a known tab index, updating layout and exit state.
     fn close_pane_in_tab(&mut self, tab_idx: usize, pane_id: u32) {
         let tab = &mut self.tabs[tab_idx];
+
+        // Clean up PID -> pane mapping before the pane is dropped
+        if let Some(pid) = tab.panes.get(&pane_id).map(|p| p.child_pid) {
+            self.pid_to_pane.remove(&pid);
+        }
 
         // Remove pane and its calloop event source token
         if let Some(pane) = tab.panes.remove(&pane_id) {
@@ -1690,8 +1722,11 @@ impl Session {
                 };
                 match crate::pty::open_nonblocking_pty(split_w, split_h) {
                     Ok(pair) => {
-                        let _ = crate::pty::spawn_login_shell(pair.slave, &self.sock_path, new_pane_id, tab_id);
-                        match self.split_active_pane(axis, pair.master) {
+                        let child_pid = match crate::pty::spawn_login_shell(pair.slave, &self.sock_path, new_pane_id, tab_id) {
+                            Ok(pid) => pid,
+                            Err(e) => return format!(r#"{{"status":"error","message":"{}"}}"#, e),
+                        };
+                        match self.split_active_pane(child_pid, axis, pair.master) {
                             Ok(id) => format!(r#"{{"status":"ok","pane_id":{}}}"#, id),
                             Err(e) => format!(r#"{{"status":"error","message":"{}"}}"#, e),
                         }
@@ -2071,6 +2106,26 @@ impl Session {
             self.disarm_flush_timer();
         }
     }
+
+    /// Reap all exited children non-blockingly as a safety net for when the PTY
+    /// master does not report EOF/EIO (e.g. a backgrounded job still holds the
+    /// slave fd open). Called on SIGCHLD.
+    pub fn reap_children(&mut self) {
+        // Reap all exited children non-blockingly as a safety net for when the PTY
+        // master does not report EOF/EIO (e.g. a backgrounded job still holds the
+        // slave fd open). Called on SIGCHLD.
+        loop {
+            match waitpid(None, WaitOptions::NOHANG) {
+                Ok(Some((pid, _status))) => {
+                    let pid = pid.as_raw_pid() as u32;
+                    if let Some(pane_id) = self.pid_to_pane.remove(&pid) {
+                        self.close_pane_and_check_exit(pane_id);
+                    }
+                }
+                Ok(None) | Err(_) => break,
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2093,7 +2148,7 @@ mod tests {
         let _keep_pty_alive = pty_r;
 
         let viewport = Viewport::new(0, 1, 120, 39);
-        let pane_id = session.add_pane(pty_w, viewport).unwrap();
+        let pane_id = session.add_pane(0, pty_w, viewport).unwrap();
 
         // Populate pane buffer with 50 lines of history
         {
@@ -2198,7 +2253,7 @@ mod tests {
         let _keep_pty_alive = pty_r;
 
         let viewport = Viewport::new(0, 1, 80, 23);
-        let pane_id = session.add_pane(pty_w, viewport).unwrap();
+        let pane_id = session.add_pane(0, pty_w, viewport).unwrap();
 
         // Host window resized to 140x50
         session.handle_resize(140, 50);
@@ -2224,7 +2279,7 @@ mod tests {
         let _keep_pty_alive1 = pty_r1;
 
         let viewport1 = Viewport::new(0, 0, 120, 39);
-        let pane1_id = session.add_pane(pty_w1, viewport1).unwrap();
+        let pane1_id = session.add_pane(0, pty_w1, viewport1).unwrap();
 
         // Initially single pane: content fills full viewport
         {
@@ -2239,7 +2294,7 @@ mod tests {
         // Split vertically with second pane (tmux style: side-by-side with single divider)
         let (pty_r2, pty_w2) = pipe().unwrap();
         let _keep_pty_alive2 = pty_r2;
-        let pane2_id = session.split_active_pane(SplitAxis::Vertical, pty_w2).unwrap();
+        let pane2_id = session.split_active_pane(0, SplitAxis::Vertical, pty_w2).unwrap();
 
         {
             let active_tab = &session.tabs[session.active_tab_idx];
@@ -2284,12 +2339,12 @@ mod tests {
         let _keep_pty_alive1 = pty_r1;
 
         let viewport1 = Viewport::new(0, 0, 120, 39);
-        let pane1_id = session.add_pane(pty_w1, viewport1).unwrap();
+        let pane1_id = session.add_pane(0, pty_w1, viewport1).unwrap();
 
         // 1. Vertical split (vsplit: Left & Right)
         let (pty_r2, pty_w2) = pipe().unwrap();
         let _keep_pty_alive2 = pty_r2;
-        let pane2_id = session.split_active_pane(SplitAxis::Vertical, pty_w2).unwrap();
+        let pane2_id = session.split_active_pane(0, SplitAxis::Vertical, pty_w2).unwrap();
 
         {
             let active_tab = &session.tabs[session.active_tab_idx];
@@ -2319,7 +2374,7 @@ mod tests {
         // 2. Horizontal split (split: Top & Bottom on active pane 2)
         let (pty_r3, pty_w3) = pipe().unwrap();
         let _keep_pty_alive3 = pty_r3;
-        let pane3_id = session.split_active_pane(SplitAxis::Horizontal, pty_w3).unwrap();
+        let pane3_id = session.split_active_pane(0, SplitAxis::Horizontal, pty_w3).unwrap();
 
         {
             let active_tab = &session.tabs[session.active_tab_idx];
@@ -2369,7 +2424,7 @@ mod tests {
         let _keep_pty_alive1 = pty_r1;
 
         let viewport1 = Viewport::new(0, 0, 80, 23);
-        let pane1_id = session.add_pane(pty_w1, viewport1).unwrap();
+        let pane1_id = session.add_pane(0, pty_w1, viewport1).unwrap();
 
         // 2. Terminal emulator window configures and resizes to 160x50 (like foot Wayland mapping)
         session.handle_resize(160, 50);
@@ -2387,7 +2442,7 @@ mod tests {
         // 3. Now split vertically: MUST use updated 160 width, NOT old 80 width!
         let (pty_r2, pty_w2) = pipe().unwrap();
         let _keep_pty_alive2 = pty_r2;
-        let pane2_id = session.split_active_pane(SplitAxis::Vertical, pty_w2).unwrap();
+        let pane2_id = session.split_active_pane(0, SplitAxis::Vertical, pty_w2).unwrap();
 
         {
             let active_tab = &session.tabs[session.active_tab_idx];
@@ -2429,7 +2484,7 @@ mod tests {
         // 5. Horizontal split on active pane: MUST use updated 59 height, NOT old 49 or 23!
         let (pty_r3, pty_w3) = pipe().unwrap();
         let _keep_pty_alive3 = pty_r3;
-        let pane3_id = session.split_active_pane(SplitAxis::Horizontal, pty_w3).unwrap();
+        let pane3_id = session.split_active_pane(0, SplitAxis::Horizontal, pty_w3).unwrap();
 
         {
             let active_tab = &session.tabs[session.active_tab_idx];
@@ -2458,17 +2513,17 @@ mod tests {
         // Tab 1: Pane 1 and Pane 2 (split)
         let (pty_r1, pty_w1) = pipe().unwrap();
         let _keep1 = pty_r1;
-        let p1 = session.add_pane(pty_w1, Viewport::new(0, 0, 120, 39)).unwrap();
+        let p1 = session.add_pane(0, pty_w1, Viewport::new(0, 0, 120, 39)).unwrap();
 
         let (pty_r2, pty_w2) = pipe().unwrap();
         let _keep2 = pty_r2;
-        let p2 = session.split_active_pane(SplitAxis::Vertical, pty_w2).unwrap();
+        let p2 = session.split_active_pane(0, SplitAxis::Vertical, pty_w2).unwrap();
 
         // Tab 2: Pane 3
         let _t2 = session.create_new_tab(Some("logs")).unwrap();
         let (pty_r3, pty_w3) = pipe().unwrap();
         let _keep3 = pty_r3;
-        let p3 = session.add_pane(pty_w3, Viewport::new(0, 0, 120, 39)).unwrap();
+        let p3 = session.add_pane(0, pty_w3, Viewport::new(0, 0, 120, 39)).unwrap();
 
         // Currently on Tab 2, Pane 3
         assert_eq!(session.active_tab_idx, 1);
@@ -2522,18 +2577,18 @@ mod tests {
         // Tab 1 (id 1): Pane 1
         let (pty_r1, pty_w1) = pipe().unwrap();
         let _keep1 = pty_r1;
-        let p1 = session.add_pane(pty_w1, Viewport::new(0, 0, 120, 39)).unwrap();
+        let p1 = session.add_pane(0, pty_w1, Viewport::new(0, 0, 120, 39)).unwrap();
 
         // Split Tab 1 into Pane 2
         let (pty_r2, pty_w2) = pipe().unwrap();
         let _keep2 = pty_r2;
-        let p2 = session.split_active_pane(SplitAxis::Vertical, pty_w2).unwrap();
+        let p2 = session.split_active_pane(0, SplitAxis::Vertical, pty_w2).unwrap();
 
         // Tab 2 (id 2, title "metrics"): Pane 3
         let _ = session.create_new_tab(Some("metrics")).unwrap();
         let (pty_r3, pty_w3) = pipe().unwrap();
         let _keep3 = pty_r3;
-        let p3 = session.add_pane(pty_w3, Viewport::new(0, 0, 120, 39)).unwrap();
+        let p3 = session.add_pane(0, pty_w3, Viewport::new(0, 0, 120, 39)).unwrap();
 
         assert_eq!(session.active_tab_idx, 1);
         assert_eq!(session.tabs[1].active_pane_id, p3);
@@ -2589,11 +2644,11 @@ mod tests {
         // Tab 0: Split into Pane 1 (left) and Pane 2 (right)
         let (pty_r1, pty_w1) = pipe().unwrap();
         let _keep1 = pty_r1;
-        let p1 = session.add_pane(pty_w1, Viewport::new(0, 0, 100, 29)).unwrap();
+        let p1 = session.add_pane(0, pty_w1, Viewport::new(0, 0, 100, 29)).unwrap();
 
         let (pty_r2, pty_w2) = pipe().unwrap();
         let _keep2 = pty_r2;
-        let p2 = session.split_active_pane(SplitAxis::Vertical, pty_w2).unwrap();
+        let p2 = session.split_active_pane(0, SplitAxis::Vertical, pty_w2).unwrap();
 
         // Fill Pane 1 with 'A' and Pane 2 with 'B'
         if let Some(pane1) = session.tabs[0].panes.get_mut(&p1) {
@@ -2611,7 +2666,7 @@ mod tests {
         let _t2 = session.create_new_tab(Some("tab2")).unwrap();
         let (pty_r3, pty_w3) = pipe().unwrap();
         let _keep3 = pty_r3;
-        let _p3 = session.add_pane(pty_w3, Viewport::new(0, 0, 100, 29)).unwrap();
+        let _p3 = session.add_pane(0, pty_w3, Viewport::new(0, 0, 100, 29)).unwrap();
 
         // Currently on Tab 1
         assert_eq!(session.active_tab_idx, 1);
@@ -2646,7 +2701,7 @@ mod tests {
     fn test_extract_selected_text_live_and_scrollback() {
         let (pty_r, pty_w) = pipe().unwrap();
         let _keep_pty_alive = pty_r;
-        let mut pane = Pane::new(1, pty_w, Viewport::new(0, 0, 80, 24), 1000).unwrap();
+        let mut pane = Pane::new(1, 0, pty_w, Viewport::new(0, 0, 80, 24), 1000).unwrap();
 
         // Write "hello world" into row 0
         for (i, ch) in "hello world".chars().enumerate() {
@@ -2699,7 +2754,7 @@ mod tests {
         let _keep_pty_alive = pty_r;
 
         let viewport = Viewport::new(0, 1, 80, 23);
-        let pane_id = session.add_pane(pty_w, viewport).unwrap();
+        let pane_id = session.add_pane(0, pty_w, viewport).unwrap();
 
         // Write "rust-musl-static" into row 0
         {
@@ -2754,7 +2809,7 @@ mod tests {
         let _keep_pty_alive = pty_r;
 
         let viewport = Viewport::new(0, 1, 80, 23);
-        let pane_id = session.add_pane(pty_w, viewport).unwrap();
+        let pane_id = session.add_pane(0, pty_w, viewport).unwrap();
 
         // Populate pane buffer with 60 lines of history
         {
@@ -2832,7 +2887,7 @@ mod tests {
         let _keep_pty_alive = pty_r;
 
         let viewport = Viewport::new(0, 1, 80, 23);
-        let pane_id = session.add_pane(pty_w, viewport).unwrap();
+        let pane_id = session.add_pane(0, pty_w, viewport).unwrap();
 
         // Populate pane buffer with 100 lines of history
         {
@@ -2902,11 +2957,11 @@ mod tests {
 
         let (pty_r1, pty_w1) = pipe().unwrap();
         let _keep1 = pty_r1;
-        let p1 = session.add_pane(pty_w1, Viewport::new(0, 0, 120, 39)).unwrap();
+        let p1 = session.add_pane(0, pty_w1, Viewport::new(0, 0, 120, 39)).unwrap();
 
         let (pty_r2, pty_w2) = pipe().unwrap();
         let _keep2 = pty_r2;
-        let p2 = session.split_active_pane(SplitAxis::Vertical, pty_w2).unwrap();
+        let p2 = session.split_active_pane(0, SplitAxis::Vertical, pty_w2).unwrap();
 
         // Initially: Pane 1 has width 60, Pane 2 has width 59, divider at col 60 (1-based col 61)
         {
@@ -2977,12 +3032,12 @@ mod tests {
 
         let (pty_r1, pty_w1) = pipe().unwrap();
         let _keep1 = pty_r1;
-        let p1 = session.add_pane(pty_w1, Viewport::new(0, 0, 120, 39)).unwrap();
+        let p1 = session.add_pane(0, pty_w1, Viewport::new(0, 0, 120, 39)).unwrap();
 
         // Split vertically: p1 (left), p2 (right)
         let (pty_r2, pty_w2) = pipe().unwrap();
         let _keep2 = pty_r2;
-        let p2 = session.split_active_pane(SplitAxis::Vertical, pty_w2).unwrap();
+        let p2 = session.split_active_pane(0, SplitAxis::Vertical, pty_w2).unwrap();
 
         assert_eq!(session.tabs[0].active_pane_id, p2);
 
@@ -2997,7 +3052,7 @@ mod tests {
         // Split horizontally: p2 (top-right), p3 (bottom-right)
         let (pty_r3, pty_w3) = pipe().unwrap();
         let _keep3 = pty_r3;
-        let p3 = session.split_active_pane(SplitAxis::Horizontal, pty_w3).unwrap();
+        let p3 = session.split_active_pane(0, SplitAxis::Horizontal, pty_w3).unwrap();
         assert_eq!(session.tabs[0].active_pane_id, p3);
 
         // Move Up -> p2
@@ -3049,7 +3104,7 @@ mod tests {
         let _keep_stdout = stdout_r;
         let mut session = Session::new(event_loop.handle(), stdout_w, 120, 40, String::new());
         let (pty_r, pty_w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
-        let pane_id = session.add_pane(pty_w, Viewport::new(0, 0, 120, 40)).unwrap();
+        let pane_id = session.add_pane(0, pty_w, Viewport::new(0, 0, 120, 40)).unwrap();
         session.tabs[session.active_tab_idx]
             .panes
             .get_mut(&pane_id)
@@ -3073,7 +3128,7 @@ mod tests {
         let _keep_stdout = stdout_r;
         let mut session = Session::new(event_loop.handle(), stdout_w, 120, 40, String::new());
         let (pty_r, pty_w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
-        session.add_pane(pty_w, Viewport::new(0, 0, 120, 40)).unwrap();
+        session.add_pane(0, pty_w, Viewport::new(0, 0, 120, 40)).unwrap();
 
         let key_path = session.ingest_stdin(b"\x1b[200~abc\x1b[201~");
         assert_eq!(key_path, Some(Vec::<u8>::new()));
@@ -3090,7 +3145,7 @@ mod tests {
         let _keep_stdout = stdout_r;
         let mut session = Session::new(event_loop.handle(), stdout_w, 120, 40, String::new());
         let (pty_r, pty_w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
-        session.add_pane(pty_w, Viewport::new(0, 0, 120, 40)).unwrap();
+        session.add_pane(0, pty_w, Viewport::new(0, 0, 120, 40)).unwrap();
         session.tabs[session.active_tab_idx]
             .panes
             .values_mut()
@@ -3126,7 +3181,7 @@ mod tests {
         let _keep_stdout = stdout_r;
         let mut session = Session::new(event_loop.handle(), stdout_w, 120, 40, String::new());
         let (pty_r, pty_w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
-        session.add_pane(pty_w, Viewport::new(0, 0, 120, 40)).unwrap();
+        session.add_pane(0, pty_w, Viewport::new(0, 0, 120, 40)).unwrap();
 
         assert_eq!(session.ingest_stdin(b"\x1b[200~hello wor"), Some(Vec::<u8>::new()));
         assert_eq!(session.ingest_stdin(b"ld\x1b[20"), Some(Vec::<u8>::new()));
@@ -3145,7 +3200,7 @@ mod tests {
         let _keep_stdout = stdout_r;
         let mut session = Session::new(event_loop.handle(), stdout_w, 120, 40, String::new());
         let (pty_r, pty_w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
-        session.add_pane(pty_w, Viewport::new(0, 0, 120, 40)).unwrap();
+        session.add_pane(0, pty_w, Viewport::new(0, 0, 120, 40)).unwrap();
         session.tabs[session.active_tab_idx]
             .panes
             .values_mut()
@@ -3169,7 +3224,7 @@ mod tests {
         let _keep_stdout = stdout_r;
         let mut session = Session::new(event_loop.handle(), stdout_w, 120, 40, String::new());
         let (_pty_r, pty_w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
-        session.add_pane(pty_w, Viewport::new(0, 0, 120, 40)).unwrap();
+        session.add_pane(0, pty_w, Viewport::new(0, 0, 120, 40)).unwrap();
 
         let r = session.ingest_stdin(b"\x1b");
         assert_eq!(r, Some(b"\x1b".to_vec()), "Esc keypress must not be held back");
@@ -3183,7 +3238,7 @@ mod tests {
         let _keep_stdout = stdout_r;
         let mut session = Session::new(event_loop.handle(), stdout_w, 120, 40, String::new());
         let (_pty_r, pty_w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
-        session.add_pane(pty_w, Viewport::new(0, 0, 120, 40)).unwrap();
+        session.add_pane(0, pty_w, Viewport::new(0, 0, 120, 40)).unwrap();
 
         let r = session.ingest_stdin(b"hi\x1b[201~");
         assert_eq!(r, Some(b"hi\x1b[201~".to_vec()));
@@ -3197,7 +3252,7 @@ mod tests {
         let _keep_stdout = stdout_r;
         let mut session = Session::new(event_loop.handle(), stdout_w, 120, 40, String::new());
         let (pty_r, pty_w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
-        session.add_pane(pty_w, Viewport::new(0, 0, 120, 40)).unwrap();
+        session.add_pane(0, pty_w, Viewport::new(0, 0, 120, 40)).unwrap();
 
         // 0x02 (the smux prefix byte) inside a paste is content, never a command.
         let key_path = session.ingest_stdin(b"\x1b[200~a\x02b\x1b[201~");
@@ -3215,7 +3270,7 @@ mod tests {
         let _keep_stdout = stdout_r;
         let mut session = Session::new(event_loop.handle(), stdout_w, 120, 40, String::new());
         let (pty_r, pty_w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
-        session.add_pane(pty_w, Viewport::new(0, 0, 120, 40)).unwrap();
+        session.add_pane(0, pty_w, Viewport::new(0, 0, 120, 40)).unwrap();
 
         let big = vec![b'x'; 200_000];
         session.deliver_paste(&big);
