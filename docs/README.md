@@ -270,3 +270,23 @@ Comprehensive research notes, codebase analyses, and architectural blueprints fo
     - Branch misprediction profiling: 0.97% branch miss rate with sampling of VTE state table jumps and UTF-8 validation hotspots.
     - Implemented efficiency optimizations: incremental damage blitting (-27.3% output data rendered), vectorized row skipping (`front_row == back_row` via SIMD `memcmp`), direct 7-bit ASCII fast-path, and 64 KB PTY read buffer.
     - Comprehensive architectural optimization roadmap (horizontal column damage bounds, run-length space coalescing with ECH/CUF, tab bar dirty latch, keystroke zero-latency fast-path).
+
+52. **[Complete Migration from Nix/Libc to Rustix: Inlined Syscalls, Zero-TLS Error Handling, and Atomic PTY Allocation](file:///home/zerosign/Repositories/devtool/console/docs/52_rustix_migration_and_atomic_pty_allocation.md)**
+    - Eradicating C library wrapper jumps and thread-local storage overhead (`*__errno_location()`) in hot I/O loops via `rustix` `linux_raw` inline assembly syscalls.
+    - Atomic pseudo-terminal allocation via `openpt` + `unlockpt` + `ioctl_tiocgptpeer`, eliminating `/dev/pts/X` string formatting and TOCTOU namespace races.
+    - Migrating anonymous virtual circular ring buffer allocation (`memfd_create`, `mmap`, `ftruncate`, `madvise`, `munmap`) and process signal handling to type-safe RAII `OwnedFd` handles.
+    - Head-to-head benchmarking against `master`: +5.6% to +18.2% higher PTY ingestion throughput (up to 35.18 MB/s), 7.7% fewer CPU cycles, and 24 KB lean static footprint (886 KB stripped).
+
+53. **[Adaptive Kinetic Motion Render Governor: Sub-Millisecond Typing Responsiveness and Bulk Flood Batching](file:///home/zerosign/Repositories/devtool/console/docs/53_adaptive_kinetic_motion_render_governor.md)**
+    - Resolving the terminal multiplexer latency-vs-throughput paradox with a continuous Kinetic Energy reservoir ($E \in [0, 1000]$).
+    - Human keystrokes deliver an instant kinetic impulse ($E = 1000$), enabling immediate fast-path flushes (< 200 µs) for Neovim typing, cursor navigation, and LSP autocomplete popups.
+    - PTY read bytes exert kinetic drag ($\Delta E = n / 4$), smoothly decaying into 125 Hz (8 ms) debounced batching during compilation logs and `cat` streams to preserve 200+ MB/s bulk throughput.
+    - Multi-tier safety guards: 1 ms spacing ceiling (capping key repeat at 1000 FPS), DEC 2004 bracketed and raw paste burst suppression, and background spinner isolation.
+    - Empirical measurement across 500 samples: P50 typing latency plummeted from 8,179 µs (8.18 ms) down to 159.6 µs (0.16 ms) — a 51x reduction achieving exact parity with `tmux` (159.4 µs).
+
+54. **[Stashed Panes Architecture and Unified Theming Engine: Dynamic Scratchpads and Foot Palette Integration](file:///home/zerosign/Repositories/devtool/console/docs/54_stashed_panes_and_unified_theming_engine.md)**
+    - Non-static layout architecture: parking active panes (e.g. AI chat agents like `antigravity`, development servers, build runners) into a session-wide background stash pool (`Ctrl+B s` / `smux hide-pane`).
+    - PTY non-blocking invariant: background processes continue running and ingesting into their virtual scrollback `Buffer` and `PaneGrid` without freezing on full kernel PTY buffers.
+    - Interactive restoration via Choose-Tree (`Ctrl+B w` / `smux unhide-pane <ID>`): dedicated `── Stashed Panes [N] ──` section displaying process name, dimensions, and parked duration; restores as an automatic split or new tab.
+    - Centralized, modular theme engine (`src/theme.rs`) replacing hardcoded RGBA values with presets (`light`, `tokyo-night`, `catppuccin`, `gruvbox`, `nord`, `ansi`).
+    - Native Foot terminal integration: auto-detects `initial-color-theme=light` from `~/.config/foot/foot.ini`, respects `~/.config/smux/smux.toml`, and eliminates black-on-dark selection contrast bugs.
