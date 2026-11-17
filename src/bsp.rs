@@ -77,6 +77,7 @@ impl BspNode {
 pub enum BspError {
     TargetNotFound(u32),
     PaneTooSmall { axis: SplitAxis, available: u16 },
+    NoParentSplit(u32),
 }
 
 impl std::fmt::Display for BspError {
@@ -86,6 +87,7 @@ impl std::fmt::Display for BspError {
             BspError::PaneTooSmall { axis, available } => {
                 write!(f, "Pane space {available} too small to split along {axis:?}")
             }
+            BspError::NoParentSplit(id) => write!(f, "Target pane {id} has no parent split to toggle"),
         }
     }
 }
@@ -264,6 +266,104 @@ impl BspArena {
 
         // Return the surviving sibling pane_id to receive active focus
         self.find_first_leaf_pane(parent_idx)
+    }
+
+    /// Returns the immediate parent split axis for a given pane, if any.
+    pub fn parent_split_axis(&self, target_pane_id: u32) -> Option<SplitAxis> {
+        let leaf_idx = self.find_leaf(target_pane_id)?;
+        let parent_idx = self.nodes[leaf_idx].parent();
+        if parent_idx == NULL_NODE || parent_idx >= self.nodes.len() {
+            return None;
+        }
+        match self.nodes[parent_idx] {
+            BspNode::Split { axis, .. } => Some(axis),
+            _ => None,
+        }
+    }
+
+    /// Toggle the immediate parent split axis of `target_pane_id` between Horizontal and Vertical.
+    pub fn toggle_split_axis(&mut self, target_pane_id: u32) -> Result<SplitAxis, BspError> {
+        let leaf_idx = self
+            .find_leaf(target_pane_id)
+            .ok_or(BspError::TargetNotFound(target_pane_id))?;
+        let parent_idx = self.nodes[leaf_idx].parent();
+        if parent_idx == NULL_NODE || parent_idx >= self.nodes.len() {
+            return Err(BspError::NoParentSplit(target_pane_id));
+        }
+
+        if let BspNode::Split {
+            axis,
+            ratio,
+            parent,
+            left,
+            right,
+            rect,
+        } = self.nodes[parent_idx]
+        {
+            let new_axis = match axis {
+                SplitAxis::Horizontal => SplitAxis::Vertical,
+                SplitAxis::Vertical => SplitAxis::Horizontal,
+            };
+
+            // Check if available space along the new axis satisfies minimum size
+            let available = match new_axis {
+                SplitAxis::Horizontal => rect.height.saturating_sub(1),
+                SplitAxis::Vertical => rect.width.saturating_sub(1),
+            };
+            if available < 2 {
+                return Err(BspError::PaneTooSmall {
+                    axis: new_axis,
+                    available,
+                });
+            }
+
+            self.nodes[parent_idx] = BspNode::Split {
+                axis: new_axis,
+                ratio,
+                parent,
+                left,
+                right,
+                rect,
+            };
+            self.compute_node_layout(parent_idx, rect);
+            Ok(new_axis)
+        } else {
+            Err(BspError::NoParentSplit(target_pane_id))
+        }
+    }
+
+    /// Swap the order of sibling panes inside the immediate parent split of `target_pane_id`.
+    pub fn swap_sibling_panes(&mut self, target_pane_id: u32) -> Result<(), BspError> {
+        let leaf_idx = self
+            .find_leaf(target_pane_id)
+            .ok_or(BspError::TargetNotFound(target_pane_id))?;
+        let parent_idx = self.nodes[leaf_idx].parent();
+        if parent_idx == NULL_NODE || parent_idx >= self.nodes.len() {
+            return Err(BspError::NoParentSplit(target_pane_id));
+        }
+
+        if let BspNode::Split {
+            axis,
+            ratio,
+            parent,
+            left,
+            right,
+            rect,
+        } = self.nodes[parent_idx]
+        {
+            self.nodes[parent_idx] = BspNode::Split {
+                axis,
+                ratio,
+                parent,
+                left: right,
+                right: left,
+                rect,
+            };
+            self.compute_node_layout(parent_idx, rect);
+            Ok(())
+        } else {
+            Err(BspError::NoParentSplit(target_pane_id))
+        }
     }
 
     pub fn find_divider_at(&self, col: u16, row: u16) -> Option<(NodeId, SplitAxis)> {
@@ -538,5 +638,60 @@ mod tests {
         assert_eq!(leaves2[0].1.width, 70);
         assert_eq!(leaves2[1].1.x, 71);
         assert_eq!(leaves2[1].1.width, 49);
+    }
+
+    #[test]
+    fn test_toggle_split_axis_horizontal_to_vertical_and_back() {
+        let mut arena = BspArena::new(1, Rect::new(0, 0, 120, 40));
+        let (r1, r2) = arena.split_pane(1, 2, SplitAxis::Horizontal, 0.5).unwrap();
+        assert_eq!(r1, Rect::new(0, 0, 120, 20));
+        assert_eq!(r2, Rect::new(0, 21, 120, 19));
+        assert_eq!(arena.parent_split_axis(1), Some(SplitAxis::Horizontal));
+        assert_eq!(arena.parent_split_axis(2), Some(SplitAxis::Horizontal));
+
+        // 1. Toggle from Horizontal -> Vertical
+        let new_axis = arena.toggle_split_axis(2).expect("toggle should succeed");
+        assert_eq!(new_axis, SplitAxis::Vertical);
+        assert_eq!(arena.parent_split_axis(1), Some(SplitAxis::Vertical));
+        assert_eq!(arena.parent_split_axis(2), Some(SplitAxis::Vertical));
+
+        let rects_v = arena.collect_leaf_rects();
+        assert_eq!(rects_v[0].1, Rect::new(0, 0, 60, 40));
+        assert_eq!(rects_v[1].1, Rect::new(61, 0, 59, 40));
+
+        // 2. Toggle back from Vertical -> Horizontal
+        let new_axis2 = arena.toggle_split_axis(1).expect("toggle should succeed");
+        assert_eq!(new_axis2, SplitAxis::Horizontal);
+        let rects_h = arena.collect_leaf_rects();
+        assert_eq!(rects_h[0].1, Rect::new(0, 0, 120, 20));
+        assert_eq!(rects_h[1].1, Rect::new(0, 21, 120, 19));
+    }
+
+    #[test]
+    fn test_swap_sibling_panes() {
+        let mut arena = BspArena::new(1, Rect::new(0, 0, 120, 40));
+        arena.split_pane(1, 2, SplitAxis::Vertical, 0.5).unwrap();
+
+        let rects = arena.collect_leaf_rects();
+        assert_eq!(rects[0], (1, Rect::new(0, 0, 60, 40)));
+        assert_eq!(rects[1], (2, Rect::new(61, 0, 59, 40)));
+
+        // Swap order: Pane 2 should now be left, Pane 1 right!
+        arena.swap_sibling_panes(1).expect("swap should succeed");
+
+        let rects_swapped = arena.collect_leaf_rects();
+        assert_eq!(rects_swapped[0], (2, Rect::new(0, 0, 60, 40)));
+        assert_eq!(rects_swapped[1], (1, Rect::new(61, 0, 59, 40)));
+    }
+
+    #[test]
+    fn test_toggle_split_axis_too_small_guard() {
+        // Create an arena that is very narrow (only 2 columns wide)
+        let mut arena = BspArena::new(1, Rect::new(0, 0, 2, 40));
+        arena.split_pane(1, 2, SplitAxis::Horizontal, 0.5).unwrap();
+
+        // Toggling to Vertical requires at least 3 columns (available >= 2)
+        let res = arena.toggle_split_axis(1);
+        assert!(matches!(res, Err(BspError::PaneTooSmall { axis: SplitAxis::Vertical, .. })));
     }
 }

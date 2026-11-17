@@ -199,6 +199,7 @@ impl Pane {
 pub struct StashedPane {
     pub pane: Pane,
     pub origin_tab_id: u32,
+    pub origin_axis: Option<SplitAxis>,
     pub stashed_at: std::time::Instant,
 }
 
@@ -927,6 +928,9 @@ impl Session {
             return Err("No active pane to stash".to_string());
         }
 
+        // Capture origin split axis before collapsing the node from BSP tree
+        let origin_axis = active_tab.bsp_arena.parent_split_axis(target_pane_id);
+
         let pane = active_tab.panes.remove(&target_pane_id).unwrap();
         let next_active = active_tab.bsp_arena.remove_pane(target_pane_id);
         if let Some(next_id) = next_active {
@@ -942,6 +946,7 @@ impl Session {
         let stashed = StashedPane {
             pane,
             origin_tab_id: tab_id,
+            origin_axis,
             stashed_at: std::time::Instant::now(),
         };
         self.stashed_panes.insert(target_pane_id, stashed);
@@ -953,7 +958,7 @@ impl Session {
 
         self.invalidate_all_panes();
         self.needs_render = true;
-        log::info!("Stashed pane #{} into session background pool", target_pane_id);
+        log::info!("Stashed pane #{} into session background pool (origin_axis: {:?})", target_pane_id, origin_axis);
         Ok(target_pane_id)
     }
 
@@ -963,6 +968,7 @@ impl Session {
             .stashed_panes
             .remove(&pane_id)
             .ok_or_else(|| format!("Stashed pane #{pane_id} not found"))?;
+        let preferred_axis = stashed.origin_axis;
         let mut pane = stashed.pane;
 
         let (screen_w, screen_h) = (self.screen_cols, self.screen_rows.saturating_sub(1));
@@ -1017,13 +1023,16 @@ impl Session {
         // Unzoom active tab if zoomed
         active_tab.zoomed_pane = None;
 
-        // Determine best split axis based on active pane's aspect ratio
+        // Determine split axis: prefer origin axis (e.g. restore Below if originally Horizontal!),
+        // otherwise fallback to aspect ratio
         let (active_w, active_h) = self.active_pane_size();
-        let axis = if active_w >= active_h.saturating_mul(2) {
-            SplitAxis::Vertical
-        } else {
-            SplitAxis::Horizontal
-        };
+        let axis = preferred_axis.unwrap_or_else(|| {
+            if active_w >= active_h.saturating_mul(2) {
+                SplitAxis::Vertical
+            } else {
+                SplitAxis::Horizontal
+            }
+        });
 
         let active_tab = &mut self.tabs[self.active_tab_idx];
         match active_tab.bsp_arena.split_pane(active_tab.active_pane_id, pane_id, axis, 0.5) {
@@ -1033,7 +1042,7 @@ impl Session {
                 active_tab.apply_layout_and_notify_children();
                 self.invalidate_all_panes();
                 self.needs_render = true;
-                log::info!("Restored stashed pane #{} as split in active tab", pane_id);
+                log::info!("Restored stashed pane #{} (axis: {:?}) as split in active tab", pane_id, axis);
                 Ok(pane_id)
             }
             Err(_) => {
@@ -1061,6 +1070,48 @@ impl Session {
                 Ok(pane_id)
             }
         }
+    }
+
+    /// Toggle the active split axis between Horizontal and Vertical.
+    pub fn toggle_active_split_axis(&mut self) -> Result<SplitAxis, String> {
+        let active_tab = &mut self.tabs[self.active_tab_idx];
+        let target_pane_id = active_tab.active_pane_id;
+        if target_pane_id == 0 {
+            return Err("No active pane".to_string());
+        }
+
+        let new_axis = active_tab
+            .bsp_arena
+            .toggle_split_axis(target_pane_id)
+            .map_err(|e| e.to_string())?;
+
+        active_tab.apply_layout_and_notify_children();
+        self.invalidate_all_panes();
+        self.compositor.damage.mark_all(self.screen_rows as usize);
+        self.needs_render = true;
+        log::info!("Toggled split axis of pane #{} to {:?}", target_pane_id, new_axis);
+        Ok(new_axis)
+    }
+
+    /// Swap the active pane with its immediate sibling in the split tree.
+    pub fn swap_active_pane(&mut self) -> Result<(), String> {
+        let active_tab = &mut self.tabs[self.active_tab_idx];
+        let target_pane_id = active_tab.active_pane_id;
+        if target_pane_id == 0 {
+            return Err("No active pane".to_string());
+        }
+
+        active_tab
+            .bsp_arena
+            .swap_sibling_panes(target_pane_id)
+            .map_err(|e| e.to_string())?;
+
+        active_tab.apply_layout_and_notify_children();
+        self.invalidate_all_panes();
+        self.compositor.damage.mark_all(self.screen_rows as usize);
+        self.needs_render = true;
+        log::info!("Swapped sibling panes for active pane #{}", target_pane_id);
+        Ok(())
     }
 
     pub fn handle_pty_read(&mut self, pane_id: u32) {
@@ -2115,6 +2166,18 @@ impl Session {
                     }
                 } else {
                     r#"{"status":"error","message":"missing or invalid pane_id"}"#.to_string()
+                }
+            }
+            "flip-split" | "toggle-split" => {
+                match self.toggle_active_split_axis() {
+                    Ok(new_axis) => format!(r#"{{"status":"ok","new_axis":"{:?}"}}"#, new_axis),
+                    Err(e) => format!(r#"{{"status":"error","message":"{}"}}"#, e),
+                }
+            }
+            "swap-pane" => {
+                match self.swap_active_pane() {
+                    Ok(_) => r#"{"status":"ok","message":"swapped sibling panes"}"#.to_string(),
+                    Err(e) => format!(r#"{{"status":"error","message":"{}"}}"#, e),
                 }
             }
             "list-stashed" => {
@@ -3738,5 +3801,56 @@ mod tests {
 
         let resp = session.dispatch_control_command("set-theme nonexistent");
         assert!(resp.contains("\"status\":\"error\""));
+    }
+
+    #[test]
+    fn test_stashed_pane_preserves_origin_horizontal_split() {
+        let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
+        let (_stdout_r, stdout_w) = pipe().unwrap();
+        let mut session = Session::new(event_loop.handle(), stdout_w, 280, 40, String::new());
+
+        let (_r1, w1) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+        session.add_pane(101, w1, Viewport::new(0, 1, 280, 39)).unwrap();
+
+        let (_r2, w2) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+        session.split_active_pane(102, SplitAxis::Horizontal, w2).unwrap();
+
+        let bottom_id = session.tabs[0].active_pane_id;
+        assert_eq!(session.tabs[0].panes[&bottom_id].viewport.width, 280);
+
+        let stashed_id = session.stash_active_pane().unwrap();
+        assert_eq!(stashed_id, bottom_id);
+        assert_eq!(session.stashed_panes[&stashed_id].origin_axis, Some(SplitAxis::Horizontal));
+
+        let restored_id = session.restore_stashed_pane(stashed_id).unwrap();
+        assert_eq!(restored_id, stashed_id);
+
+        // Crucial invariant: Restored pane must restore as Horizontal split (width 280), NOT vertical!
+        assert_eq!(session.tabs[0].panes[&restored_id].viewport.width, 280);
+        assert_eq!(session.tabs[0].panes.len(), 2);
+    }
+
+    #[test]
+    fn test_toggle_split_and_swap_control_command() {
+        let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
+        let (_stdout_r, stdout_w) = pipe().unwrap();
+        let mut session = Session::new(event_loop.handle(), stdout_w, 120, 40, String::new());
+
+        let (_r1, w1) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+        session.add_pane(101, w1, Viewport::new(0, 1, 120, 39)).unwrap();
+
+        let (_r2, w2) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+        session.split_active_pane(102, SplitAxis::Horizontal, w2).unwrap();
+
+        let resp = session.dispatch_control_command("flip-split");
+        assert!(resp.contains("\"status\":\"ok\""));
+        assert!(resp.contains("\"new_axis\":\"Vertical\""));
+
+        let resp2 = session.dispatch_control_command("flip-split");
+        assert!(resp2.contains("\"status\":\"ok\""));
+        assert!(resp2.contains("\"new_axis\":\"Horizontal\""));
+
+        let resp3 = session.dispatch_control_command("swap-pane");
+        assert!(resp3.contains("\"status\":\"ok\""));
     }
 }

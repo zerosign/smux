@@ -136,17 +136,21 @@ COMMANDS:
     close-tab [ID]          Close tab
     list-panes [-a]         List panes (use -a to list across all tabs)
     split-pane [-v|-h]      Split active pane vertically or horizontally
+    flip-split              Toggle active split between horizontal and vertical
+    swap-pane               Swap active pane with its immediate sibling
     focus-pane <ID>         Focus pane by ID across tabs
     close-pane [ID]         Close pane
     hide-pane [ID]          Hide/stash pane to background (process continues running)
     unhide-pane <ID>        Restore hidden pane to active split or tab
     list-stashed            List all hidden/stashed panes as JSON
-    set-theme <THEME>       Set active UI theme (tokyo-night, catppuccin, gruvbox, nord, ansi)
+    set-theme <THEME>       Set active UI theme (light, tokyo-night, catppuccin, gruvbox, nord, ansi)
     send-keys <KEYS>        Send raw keys to active pane
 
 KEYBINDINGS:
     Ctrl+B w / W            Open interactive choose-tree window, pane & stash selector
     Ctrl+B s / S            Stash active pane into background (restore via Ctrl+B w)
+    Ctrl+B Space            Toggle active split between Horizontal and Vertical
+    Ctrl+B {{ / }}          Swap active pane with sibling pane
     Ctrl+B %                Split pane vertically
     Ctrl+B "                Split pane horizontally
     Ctrl+B c                Create new tab
@@ -744,6 +748,12 @@ fn main() -> io::Result<()> {
                                 }
                                 Action::StashPane => {
                                     let _ = session.stash_active_pane();
+                                }
+                                Action::ToggleSplit => {
+                                    let _ = session.toggle_active_split_axis();
+                                }
+                                Action::SwapPane => {
+                                    let _ = session.swap_active_pane();
                                 }
                             }
                         }

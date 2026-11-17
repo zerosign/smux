@@ -26,6 +26,8 @@ pub enum Action {
     ChooseTree,
     Redraw,
     StashPane,
+    ToggleSplit,
+    SwapPane,
 }
 
 pub struct PrefixTable {
@@ -112,6 +114,11 @@ impl TmuxKeybindingEngine {
         // Stash Pane into background pool
         table.bind('s', Action::StashPane);
         table.bind('S', Action::StashPane);
+
+        // Toggle Split Orientation & Swap Sibling Panes
+        table.bind(' ', Action::ToggleSplit);
+        table.bind('{', Action::SwapPane);
+        table.bind('}', Action::SwapPane);
 
         // Copy-Mode
         table.bind('[', Action::EnterCopyMode);
