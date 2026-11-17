@@ -21,6 +21,7 @@ use crate::sink::{FrameBuffer, FrameScope, HostStdout};
 use crate::tabbar::{TabBar, TabBarAction, TabBarPosition};
 use crate::vte_handler::{PaneGrid, VteDispatcher};
 use crate::render_policy::RenderGovernor;
+use crate::theme::Theme;
 
 pub struct Pane {
     pub id: u32,
@@ -195,6 +196,12 @@ impl Pane {
     }
 }
 
+pub struct StashedPane {
+    pub pane: Pane,
+    pub origin_tab_id: u32,
+    pub stashed_at: std::time::Instant,
+}
+
 pub struct Tab {
     pub id: u32,
     pub title: String,
@@ -304,6 +311,10 @@ pub struct Session {
     pub flush_armed: bool,
     /// Adaptive rendering governor for sub-millisecond typing latency and flood throttling.
     pub governor: RenderGovernor,
+    /// Session-wide pool of stashed / parked background panes.
+    pub stashed_panes: HashMap<u32, StashedPane>,
+    /// Active visual theme palette across all smux UI elements.
+    pub theme: Theme,
 }
 
 impl Session {
@@ -348,6 +359,8 @@ impl Session {
             .expect("timerfd_create failed"),
             flush_armed: false,
             governor: RenderGovernor::default(),
+            stashed_panes: HashMap::new(),
+            theme: Theme::default(),
         }
     }
 
@@ -892,12 +905,172 @@ impl Session {
         self.close_pane_in_tab(tab_idx, pane_id);
     }
 
+    /// Stash (hide) the active pane into the session-wide background pool.
+    /// The pane's process continues running and its PTY continues draining, but its
+    /// screen tile is collapsed and its sibling expands to fill the space.
+    pub fn stash_active_pane(&mut self) -> Result<u32, String> {
+        if self.tabs.is_empty() {
+            return Err("No active tab".to_string());
+        }
+
+        // Guard: Disallow stashing if this is the only remaining visible pane in the session
+        let total_visible_panes: usize = self.tabs.iter().map(|t| t.panes.len()).sum();
+        if total_visible_panes <= 1 {
+            return Err("Cannot stash the only remaining visible pane in session".to_string());
+        }
+
+        let active_tab_idx = self.active_tab_idx;
+        let active_tab = &mut self.tabs[active_tab_idx];
+        let target_pane_id = active_tab.active_pane_id;
+
+        if target_pane_id == 0 || !active_tab.panes.contains_key(&target_pane_id) {
+            return Err("No active pane to stash".to_string());
+        }
+
+        let pane = active_tab.panes.remove(&target_pane_id).unwrap();
+        let next_active = active_tab.bsp_arena.remove_pane(target_pane_id);
+        if let Some(next_id) = next_active {
+            active_tab.active_pane_id = next_id;
+        } else if let Some(&fallback_id) = active_tab.panes.keys().next() {
+            active_tab.active_pane_id = fallback_id;
+        } else {
+            active_tab.active_pane_id = 0;
+        }
+        active_tab.apply_layout_and_notify_children();
+
+        let tab_id = active_tab.id;
+        let stashed = StashedPane {
+            pane,
+            origin_tab_id: tab_id,
+            stashed_at: std::time::Instant::now(),
+        };
+        self.stashed_panes.insert(target_pane_id, stashed);
+
+        // If the tab is now empty and other tabs exist, close the empty tab
+        if self.tabs[active_tab_idx].panes.is_empty() && self.tabs.len() > 1 {
+            self.close_tab(active_tab_idx);
+        }
+
+        self.invalidate_all_panes();
+        self.needs_render = true;
+        log::info!("Stashed pane #{} into session background pool", target_pane_id);
+        Ok(target_pane_id)
+    }
+
+    /// Restore a previously stashed (hidden) pane back into the active tab or a new tab.
+    pub fn restore_stashed_pane(&mut self, pane_id: u32) -> Result<u32, String> {
+        let stashed = self
+            .stashed_panes
+            .remove(&pane_id)
+            .ok_or_else(|| format!("Stashed pane #{pane_id} not found"))?;
+        let mut pane = stashed.pane;
+
+        let (screen_w, screen_h) = (self.screen_cols, self.screen_rows.saturating_sub(1));
+
+        if self.tabs.is_empty() {
+            let new_tab_id = self.create_new_tab(None).map_err(|e| e.to_string())?;
+            let tab = self.tabs.iter_mut().find(|t| t.id == new_tab_id).unwrap();
+            let base_y = 1;
+            let viewport = Viewport::new(0, base_y, screen_w, screen_h);
+            pane.viewport = viewport;
+            pane.grid.resize(screen_w as usize, screen_h as usize);
+            let _ = rustix::termios::tcsetwinsize(
+                &pane.pty_master,
+                rustix::termios::Winsize {
+                    ws_row: screen_h,
+                    ws_col: screen_w,
+                    ws_xpixel: 0,
+                    ws_ypixel: 0,
+                },
+            );
+            tab.bsp_arena = BspArena::new(pane_id, Rect::new(0, base_y, screen_w, screen_h));
+            tab.active_pane_id = pane_id;
+            tab.panes.insert(pane_id, pane);
+            self.invalidate_all_panes();
+            self.needs_render = true;
+            return Ok(pane_id);
+        }
+
+        let active_tab = &mut self.tabs[self.active_tab_idx];
+        if active_tab.panes.is_empty() {
+            let base_y = 1;
+            let viewport = Viewport::new(0, base_y, screen_w, screen_h);
+            pane.viewport = viewport;
+            pane.grid.resize(screen_w as usize, screen_h as usize);
+            let _ = rustix::termios::tcsetwinsize(
+                &pane.pty_master,
+                rustix::termios::Winsize {
+                    ws_row: screen_h,
+                    ws_col: screen_w,
+                    ws_xpixel: 0,
+                    ws_ypixel: 0,
+                },
+            );
+            active_tab.bsp_arena = BspArena::new(pane_id, Rect::new(0, base_y, screen_w, screen_h));
+            active_tab.active_pane_id = pane_id;
+            active_tab.panes.insert(pane_id, pane);
+            self.invalidate_all_panes();
+            self.needs_render = true;
+            return Ok(pane_id);
+        }
+
+        // Unzoom active tab if zoomed
+        active_tab.zoomed_pane = None;
+
+        // Determine best split axis based on active pane's aspect ratio
+        let (active_w, active_h) = self.active_pane_size();
+        let axis = if active_w >= active_h.saturating_mul(2) {
+            SplitAxis::Vertical
+        } else {
+            SplitAxis::Horizontal
+        };
+
+        let active_tab = &mut self.tabs[self.active_tab_idx];
+        match active_tab.bsp_arena.split_pane(active_tab.active_pane_id, pane_id, axis, 0.5) {
+            Ok(_) => {
+                active_tab.active_pane_id = pane_id;
+                active_tab.panes.insert(pane_id, pane);
+                active_tab.apply_layout_and_notify_children();
+                self.invalidate_all_panes();
+                self.needs_render = true;
+                log::info!("Restored stashed pane #{} as split in active tab", pane_id);
+                Ok(pane_id)
+            }
+            Err(_) => {
+                log::info!("Pane space too small to split; restoring stashed pane #{} to a new tab", pane_id);
+                let new_tab_id = self.create_new_tab(None).map_err(|e| e.to_string())?;
+                let tab = self.tabs.iter_mut().find(|t| t.id == new_tab_id).unwrap();
+                let base_y = 1;
+                let viewport = Viewport::new(0, base_y, screen_w, screen_h);
+                pane.viewport = viewport;
+                pane.grid.resize(screen_w as usize, screen_h as usize);
+                let _ = rustix::termios::tcsetwinsize(
+                    &pane.pty_master,
+                    rustix::termios::Winsize {
+                        ws_row: screen_h,
+                        ws_col: screen_w,
+                        ws_xpixel: 0,
+                        ws_ypixel: 0,
+                    },
+                );
+                tab.bsp_arena = BspArena::new(pane_id, Rect::new(0, base_y, screen_w, screen_h));
+                tab.active_pane_id = pane_id;
+                tab.panes.insert(pane_id, pane);
+                self.invalidate_all_panes();
+                self.needs_render = true;
+                Ok(pane_id)
+            }
+        }
+    }
+
     pub fn handle_pty_read(&mut self, pane_id: u32) {
         let mut read_buf = [0u8; 65536];
         let mut closed = false;
+        let mut found_in_tab = false;
 
         for (tab_idx, tab) in self.tabs.iter_mut().enumerate() {
             if let Some(pane) = tab.panes.get_mut(&pane_id) {
+                found_in_tab = true;
                 let mut any_read = false;
                 loop {
                     match rustix::io::read(&pane.pty_master, &mut read_buf) {
@@ -938,6 +1111,53 @@ impl Session {
             }
         }
 
+        // If not found in active tabs, check if it's a stashed background pane!
+        if !found_in_tab {
+            if let Some(stashed) = self.stashed_panes.get_mut(&pane_id) {
+                let pane = &mut stashed.pane;
+                loop {
+                    match rustix::io::read(&pane.pty_master, &mut read_buf) {
+                        Ok(n) if n > 0 => {
+                            self.bytes_ingested += n;
+                            self.governor.on_pty_read(n);
+                            let slice = &read_buf[..n];
+
+                            let mut dispatcher = VteDispatcher {
+                                grid: &mut pane.grid,
+                                scrollback: &mut pane.buffer,
+                                viewport: &mut pane.viewport,
+                                status_store: &mut pane.program_status,
+                            };
+
+                            pane.parser.advance(&mut dispatcher, slice);
+                        }
+                        Ok(_) => {
+                            closed = true;
+                            break;
+                        }
+                        Err(rustix::io::Errno::AGAIN) => break,
+                        Err(_) => {
+                            closed = true;
+                            break;
+                        }
+                    }
+                }
+                if closed {
+                    log::debug!("PTY closed for stashed pane_id {}", pane_id);
+                    if let Some(removed) = self.stashed_panes.remove(&pane_id) {
+                        if let Some(token) = removed.pane.token {
+                            let _ = self.loop_handle.remove(token);
+                        }
+                        self.pid_to_pane.remove(&removed.pane.child_pid);
+                    }
+                    if self.choose_tree.is_some() {
+                        self.open_choose_tree();
+                    }
+                    return;
+                }
+            }
+        }
+
         if closed {
             log::debug!("PTY closed for pane_id {}", pane_id);
             self.close_pane_and_check_exit(pane_id);
@@ -973,6 +1193,7 @@ impl Session {
                 title: format!("{}: \"{}\"", tab_idx, tab_title),
                 detail: format!("[{}]", pane_str),
                 is_active: is_active_tab,
+                is_stashed: false,
                 depth: 0,
             });
 
@@ -1003,6 +1224,46 @@ impl Session {
                     title: format!("  {} Pane #{}: \"{}\"", tree_char, p_id, proc_name),
                     detail: format!("[{}x{}]", pane.viewport.width, pane.viewport.height),
                     is_active: is_active_pane,
+                    is_stashed: false,
+                    depth: 1,
+                });
+            }
+        }
+
+        // Append stashed background panes if any are parked in session
+        if !self.stashed_panes.is_empty() {
+            let mut stashed_ids: Vec<u32> = self.stashed_panes.keys().copied().collect();
+            stashed_ids.sort();
+
+            for (s_idx, &s_id) in stashed_ids.iter().enumerate() {
+                let stashed = &self.stashed_panes[&s_id];
+                let proc_name = get_pane_process_name(&stashed.pane.pty_master)
+                    .or_else(|| {
+                        stashed
+                            .pane
+                            .program_status
+                            .root
+                            .as_ref()
+                            .and_then(|r| r.app.clone().or_else(|| r.title.clone()))
+                    })
+                    .unwrap_or_else(|| "background".to_string());
+
+                let elapsed_secs = stashed.stashed_at.elapsed().as_secs();
+                let time_str = if elapsed_secs < 60 {
+                    format!("{}s ago", elapsed_secs)
+                } else {
+                    format!("{}m ago", elapsed_secs / 60)
+                };
+
+                let is_last = s_idx + 1 == stashed_ids.len();
+                let tree_char = if is_last { "└─" } else { "├─" };
+
+                entries.push(ChooseTreeEntry {
+                    target: ChooseTreeTarget::StashedPane { pane_id: s_id },
+                    title: format!("  {} [Stashed] Pane #{}: \"{}\"", tree_char, s_id, proc_name),
+                    detail: format!("[stashed {}]", time_str),
+                    is_active: false,
+                    is_stashed: true,
                     depth: 1,
                 });
             }
@@ -1035,6 +1296,9 @@ impl Session {
                         tab.active_pane_id = pane_id;
                     }
                 }
+            }
+            ChooseTreeTarget::StashedPane { pane_id } => {
+                let _ = self.restore_stashed_pane(pane_id);
             }
         }
         self.choose_tree = None;
@@ -1339,12 +1603,12 @@ impl Session {
         let tab_row = self.tab_bar.row(self.screen_rows) as usize;
         let front_bar = self.compositor.front_row_mut(tab_row);
         for cell in front_bar.iter_mut() {
-            *cell = TerminalCell::new(' ', 0xFFFFFFFF, 0x00000000);
+            *cell = TerminalCell::new(' ', 0xFFFFFFFF, self.theme.tab_bar_bg);
         }
 
         // Draw session index on far left: "0"
         if self.screen_cols > 0 {
-            front_bar[0] = TerminalCell::new('0', 0x888888FF, 0x00000000);
+            front_bar[0] = TerminalCell::new('0', self.theme.tab_session_idx, self.theme.tab_bar_bg);
         }
 
         // Draw search prompt if active in copy mode
@@ -1380,18 +1644,18 @@ impl Session {
             if is_active {
                 // Active bullet: "● "
                 if curr < self.screen_cols as usize {
-                    let mut bullet = TerminalCell::new('●', 0x8AE234FF, 0x00000000);
+                    let mut bullet = TerminalCell::new('●', self.theme.tab_bullet, self.theme.tab_bar_bg);
                     bullet.attr = 1; // bold
                     front_bar[curr] = bullet;
                     curr += 1;
                 }
                 if curr < self.screen_cols as usize {
-                    front_bar[curr] = TerminalCell::new(' ', 0xFFFFFFFF, 0x00000000);
+                    front_bar[curr] = TerminalCell::new(' ', 0xFFFFFFFF, self.theme.tab_bar_bg);
                     curr += 1;
                 }
                 for ch in item.title.chars() {
                     if curr < self.screen_cols as usize {
-                        let mut c = TerminalCell::new(ch, 0xFFFFFFFF, 0x00000000);
+                        let mut c = TerminalCell::new(ch, self.theme.tab_active_fg, self.theme.tab_bar_bg);
                         c.attr = 1; // bold
                         front_bar[curr] = c;
                         curr += 1;
@@ -1400,7 +1664,7 @@ impl Session {
             } else {
                 for ch in item.title.chars() {
                     if curr < self.screen_cols as usize {
-                        front_bar[curr] = TerminalCell::new(ch, 0x888888FF, 0x00000000);
+                        front_bar[curr] = TerminalCell::new(ch, self.theme.tab_inactive_fg, self.theme.tab_bar_bg);
                         curr += 1;
                     }
                 }
@@ -1523,8 +1787,8 @@ impl Session {
                         let front_row = self.compositor.front_row_mut(screen_r);
                         for sc in (inner_x + c_start)..(inner_x + c_end).min(self.screen_cols as usize) {
                             front_row[sc].attr |= 4; // reverse video
-                            front_row[sc].bg_color = 0x283457FF; // TokyoNight selection blue
-                            front_row[sc].fg_color = 0xFFFFFFFF;
+                            front_row[sc].bg_color = self.theme.selection_bg;
+                            front_row[sc].fg_color = self.theme.selection_fg;
                         }
                         self.compositor.damage.mark_row(screen_r);
                     }
@@ -1533,12 +1797,12 @@ impl Session {
         }
 
         if !is_single_pane {
-            self.compositor.draw_split_dividers(&active_tab.bsp_arena, active_pane_id);
+            self.compositor.draw_split_dividers(&active_tab.bsp_arena, active_pane_id, &self.theme);
         }
 
         // Render Choose-Tree interactive window/pane selector overlay
         if let Some(ref mut tree) = self.choose_tree {
-            tree.draw(&mut self.compositor, self.screen_cols as usize, self.screen_rows as usize);
+            tree.draw(&mut self.compositor, self.screen_cols as usize, self.screen_rows as usize, &self.theme);
         }
 
         // 3. Differential scan and escape sequence emission
@@ -1834,6 +2098,49 @@ impl Session {
                     format!(r#"{{"status":"ok","closed_pane":{}}}"#, pid)
                 } else {
                     r#"{"status":"error","message":"invalid pane_id"}"#.to_string()
+                }
+            }
+            "hide-pane" | "stash-pane" => {
+                match self.stash_active_pane() {
+                    Ok(pid) => format!(r#"{{"status":"ok","stashed_pane":{}}}"#, pid),
+                    Err(e) => format!(r#"{{"status":"error","message":"{}"}}"#, e),
+                }
+            }
+            "unhide-pane" | "restore-pane" => {
+                let target_id = parts.get(1).and_then(|s| s.parse::<u32>().ok());
+                if let Some(pid) = target_id {
+                    match self.restore_stashed_pane(pid) {
+                        Ok(p) => format!(r#"{{"status":"ok","restored_pane":{}}}"#, p),
+                        Err(e) => format!(r#"{{"status":"error","message":"{}"}}"#, e),
+                    }
+                } else {
+                    r#"{"status":"error","message":"missing or invalid pane_id"}"#.to_string()
+                }
+            }
+            "list-stashed" => {
+                let mut list = Vec::new();
+                for (&pid, stashed) in &self.stashed_panes {
+                    let proc_name = get_pane_process_name(&stashed.pane.pty_master)
+                        .unwrap_or_else(|| "task".to_string());
+                    list.push(format!(
+                        r#"{{"id":{},"process":"{}","origin_tab_id":{},"stashed_secs_ago":{}}}"#,
+                        pid,
+                        proc_name,
+                        stashed.origin_tab_id,
+                        stashed.stashed_at.elapsed().as_secs()
+                    ));
+                }
+                format!(r#"{{"status":"ok","stashed_panes":[{}]}}"#, list.join(","))
+            }
+            "set-theme" => {
+                let theme_name = parts.get(1).unwrap_or(&"");
+                if let Some(t) = Theme::from_name(theme_name) {
+                    self.theme = t;
+                    self.invalidate_all_panes();
+                    self.needs_render = true;
+                    format!(r#"{{"status":"ok","theme":"{}"}}"#, self.theme.name)
+                } else {
+                    r#"{"status":"error","message":"unknown theme name"}"#.to_string()
                 }
             }
             "send-keys" => {
@@ -3313,5 +3620,117 @@ mod tests {
             .unwrap()
             .pending_out
             .is_empty());
+    }
+
+    #[test]
+    fn test_stash_active_pane_and_restore_as_split() {
+        let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
+        let (_stdout_r, stdout_w) = pipe().unwrap();
+        let mut session = Session::new(event_loop.handle(), stdout_w, 120, 40, String::new());
+
+        // Add 2 panes
+        let (_r1, w1) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+        session.add_pane(101, w1, Viewport::new(0, 1, 120, 39)).unwrap();
+
+        let (_r2, w2) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+        session.split_active_pane(102, SplitAxis::Vertical, w2).unwrap();
+
+        assert_eq!(session.tabs[0].panes.len(), 2);
+        let active_id = session.tabs[0].active_pane_id;
+
+        // 1. Stash the active pane
+        let stashed_id = session.stash_active_pane().expect("stashing active pane should succeed");
+        assert_eq!(stashed_id, active_id);
+        assert_eq!(session.tabs[0].panes.len(), 1);
+        assert!(session.stashed_panes.contains_key(&stashed_id));
+
+        // 2. The remaining pane should now occupy the full layout
+        let remaining_id = session.tabs[0].active_pane_id;
+        assert_ne!(remaining_id, stashed_id);
+        let remaining_pane = &session.tabs[0].panes[&remaining_id];
+        assert_eq!(remaining_pane.viewport.width, 120);
+
+        // 3. Restore the stashed pane
+        let restored_id = session.restore_stashed_pane(stashed_id).expect("restore should succeed");
+        assert_eq!(restored_id, stashed_id);
+        assert_eq!(session.tabs[0].panes.len(), 2);
+        assert!(!session.stashed_panes.contains_key(&stashed_id));
+    }
+
+    #[test]
+    fn test_stash_only_pane_guard_rejected() {
+        let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
+        let (_stdout_r, stdout_w) = pipe().unwrap();
+        let mut session = Session::new(event_loop.handle(), stdout_w, 120, 40, String::new());
+
+        let (_r1, w1) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+        session.add_pane(101, w1, Viewport::new(0, 1, 120, 39)).unwrap();
+
+        // Stashing the only pane in the only tab must be rejected
+        assert_eq!(session.tabs[0].panes.len(), 1);
+        let res = session.stash_active_pane();
+        assert!(res.is_err());
+        assert_eq!(session.tabs[0].panes.len(), 1);
+        assert!(session.stashed_panes.is_empty());
+    }
+
+    #[test]
+    fn test_stashed_pane_shows_in_choose_tree_and_restores() {
+        let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
+        let (_stdout_r, stdout_w) = pipe().unwrap();
+        let mut session = Session::new(event_loop.handle(), stdout_w, 120, 40, String::new());
+
+        let (_r1, w1) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+        session.add_pane(101, w1, Viewport::new(0, 1, 60, 39)).unwrap();
+
+        let (_r2, w2) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+        session.split_active_pane(102, SplitAxis::Vertical, w2).unwrap();
+
+        let stashed_id = session.stash_active_pane().unwrap();
+
+        // Open choose_tree
+        session.open_choose_tree();
+        assert!(session.choose_tree.is_some());
+
+        let tree = session.choose_tree.as_ref().unwrap();
+        let stashed_target = tree.entries.iter().find_map(|e| match e.target {
+            ChooseTreeTarget::StashedPane { pane_id } => Some(pane_id),
+            _ => None,
+        });
+        assert_eq!(stashed_target, Some(stashed_id));
+
+        // Apply target restores the pane
+        session.apply_choose_tree_target(ChooseTreeTarget::StashedPane { pane_id: stashed_id });
+        assert!(session.choose_tree.is_none());
+        assert_eq!(session.tabs[0].panes.len(), 2);
+        assert!(session.stashed_panes.is_empty());
+    }
+
+    #[test]
+    fn test_theme_control_command() {
+        let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
+        let (_stdout_r, stdout_w) = pipe().unwrap();
+        let mut session = Session::new(event_loop.handle(), stdout_w, 120, 40, String::new());
+
+        assert_eq!(session.theme.name, "tokyo-night");
+
+        let resp = session.dispatch_control_command("set-theme catppuccin");
+        assert!(resp.contains("\"status\":\"ok\""));
+        assert_eq!(session.theme.name, "catppuccin-mocha");
+
+        let resp = session.dispatch_control_command("set-theme gruvbox");
+        assert!(resp.contains("\"status\":\"ok\""));
+        assert_eq!(session.theme.name, "gruvbox-dark");
+
+        let resp = session.dispatch_control_command("set-theme nord");
+        assert!(resp.contains("\"status\":\"ok\""));
+        assert_eq!(session.theme.name, "nord");
+
+        let resp = session.dispatch_control_command("set-theme ansi");
+        assert!(resp.contains("\"status\":\"ok\""));
+        assert_eq!(session.theme.name, "ansi-default");
+
+        let resp = session.dispatch_control_command("set-theme nonexistent");
+        assert!(resp.contains("\"status\":\"error\""));
     }
 }

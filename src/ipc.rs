@@ -30,10 +30,14 @@ pub fn get_socket_path() -> PathBuf {
 }
 
 pub fn create_ipc_listener() -> std::io::Result<(UnixListener, PathBuf)> {
-    let runtime_dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
-    let dir = PathBuf::from(runtime_dir).join("smux");
-    let _ = std::fs::create_dir_all(&dir);
-    let sock_path = dir.join(format!("smux-{}.sock", std::process::id()));
+    let sock_path = if let Ok(sock) = std::env::var("SMUX_SOCK") {
+        PathBuf::from(sock)
+    } else {
+        let runtime_dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
+        let dir = PathBuf::from(runtime_dir).join("smux");
+        let _ = std::fs::create_dir_all(&dir);
+        dir.join(format!("smux-{}.sock", std::process::id()))
+    };
     let _ = std::fs::remove_file(&sock_path);
     let listener = UnixListener::bind(&sock_path)?;
     listener.set_nonblocking(true)?;

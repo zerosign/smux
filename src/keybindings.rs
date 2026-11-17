@@ -25,6 +25,7 @@ pub enum Action {
     Detach,
     ChooseTree,
     Redraw,
+    StashPane,
 }
 
 pub struct PrefixTable {
@@ -107,6 +108,12 @@ impl TmuxKeybindingEngine {
         table.bind('W', Action::ChooseTree);
         table.bind('r', Action::Redraw);
         table.bind('R', Action::Redraw);
+
+        // Stash / Hide Pane
+        table.bind('m', Action::StashPane);
+        table.bind('M', Action::StashPane);
+        table.bind('s', Action::StashPane);
+        table.bind('S', Action::StashPane);
 
         // Copy-Mode
         table.bind('[', Action::EnterCopyMode);

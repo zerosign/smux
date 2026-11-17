@@ -78,14 +78,14 @@ impl Compositor {
         &mut self.back[start..start + self.cols]
     }
 
-    pub fn draw_split_dividers(&mut self, bsp: &BspArena, active_pane_id: u32) {
+    pub fn draw_split_dividers(&mut self, bsp: &BspArena, active_pane_id: u32, theme: &crate::theme::Theme) {
         if bsp.root == NULL_NODE {
             return;
         }
-        self.draw_split_node(bsp, bsp.root, active_pane_id);
+        self.draw_split_node(bsp, bsp.root, active_pane_id, theme);
     }
 
-    fn draw_split_node(&mut self, bsp: &BspArena, node_id: NodeId, active_pane_id: u32) {
+    fn draw_split_node(&mut self, bsp: &BspArena, node_id: NodeId, active_pane_id: u32, theme: &crate::theme::Theme) {
         if node_id >= bsp.nodes.len() {
             return;
         }
@@ -107,9 +107,9 @@ impl Compositor {
                 let is_active = bsp.contains_pane(left_id, active_pane_id)
                     || bsp.contains_pane(right_id, active_pane_id);
                 let fg = if is_active {
-                    0xC0CAF5FF // Minimalist Foreground / Silver (#c0caf5)
+                    theme.border_active
                 } else {
-                    0x3B4261FF // Subtle dark border (#3b4261)
+                    theme.border_inactive
                 };
                 let bg = 0x00000000;
 
@@ -156,8 +156,8 @@ impl Compositor {
                     }
                 }
 
-                self.draw_split_node(bsp, left_id, active_pane_id);
-                self.draw_split_node(bsp, right_id, active_pane_id);
+                self.draw_split_node(bsp, left_id, active_pane_id, theme);
+                self.draw_split_node(bsp, right_id, active_pane_id, theme);
             }
         }
     }

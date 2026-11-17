@@ -21,6 +21,7 @@ pub mod choose_tree;
 pub mod ipc;
 pub mod logger;
 pub mod render_policy;
+pub mod theme;
 
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::fd::{AsRawFd, BorrowedFd};
@@ -137,10 +138,15 @@ COMMANDS:
     split-pane [-v|-h]      Split active pane vertically or horizontally
     focus-pane <ID>         Focus pane by ID across tabs
     close-pane [ID]         Close pane
+    hide-pane [ID]          Hide/stash pane to background (process continues running)
+    unhide-pane <ID>        Restore hidden pane to active split or tab
+    list-stashed            List all hidden/stashed panes as JSON
+    set-theme <THEME>       Set active UI theme (tokyo-night, catppuccin, gruvbox, nord, ansi)
     send-keys <KEYS>        Send raw keys to active pane
 
 KEYBINDINGS:
-    Ctrl+B w / W            Open interactive choose-tree window & pane selector
+    Ctrl+B w / W            Open interactive choose-tree window, pane & stash selector
+    Ctrl+B m / s            Hide/stash active pane into background (restore via Ctrl+B w)
     Ctrl+B %                Split pane vertically
     Ctrl+B "                Split pane horizontally
     Ctrl+B c                Create new tab
@@ -735,6 +741,9 @@ fn main() -> io::Result<()> {
                                 }
                                 Action::Redraw => {
                                     session.force_redraw_screen();
+                                }
+                                Action::StashPane => {
+                                    let _ = session.stash_active_pane();
                                 }
                             }
                         }

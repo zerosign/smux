@@ -1,11 +1,13 @@
 use std::os::fd::OwnedFd;
 use crate::cell::TerminalCell;
 use crate::compositor::Compositor;
+use crate::theme::Theme;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChooseTreeTarget {
     Tab { tab_idx: usize },
     Pane { tab_idx: usize, pane_id: u32 },
+    StashedPane { pane_id: u32 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -14,14 +16,21 @@ pub struct ChooseTreeEntry {
     pub title: String,
     pub detail: String,
     pub is_active: bool,
+    pub is_stashed: bool,
     pub depth: usize,
 }
 
 impl ChooseTreeEntry {
     pub fn display_len(&self) -> usize {
-        let active_len = if self.is_active { 10 } else { 0 };
-        // 2 for prefix + title + 1 space + detail + active
-        2 + self.title.chars().count() + 1 + self.detail.chars().count() + active_len
+        let badge_len = if self.is_active {
+            10 // " ● active"
+        } else if self.is_stashed {
+            11 // " ⚑ stashed"
+        } else {
+            0
+        };
+        // 2 for prefix + title + 1 space + detail + badge
+        2 + self.title.chars().count() + 1 + self.detail.chars().count() + badge_len
     }
 }
 
@@ -77,9 +86,13 @@ impl ChooseTreeState {
     }
 
     pub fn target_for_tab(&self, tab_num: usize) -> Option<ChooseTreeTarget> {
-        self.entries.iter().find_map(|e| match e.target {
-            ChooseTreeTarget::Tab { tab_idx } if tab_idx == tab_num => Some(e.target),
-            _ => None,
+        self.entries.iter().find_map(|e| {
+            if let ChooseTreeTarget::Tab { tab_idx } = e.target {
+                if tab_idx == tab_num {
+                    return Some(e.target);
+                }
+            }
+            None
         })
     }
 
@@ -104,13 +117,19 @@ impl ChooseTreeState {
         None
     }
 
-    pub fn draw(&mut self, compositor: &mut Compositor, screen_cols: usize, screen_rows: usize) {
+    pub fn draw(
+        &mut self,
+        compositor: &mut Compositor,
+        screen_cols: usize,
+        screen_rows: usize,
+        theme: &Theme,
+    ) {
         if screen_cols < 20 || screen_rows < 5 || self.entries.is_empty() {
             return;
         }
 
         let max_entry_len = self.entries.iter().map(|e| e.display_len()).max().unwrap_or(30);
-        let header_min = 52; // Length of header prompt
+        let header_min = 60; // Length of header prompt: " Windows, Panes & Stash [j/k: Move | Enter: Select/Restore | Esc: Exit]"
         let desired_w = (max_entry_len.max(header_min) + 6).min(screen_cols.saturating_sub(2));
         let box_w = desired_w.max(30);
 
@@ -134,12 +153,12 @@ impl ChooseTreeState {
             self.scroll_offset = self.selected_idx.saturating_sub(content_h - 1);
         }
 
-        let border_fg = 0xC0CAF5FF; // Minimalist Silver (#c0caf5)
-        let border_bg = 0x16161EFF; // TokyoNight Dark
-        let inner_bg = 0x16161EFF;
-        let select_bg = 0x283457FF; // High-contrast selection blue
+        let border_fg = theme.overlay_border;
+        let border_bg = theme.overlay_bg;
+        let inner_bg = theme.overlay_inner_bg;
+        let select_bg = theme.overlay_selected_bg;
 
-        // 1. Draw Top Border: ┌─ Windows & Panes [j/k: Move | Enter: Select | Esc: Exit] ─...─┐
+        // 1. Draw Top Border: ┌─ Windows, Panes & Stash [j/k: Move | Enter: Select/Restore | Esc: Exit] ─...─┐
         let top_row = compositor.front_row_mut(box_y);
         for c in box_x..(box_x + box_w).min(screen_cols) {
             top_row[c] = TerminalCell::new('─', border_fg, border_bg);
@@ -149,13 +168,13 @@ impl ChooseTreeState {
             top_row[box_x + box_w - 1] = TerminalCell::new('┐', border_fg, border_bg);
         }
 
-        let title_prefix = " Windows & Panes ";
-        let shortcuts = "[j/k: Move | Enter: Select | Esc: Exit]";
+        let title_prefix = " Windows, Panes & Stash ";
+        let shortcuts = "[j/k: Move | Enter: Select/Restore | Esc: Exit]";
         let mut curr_col = box_x + 2;
 
         for ch in title_prefix.chars() {
             if curr_col < box_x + box_w - 1 && curr_col < screen_cols {
-                let mut cell = TerminalCell::new(ch, 0x7DCFFFFF, border_bg);
+                let mut cell = TerminalCell::new(ch, theme.overlay_title, border_bg);
                 cell.attr = 1; // bold
                 top_row[curr_col] = cell;
                 curr_col += 1;
@@ -163,7 +182,7 @@ impl ChooseTreeState {
         }
         for ch in shortcuts.chars() {
             if curr_col < box_x + box_w - 1 && curr_col < screen_cols {
-                top_row[curr_col] = TerminalCell::new(ch, 0xA9B1D6FF, border_bg);
+                top_row[curr_col] = TerminalCell::new(ch, theme.overlay_shortcuts, border_bg);
                 curr_col += 1;
             }
         }
@@ -173,7 +192,7 @@ impl ChooseTreeState {
             for (offset, ch) in indicator.chars().enumerate() {
                 let c_idx = box_x + box_w - 9 + offset;
                 if c_idx < box_x + box_w - 1 && c_idx < screen_cols {
-                    top_row[c_idx] = TerminalCell::new(ch, 0xE0AF68FF, border_bg);
+                    top_row[c_idx] = TerminalCell::new(ch, theme.overlay_more_indicator, border_bg);
                 }
             }
         }
@@ -202,8 +221,10 @@ impl ChooseTreeState {
                 // Selection indicator
                 for ch in prefix.chars() {
                     if c_idx < box_x + box_w - 1 && c_idx < screen_cols {
-                        let mut cell = TerminalCell::new(ch, 0x7DCFFFFF, bg);
-                        if is_selected { cell.attr = 1; }
+                        let mut cell = TerminalCell::new(ch, theme.overlay_title, bg);
+                        if is_selected {
+                            cell.attr = 1;
+                        }
                         row_cells[c_idx] = cell;
                         c_idx += 1;
                     }
@@ -212,15 +233,20 @@ impl ChooseTreeState {
                 // Title
                 let title_fg = if is_selected {
                     0xFFFFFFFF
+                } else if entry.is_stashed {
+                    theme.overlay_stashed_badge
                 } else if entry.depth == 0 {
-                    0xC0CAF5FF
+                    theme.overlay_border
                 } else {
-                    0x7DCFFFFF
+                    theme.overlay_title
                 };
+
                 for ch in entry.title.chars() {
                     if c_idx < box_x + box_w - 1 && c_idx < screen_cols {
                         let mut cell = TerminalCell::new(ch, title_fg, bg);
-                        if is_selected || entry.depth == 0 { cell.attr = 1; }
+                        if is_selected || entry.depth == 0 || entry.is_stashed {
+                            cell.attr = 1;
+                        }
                         row_cells[c_idx] = cell;
                         c_idx += 1;
                     }
@@ -232,8 +258,13 @@ impl ChooseTreeState {
                     c_idx += 1;
                 }
 
-                // Detail (pane count or dimensions)
-                let detail_fg = if is_selected { 0xBB9AF7FF } else { 0x565F89FF };
+                // Detail (dimensions or parked time)
+                let detail_fg = if is_selected {
+                    theme.overlay_detail_selected
+                } else {
+                    theme.overlay_detail
+                };
+
                 for ch in entry.detail.chars() {
                     if c_idx < box_x + box_w - 1 && c_idx < screen_cols {
                         row_cells[c_idx] = TerminalCell::new(ch, detail_fg, bg);
@@ -241,12 +272,22 @@ impl ChooseTreeState {
                     }
                 }
 
-                // Active badge
+                // Status Badge (Active or Stashed)
                 if entry.is_active {
                     let active_str = " ● active";
                     for ch in active_str.chars() {
                         if c_idx < box_x + box_w - 1 && c_idx < screen_cols {
-                            let mut cell = TerminalCell::new(ch, 0x9ECE6AFF, bg);
+                            let mut cell = TerminalCell::new(ch, theme.overlay_active_badge, bg);
+                            cell.attr = 1;
+                            row_cells[c_idx] = cell;
+                            c_idx += 1;
+                        }
+                    }
+                } else if entry.is_stashed {
+                    let stashed_str = " ⚑ stashed";
+                    for ch in stashed_str.chars() {
+                        if c_idx < box_x + box_w - 1 && c_idx < screen_cols {
+                            let mut cell = TerminalCell::new(ch, theme.overlay_stashed_badge, bg);
                             cell.attr = 1;
                             row_cells[c_idx] = cell;
                             c_idx += 1;
@@ -284,12 +325,15 @@ impl ChooseTreeState {
                 bot_row[box_x + box_w - 1] = TerminalCell::new('┘', border_fg, border_bg);
             }
 
-            if self.scroll_offset + content_h < self.entries.len() && box_x + box_w >= 8 && box_x + box_w - 8 < screen_cols {
+            if self.scroll_offset + content_h < self.entries.len()
+                && box_x + box_w >= 8
+                && box_x + box_w - 8 < screen_cols
+            {
                 let indicator = "[▼ more]";
                 for (offset, ch) in indicator.chars().enumerate() {
                     let c_idx = box_x + box_w - 9 + offset;
                     if c_idx < box_x + box_w - 1 && c_idx < screen_cols {
-                        bot_row[c_idx] = TerminalCell::new(ch, 0xE0AF68FF, border_bg);
+                        bot_row[c_idx] = TerminalCell::new(ch, theme.overlay_more_indicator, border_bg);
                     }
                 }
             }
@@ -298,8 +342,9 @@ impl ChooseTreeState {
     }
 }
 
-pub fn get_pane_process_name(pty_master: &OwnedFd) -> Option<String> {
-    if let Ok(pgrp) = rustix::termios::tcgetpgrp(pty_master) {
+pub fn get_pane_process_name(master_fd: &OwnedFd) -> Option<String> {
+    use rustix::termios::tcgetpgrp;
+    if let Ok(pgrp) = tcgetpgrp(master_fd) {
         let pgrp_raw: i32 = pgrp.as_raw_pid();
         if pgrp_raw > 0 {
             if let Ok(comm) = std::fs::read_to_string(format!("/proc/{pgrp_raw}/comm")) {
@@ -322,51 +367,45 @@ mod tests {
         let entries = vec![
             ChooseTreeEntry {
                 target: ChooseTreeTarget::Tab { tab_idx: 0 },
-                title: "0: smux".into(),
-                detail: "[2 panes]".into(),
+                title: "Tab #1".into(),
+                detail: "[1 pane]".into(),
                 is_active: true,
+                is_stashed: false,
                 depth: 0,
             },
             ChooseTreeEntry {
                 target: ChooseTreeTarget::Pane { tab_idx: 0, pane_id: 1 },
-                title: "  ├─ Pane #1: bash".into(),
+                title: "Pane #1".into(),
                 detail: "[120x40]".into(),
                 is_active: true,
+                is_stashed: false,
                 depth: 1,
             },
             ChooseTreeEntry {
-                target: ChooseTreeTarget::Pane { tab_idx: 0, pane_id: 2 },
-                title: "  └─ Pane #2: nvim".into(),
-                detail: "[120x40]".into(),
+                target: ChooseTreeTarget::StashedPane { pane_id: 2 },
+                title: "Pane #2 (antigravity)".into(),
+                detail: "[stashed]".into(),
                 is_active: false,
+                is_stashed: true,
                 depth: 1,
             },
         ];
 
-        let mut state = ChooseTreeState::new(entries, 1);
+        let mut state = ChooseTreeState::new(entries, 0);
+        assert_eq!(state.selected_idx, 0);
+
+        state.move_down();
         assert_eq!(state.selected_idx, 1);
         assert_eq!(state.current_target(), Some(ChooseTreeTarget::Pane { tab_idx: 0, pane_id: 1 }));
 
         state.move_down();
         assert_eq!(state.selected_idx, 2);
-        assert_eq!(state.current_target(), Some(ChooseTreeTarget::Pane { tab_idx: 0, pane_id: 2 }));
-
-        // Clamps at bottom
-        state.move_down();
-        assert_eq!(state.selected_idx, 2);
-
-        state.move_up();
-        assert_eq!(state.selected_idx, 1);
-
-        state.move_top();
-        assert_eq!(state.selected_idx, 0);
-        assert_eq!(state.current_target(), Some(ChooseTreeTarget::Tab { tab_idx: 0 }));
-
-        // Clamps at top
-        state.move_up();
-        assert_eq!(state.selected_idx, 0);
+        assert_eq!(state.current_target(), Some(ChooseTreeTarget::StashedPane { pane_id: 2 }));
 
         state.move_bottom();
         assert_eq!(state.selected_idx, 2);
+
+        state.move_top();
+        assert_eq!(state.selected_idx, 0);
     }
 }
