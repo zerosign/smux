@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use crate::pen::color;
 
 /// Unified visual theme palette across all smux UI components
@@ -37,35 +38,104 @@ pub struct Theme {
 
 impl Default for Theme {
     fn default() -> Self {
-        Self::tokyo_night()
+        Self::from_env_or_default()
     }
 }
 
 impl Theme {
+    /// Loads theme from $SMUX_THEME env var or ~/.config/smux/smux.toml, falling back to tokyo-night.
+    pub fn from_env_or_default() -> Self {
+        if let Ok(env_theme) = std::env::var("SMUX_THEME") {
+            if let Some(t) = Self::from_name(&env_theme) {
+                return t;
+            }
+        }
+
+        // Try reading ~/.config/smux/smux.toml or ~/.config/smux/config.toml
+        if let Some(cfg_theme) = Self::read_config_theme() {
+            if let Some(t) = Self::from_name(&cfg_theme) {
+                return t;
+            }
+        }
+
+        // Auto-detect light mode from foot.ini if running under foot terminal
+        if Self::detect_foot_light_mode() {
+            return Self::light();
+        }
+
+        Self::tokyo_night()
+    }
+
+    fn detect_foot_light_mode() -> bool {
+        let home = match std::env::var("HOME") {
+            Ok(h) => h,
+            Err(_) => return false,
+        };
+        let path = PathBuf::from(home).join(".config/foot/foot.ini");
+        if let Ok(content) = std::fs::read_to_string(path) {
+            for line in content.lines() {
+                let trimmed = line.trim();
+                if trimmed.starts_with("initial-color-theme") {
+                    if let Some((_, val)) = trimmed.split_once('=') {
+                        if val.trim().eq_ignore_ascii_case("light") {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn read_config_theme() -> Option<String> {
+        let home = std::env::var("HOME").ok()?;
+        let candidates = [
+            PathBuf::from(&home).join(".config/smux/smux.toml"),
+            PathBuf::from(&home).join(".config/smux/config.toml"),
+        ];
+
+        for path in &candidates {
+            if let Ok(content) = std::fs::read_to_string(path) {
+                for line in content.lines() {
+                    let trimmed = line.trim();
+                    if trimmed.starts_with("theme") {
+                        if let Some((_, val)) = trimmed.split_once('=') {
+                            let name = val.trim().trim_matches('"').trim_matches('\'').trim();
+                            if !name.is_empty() {
+                                return Some(name.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
     /// TokyoNight Dark Palette (Default smux aesthetic)
     pub fn tokyo_night() -> Self {
         Self {
             name: "tokyo-night",
-            border_active: 0xC0CAF5FF,   // Silver/Blue (#c0caf5)
-            border_inactive: 0x3B4261FF, // Dark blue-gray (#3b4261)
+            border_active: color::rgb(0xc0, 0xca, 0xf5),   // Silver/Blue (#c0caf5)
+            border_inactive: color::rgb(0x3b, 0x42, 0x61), // Dark blue-gray (#3b4261)
             tab_bar_bg: color::DEFAULT_BG,
-            tab_active_fg: 0xFFFFFFFF,
-            tab_inactive_fg: 0x888888FF,
-            tab_bullet: 0x8AE234FF,      // Vibrant green (#8ae234)
-            tab_session_idx: 0x888888FF,
-            overlay_border: 0xC0CAF5FF,
-            overlay_bg: 0x16161EFF,          // TokyoNight dark (#16161e)
-            overlay_inner_bg: 0x16161EFF,
-            overlay_selected_bg: 0x283457FF, // Selection blue (#283457)
-            overlay_title: 0x7DCFFFFF,       // Cyan (#7dcfff)
-            overlay_shortcuts: 0xA9B1D6FF,   // Gray (#a9b1d6)
-            overlay_detail: 0x565F89FF,      // Muted (#565f89)
-            overlay_detail_selected: 0xBB9AF7FF, // Light purple (#bb9af7)
-            overlay_active_badge: 0x9ECE6AFF,    // Green (#9ece6a)
-            overlay_stashed_badge: 0xE0AF68FF,   // Warm orange/yellow (#e0af68)
-            overlay_more_indicator: 0xE0AF68FF,
-            selection_bg: 0x283457FF,
-            selection_fg: 0xFFFFFFFF,
+            tab_active_fg: color::rgb(255, 255, 255),
+            tab_inactive_fg: color::rgb(0x88, 0x88, 0x88),
+            tab_bullet: color::rgb(0x8a, 0xe2, 0x34),      // Vibrant green (#8ae234)
+            tab_session_idx: color::rgb(0x88, 0x88, 0x88),
+            overlay_border: color::rgb(0xc0, 0xca, 0xf5),
+            overlay_bg: color::rgb(0x16, 0x16, 0x1e),          // TokyoNight dark (#16161e)
+            overlay_inner_bg: color::rgb(0x16, 0x16, 0x1e),
+            overlay_selected_bg: color::rgb(0x28, 0x34, 0x57), // Selection blue (#283457)
+            overlay_title: color::rgb(0x7d, 0xcf, 0xff),       // Cyan (#7dcfff)
+            overlay_shortcuts: color::rgb(0xa9, 0xb1, 0xd6),   // Gray (#a9b1d6)
+            overlay_detail: color::rgb(0x7a, 0x88, 0xcf),      // Readable muted blue/purple
+            overlay_detail_selected: color::rgb(0xbb, 0x9a, 0xf7), // Light purple (#bb9af7)
+            overlay_active_badge: color::rgb(0x9e, 0xce, 0x6a),    // Green (#9ece6a)
+            overlay_stashed_badge: color::rgb(0xe0, 0xaf, 0x68),   // Warm orange/yellow (#e0af68)
+            overlay_more_indicator: color::rgb(0xe0, 0xaf, 0x68),
+            selection_bg: color::rgb(0x28, 0x34, 0x57),
+            selection_fg: color::rgb(255, 255, 255),
         }
     }
 
@@ -73,26 +143,26 @@ impl Theme {
     pub fn catppuccin_mocha() -> Self {
         Self {
             name: "catppuccin-mocha",
-            border_active: 0x89B4FAFF,   // Blue (#89b4fa)
-            border_inactive: 0x45475AFF, // Surface1 (#45475a)
+            border_active: color::rgb(0x89, 0xb4, 0xfa),   // Blue (#89b4fa)
+            border_inactive: color::rgb(0x45, 0x47, 0x5a), // Surface1 (#45475a)
             tab_bar_bg: color::DEFAULT_BG,
-            tab_active_fg: 0xCDD6F4FF,   // Text (#cdd6f4)
-            tab_inactive_fg: 0x6C7086FF, // Overlay0 (#6c7086)
-            tab_bullet: 0xA6E3A1FF,      // Green (#a6e3a1)
-            tab_session_idx: 0x7F849CFF, // Subtext1 (#7f849c)
-            overlay_border: 0x89B4FAFF,
-            overlay_bg: 0x1E1E2EFF,          // Base (#1e1e2e)
-            overlay_inner_bg: 0x1E1E2EFF,
-            overlay_selected_bg: 0x313244FF, // Surface0 (#313244)
-            overlay_title: 0x89DCEBFF,       // Sky (#89dceb)
-            overlay_shortcuts: 0xA6ADC8FF,   // Subtext0 (#a6adc8)
-            overlay_detail: 0x585B70FF,      // Surface2 (#585b70)
-            overlay_detail_selected: 0xCBA6F7FF, // Mauve (#cba6f7)
-            overlay_active_badge: 0xA6E3A1FF,    // Green (#a6e3a1)
-            overlay_stashed_badge: 0xF9E2AFFF,   // Yellow (#f9e2af)
-            overlay_more_indicator: 0xF9E2AFFF,
-            selection_bg: 0x45475AFF,
-            selection_fg: 0xF5E0DCFF,
+            tab_active_fg: color::rgb(0xcd, 0xd6, 0xf4),   // Text (#cdd6f4)
+            tab_inactive_fg: color::rgb(0x6c, 0x70, 0x86), // Overlay0 (#6c7086)
+            tab_bullet: color::rgb(0xa6, 0xe3, 0xa1),      // Green (#a6e3a1)
+            tab_session_idx: color::rgb(0x7f, 0x84, 0x9c), // Subtext1 (#7f849c)
+            overlay_border: color::rgb(0x89, 0xb4, 0xfa),
+            overlay_bg: color::rgb(0x1e, 0x1e, 0x2e),          // Base (#1e1e2e)
+            overlay_inner_bg: color::rgb(0x1e, 0x1e, 0x2e),
+            overlay_selected_bg: color::rgb(0x31, 0x32, 0x44), // Surface0 (#313244)
+            overlay_title: color::rgb(0x89, 0xdc, 0xeb),       // Sky (#89dceb)
+            overlay_shortcuts: color::rgb(0xa6, 0xad, 0xc8),   // Subtext0 (#a6adc8)
+            overlay_detail: color::rgb(0x93, 0x99, 0xb2),      // Overlay2 (#9399b2)
+            overlay_detail_selected: color::rgb(0xcb, 0xa6, 0xf7), // Mauve (#cba6f7)
+            overlay_active_badge: color::rgb(0xa6, 0xe3, 0xa1),    // Green (#a6e3a1)
+            overlay_stashed_badge: color::rgb(0xf9, 0xe2, 0xaf),   // Yellow (#f9e2af)
+            overlay_more_indicator: color::rgb(0xf9, 0xe2, 0xaf),
+            selection_bg: color::rgb(0x45, 0x47, 0x5a),
+            selection_fg: color::rgb(0xf5, 0xe0, 0xdc),
         }
     }
 
@@ -100,26 +170,26 @@ impl Theme {
     pub fn gruvbox() -> Self {
         Self {
             name: "gruvbox-dark",
-            border_active: 0xEBDBB2FF,   // Light0 (#ebdbb2)
-            border_inactive: 0x504945FF, // Dark2 (#504945)
+            border_active: color::rgb(0xeb, 0xdb, 0xb2),   // Light0 (#ebdbb2)
+            border_inactive: color::rgb(0x50, 0x49, 0x45), // Dark2 (#504945)
             tab_bar_bg: color::DEFAULT_BG,
-            tab_active_fg: 0xFBF1C7FF,   // Light0_hard (#fbf1c7)
-            tab_inactive_fg: 0x928374FF, // Gray (#928374)
-            tab_bullet: 0xB8BB26FF,      // Bright Green (#b8bb26)
-            tab_session_idx: 0xA89984FF, // Gray light (#a89984)
-            overlay_border: 0xD5C4A1FF,
-            overlay_bg: 0x282828FF,          // Dark0 (#282828)
-            overlay_inner_bg: 0x282828FF,
-            overlay_selected_bg: 0x3C3836FF, // Dark1 (#3c3836)
-            overlay_title: 0x83A598FF,       // Bright Blue (#83a598)
-            overlay_shortcuts: 0xBDAE93FF,   // Light4 (#bdae93)
-            overlay_detail: 0x7C6F64FF,      // Dark4 (#7c6f64)
-            overlay_detail_selected: 0xD3869BFF, // Bright Purple (#d3869b)
-            overlay_active_badge: 0xB8BB26FF,    // Bright Green (#b8bb26)
-            overlay_stashed_badge: 0xFABD2FFF,   // Bright Yellow (#fabd2f)
-            overlay_more_indicator: 0xFABD2FFF,
-            selection_bg: 0x504945FF,
-            selection_fg: 0xFBF1C7FF,
+            tab_active_fg: color::rgb(0xfb, 0xf1, 0xc7),   // Light0_hard (#fbf1c7)
+            tab_inactive_fg: color::rgb(0x92, 0x83, 0x74), // Gray (#928374)
+            tab_bullet: color::rgb(0xb8, 0xbb, 0x26),      // Bright Green (#b8bb26)
+            tab_session_idx: color::rgb(0xa8, 0x99, 0x84), // Gray light (#a89984)
+            overlay_border: color::rgb(0xd5, 0xc4, 0xa1),
+            overlay_bg: color::rgb(0x28, 0x28, 0x28),          // Dark0 (#282828)
+            overlay_inner_bg: color::rgb(0x28, 0x28, 0x28),
+            overlay_selected_bg: color::rgb(0x3c, 0x38, 0x36), // Dark1 (#3c3836)
+            overlay_title: color::rgb(0x83, 0xa5, 0x98),       // Bright Blue (#83a598)
+            overlay_shortcuts: color::rgb(0xbd, 0xae, 0x93),   // Light4 (#bdae93)
+            overlay_detail: color::rgb(0xa8, 0x99, 0x84),      // Gray (#a89984)
+            overlay_detail_selected: color::rgb(0xd3, 0x86, 0x9b), // Bright Purple (#d3869b)
+            overlay_active_badge: color::rgb(0xb8, 0xbb, 0x26),    // Bright Green (#b8bb26)
+            overlay_stashed_badge: color::rgb(0xfa, 0xbd, 0x2f),   // Bright Yellow (#fabd2f)
+            overlay_more_indicator: color::rgb(0xfa, 0xbd, 0x2f),
+            selection_bg: color::rgb(0x50, 0x49, 0x45),
+            selection_fg: color::rgb(0xfb, 0xf1, 0xc7),
         }
     }
 
@@ -127,26 +197,26 @@ impl Theme {
     pub fn nord() -> Self {
         Self {
             name: "nord",
-            border_active: 0x88C0D0FF,   // Frost Blue (#88c0d0)
-            border_inactive: 0x4C566AFF, // Polar Night (#4c566a)
+            border_active: color::rgb(0x88, 0xc0, 0xd0),   // Frost Blue (#88c0d0)
+            border_inactive: color::rgb(0x4c, 0x56, 0x6a), // Polar Night (#4c566a)
             tab_bar_bg: color::DEFAULT_BG,
-            tab_active_fg: 0xECEFF4FF,   // Snow Storm (#eceff4)
-            tab_inactive_fg: 0x4C566AFF,
-            tab_bullet: 0xA3BE8CFF,      // Aurora Green (#a3be8c)
-            tab_session_idx: 0xD8DEE9FF,
-            overlay_border: 0x88C0D0FF,
-            overlay_bg: 0x2E3440FF,          // Polar Night (#2e3440)
-            overlay_inner_bg: 0x2E3440FF,
-            overlay_selected_bg: 0x434C5EFF, // Polar Night (#434c5e)
-            overlay_title: 0x81A1C1FF,       // Frost (#81a1c1)
-            overlay_shortcuts: 0xD8DEE9FF,
-            overlay_detail: 0x4C566AFF,
-            overlay_detail_selected: 0xB48EADFF, // Aurora Purple (#b48ead)
-            overlay_active_badge: 0xA3BE8CFF,    // Aurora Green (#a3be8c)
-            overlay_stashed_badge: 0xEBCB8BFF,   // Aurora Yellow (#ebcb8b)
-            overlay_more_indicator: 0xEBCB8BFF,
-            selection_bg: 0x4C566AFF,
-            selection_fg: 0xECEFF4FF,
+            tab_active_fg: color::rgb(0xec, 0xef, 0xf4),   // Snow Storm (#eceff4)
+            tab_inactive_fg: color::rgb(0x4c, 0x56, 0x6a),
+            tab_bullet: color::rgb(0xa3, 0xbe, 0x8c),      // Aurora Green (#a3be8c)
+            tab_session_idx: color::rgb(0xd8, 0xde, 0xe9),
+            overlay_border: color::rgb(0x88, 0xc0, 0xd0),
+            overlay_bg: color::rgb(0x2e, 0x34, 0x40),          // Polar Night (#2e3440)
+            overlay_inner_bg: color::rgb(0x2e, 0x34, 0x40),
+            overlay_selected_bg: color::rgb(0x43, 0x4c, 0x5e), // Polar Night (#434c5e)
+            overlay_title: color::rgb(0x81, 0xa1, 0xc1),       // Frost (#81a1c1)
+            overlay_shortcuts: color::rgb(0xd8, 0xde, 0xe9),
+            overlay_detail: color::rgb(0x98, 0xa8, 0xc0),
+            overlay_detail_selected: color::rgb(0xb4, 0x8e, 0xad), // Aurora Purple (#b48ead)
+            overlay_active_badge: color::rgb(0xa3, 0xbe, 0x8c),    // Aurora Green (#a3be8c)
+            overlay_stashed_badge: color::rgb(0xeb, 0xcb, 0x8b),   // Aurora Yellow (#ebcb8b)
+            overlay_more_indicator: color::rgb(0xeb, 0xcb, 0x8b),
+            selection_bg: color::rgb(0x4c, 0x56, 0x6a),
+            selection_fg: color::rgb(0xec, 0xef, 0xf4),
         }
     }
 
@@ -167,23 +237,51 @@ impl Theme {
             overlay_selected_bg: color::ansi(4), // ANSI Blue
             overlay_title: color::ansi(6),       // ANSI Cyan
             overlay_shortcuts: color::ansi(7),
-            overlay_detail: color::ansi(8),
-            overlay_detail_selected: color::ansi(5), // ANSI Magenta
+            overlay_detail: color::ansi(7),      // ANSI Light Gray for high visibility
+            overlay_detail_selected: color::rgb(255, 255, 255), // White
             overlay_active_badge: color::ansi(2),    // ANSI Green
             overlay_stashed_badge: color::ansi(3),   // ANSI Yellow
             overlay_more_indicator: color::ansi(3),
             selection_bg: color::ansi(4),
-            selection_fg: color::DEFAULT_FG,
+            selection_fg: color::rgb(255, 255, 255),
+        }
+    }
+
+    /// Light Theme Palette (Matches light terminal themes, e.g. Foot colors-light / GitHub Light)
+    pub fn light() -> Self {
+        Self {
+            name: "light",
+            border_active: color::rgb(0x00, 0x55, 0xff),   // Royal blue (#0055ff)
+            border_inactive: color::rgb(0xcc, 0xcc, 0xcc), // Light gray border (#cccccc)
+            tab_bar_bg: color::DEFAULT_BG,
+            tab_active_fg: color::rgb(0x1a, 0x1a, 0x1a),   // Dark text (#1a1a1a)
+            tab_inactive_fg: color::rgb(0x77, 0x77, 0x77),
+            tab_bullet: color::rgb(0x22, 0x86, 0x3a),      // Green (#22863a)
+            tab_session_idx: color::rgb(0x77, 0x77, 0x77),
+            overlay_border: color::rgb(0x00, 0x55, 0xff),  // Blue border (#0055ff)
+            overlay_bg: color::rgb(0xff, 0xff, 0xff),      // Clean white background (#ffffff)
+            overlay_inner_bg: color::rgb(0xff, 0xff, 0xff),
+            overlay_selected_bg: color::rgb(0xe0, 0xe0, 0xe0), // Light selection gray (#e0e0e0)
+            overlay_title: color::rgb(0x00, 0x55, 0xff),   // Royal blue
+            overlay_shortcuts: color::rgb(0x77, 0x77, 0x77),
+            overlay_detail: color::rgb(0x55, 0x55, 0x55),
+            overlay_detail_selected: color::rgb(0x86, 0x25, 0xec), // Purple (#8625ec)
+            overlay_active_badge: color::rgb(0x22, 0x86, 0x3a), // Green (#22863a)
+            overlay_stashed_badge: color::rgb(0xb2, 0x7a, 0x00), // Dark gold/yellow (#b27a00)
+            overlay_more_indicator: color::rgb(0xb2, 0x7a, 0x00),
+            selection_bg: color::rgb(0xe0, 0xe0, 0xe0),
+            selection_fg: color::rgb(0x1a, 0x1a, 0x1a),
         }
     }
 
     pub fn from_name(name: &str) -> Option<Self> {
         match name.to_lowercase().as_str() {
+            "light" | "white" | "github-light" => Some(Self::light()),
             "tokyo-night" | "tokyonight" => Some(Self::tokyo_night()),
             "catppuccin" | "catppuccin-mocha" => Some(Self::catppuccin_mocha()),
             "gruvbox" | "gruvbox-dark" => Some(Self::gruvbox()),
             "nord" => Some(Self::nord()),
-            "ansi" | "default" => Some(Self::ansi_default()),
+            "ansi" | "default" | "transparent" => Some(Self::ansi_default()),
             _ => None,
         }
     }

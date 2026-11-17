@@ -109,9 +109,7 @@ impl TmuxKeybindingEngine {
         table.bind('r', Action::Redraw);
         table.bind('R', Action::Redraw);
 
-        // Stash / Hide Pane
-        table.bind('m', Action::StashPane);
-        table.bind('M', Action::StashPane);
+        // Stash Pane into background pool
         table.bind('s', Action::StashPane);
         table.bind('S', Action::StashPane);
 

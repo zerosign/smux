@@ -146,7 +146,7 @@ COMMANDS:
 
 KEYBINDINGS:
     Ctrl+B w / W            Open interactive choose-tree window, pane & stash selector
-    Ctrl+B m / s            Hide/stash active pane into background (restore via Ctrl+B w)
+    Ctrl+B s / S            Stash active pane into background (restore via Ctrl+B w)
     Ctrl+B %                Split pane vertically
     Ctrl+B "                Split pane horizontally
     Ctrl+B c                Create new tab

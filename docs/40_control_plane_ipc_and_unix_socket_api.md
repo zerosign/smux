@@ -54,6 +54,10 @@ Communication over `$SMUX_SOCK` is **Line-Delimited UTF-8 Text / JSON**:
 | **`split-pane`** | `[--vertical/--horizontal] [--ratio <f32>]` | Splits active pane. | `{"status":"ok","pane_id":3}` |
 | **`focus-pane`** | `<pane_id>` | Moves keyboard focus to specified pane. | `{"status":"ok"}` |
 | **`close-pane`** | `<pane_id>` | Closes specified pane and expands sibling in $O(1)$. | `{"status":"ok","active_pane_id":1}` |
+| **`hide-pane`** | `[pane_id]` | Hides/stashes active pane into background pool (process keeps running). | `{"status":"ok","stashed_pane":2}` |
+| **`unhide-pane`** | `<pane_id>` | Restores stashed pane into active tab as a split or new tab. | `{"status":"ok","restored_pane":2}` |
+| **`list-stashed`** | *none* | Returns array of stashed background panes and durations. | `{"status":"ok","stashed_panes":[{"id":2,"process":"sh"}]}` |
+| **`set-theme`** | `<theme>` | Switches active UI theme (`light`, `tokyo-night`, `catppuccin`, `gruvbox`, `nord`, `ansi`). | `{"status":"ok","theme":"light"}` |
 | **`send-keys`** | `<pane_id> <base64_payload>` | Writes arbitrary bytes to child PTY stdin. | `{"status":"ok","bytes_written":5}` |
 | **`get-status`** | `<pane_id>` | Returns OSC 7501 Program Status records for pane. | `{"status":"ok","state":"blocked","kind":"permission","msg":"..."}` |
 

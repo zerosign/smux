@@ -204,10 +204,12 @@ impl KeybindingMap {
         prefix_table.bind('n', Action::NextTab);
         prefix_table.bind('p', Action::PrevTab);
 
-        // Splits
+        // Splits & Stash
         prefix_table.bind('%', Action::SplitVertical);
         prefix_table.bind('"', Action::SplitHorizontal);
         prefix_table.bind('z', Action::ToggleZoom);
+        prefix_table.bind('s', Action::StashPane);
+        prefix_table.bind('w', Action::ChooseTree);
 
         // Focus Navigation (hjkl)
         prefix_table.bind('h', Action::FocusLeft);

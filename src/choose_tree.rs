@@ -128,10 +128,12 @@ impl ChooseTreeState {
             return;
         }
 
+        let title_prefix = " Windows, Panes & Stash ";
+        let shortcuts = "[j/k: Move | Enter: Select/Restore | Esc: Exit]";
+        let header_len = title_prefix.chars().count() + shortcuts.chars().count();
         let max_entry_len = self.entries.iter().map(|e| e.display_len()).max().unwrap_or(30);
-        let header_min = 60; // Length of header prompt: " Windows, Panes & Stash [j/k: Move | Enter: Select/Restore | Esc: Exit]"
-        let desired_w = (max_entry_len.max(header_min) + 6).min(screen_cols.saturating_sub(2));
-        let box_w = desired_w.max(30);
+        let desired_w = (max_entry_len.max(header_len) + 4).min(screen_cols.saturating_sub(2));
+        let box_w = desired_w.max(header_len + 4);
 
         let max_content_h = screen_rows.saturating_sub(4);
         let content_h = self.entries.len().min(max_content_h).max(1);
@@ -168,8 +170,6 @@ impl ChooseTreeState {
             top_row[box_x + box_w - 1] = TerminalCell::new('┐', border_fg, border_bg);
         }
 
-        let title_prefix = " Windows, Panes & Stash ";
-        let shortcuts = "[j/k: Move | Enter: Select/Restore | Esc: Exit]";
         let mut curr_col = box_x + 2;
 
         for ch in title_prefix.chars() {
@@ -221,7 +221,12 @@ impl ChooseTreeState {
                 // Selection indicator
                 for ch in prefix.chars() {
                     if c_idx < box_x + box_w - 1 && c_idx < screen_cols {
-                        let mut cell = TerminalCell::new(ch, theme.overlay_title, bg);
+                        let fg = if is_selected {
+                            crate::pen::color::rgb(255, 255, 255)
+                        } else {
+                            theme.overlay_title
+                        };
+                        let mut cell = TerminalCell::new(ch, fg, bg);
                         if is_selected {
                             cell.attr = 1;
                         }
@@ -232,7 +237,7 @@ impl ChooseTreeState {
 
                 // Title
                 let title_fg = if is_selected {
-                    0xFFFFFFFF
+                    crate::pen::color::rgb(255, 255, 255)
                 } else if entry.is_stashed {
                     theme.overlay_stashed_badge
                 } else if entry.depth == 0 {
@@ -254,7 +259,7 @@ impl ChooseTreeState {
 
                 // Space separator
                 if c_idx < box_x + box_w - 1 && c_idx < screen_cols {
-                    row_cells[c_idx] = TerminalCell::new(' ', 0xFFFFFFFF, bg);
+                    row_cells[c_idx] = TerminalCell::new(' ', crate::pen::color::rgb(255, 255, 255), bg);
                     c_idx += 1;
                 }
 
@@ -297,12 +302,12 @@ impl ChooseTreeState {
 
                 // Fill remainder of row with background color
                 while c_idx < box_x + box_w - 1 && c_idx < screen_cols {
-                    row_cells[c_idx] = TerminalCell::new(' ', 0xFFFFFFFF, bg);
+                    row_cells[c_idx] = TerminalCell::new(' ', crate::pen::color::rgb(255, 255, 255), bg);
                     c_idx += 1;
                 }
             } else {
                 for c_idx in (box_x + 1)..(box_x + box_w - 1).min(screen_cols) {
-                    row_cells[c_idx] = TerminalCell::new(' ', 0xFFFFFFFF, inner_bg);
+                    row_cells[c_idx] = TerminalCell::new(' ', crate::pen::color::rgb(255, 255, 255), inner_bg);
                 }
             }
 

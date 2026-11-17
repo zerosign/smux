@@ -3110,8 +3110,8 @@ mod tests {
         // Verify visual highlight during drag
         assert!(session.render_frame().is_ok());
         let row1 = session.compositor.front_row(1); // row 0 in pane is row 1 on screen
-        assert_eq!(row1[0].bg_color, 0x283457FF);
-        assert_eq!(row1[8].bg_color, 0x283457FF);
+        assert_eq!(row1[0].bg_color, session.theme.selection_bg);
+        assert_eq!(row1[8].bg_color, session.theme.selection_bg);
 
         // Mouse Release
         session.handle_mouse_event(&MouseEvent {
@@ -3188,8 +3188,8 @@ mod tests {
         // Verify visual highlight is on row 4 of the screen (1-based row 5 is index 4 in compositor)
         assert!(session.render_frame().is_ok());
         let row4 = session.compositor.front_row(4);
-        assert_eq!(row4[0].bg_color, 0x283457FF);
-        assert_eq!(row4[11].bg_color, 0x283457FF);
+        assert_eq!(row4[0].bg_color, session.theme.selection_bg);
+        assert_eq!(row4[11].bg_color, session.theme.selection_bg);
 
         // Mouse Release copies the selected text
         session.handle_mouse_event(&MouseEvent {
@@ -3712,7 +3712,13 @@ mod tests {
         let (_stdout_r, stdout_w) = pipe().unwrap();
         let mut session = Session::new(event_loop.handle(), stdout_w, 120, 40, String::new());
 
+        let resp = session.dispatch_control_command("set-theme tokyo-night");
+        assert!(resp.contains("\"status\":\"ok\""));
         assert_eq!(session.theme.name, "tokyo-night");
+
+        let resp = session.dispatch_control_command("set-theme light");
+        assert!(resp.contains("\"status\":\"ok\""));
+        assert_eq!(session.theme.name, "light");
 
         let resp = session.dispatch_control_command("set-theme catppuccin");
         assert!(resp.contains("\"status\":\"ok\""));
