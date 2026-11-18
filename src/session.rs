@@ -28,6 +28,7 @@ pub struct Pane {
     pub child_pid: u32,
     pub pty_master: OwnedFd,
     pub token: Option<RegistrationToken>,
+    pub pidfd_token: Option<RegistrationToken>,
     pub buffer: Buffer,
     pub viewport: Viewport,
     pub program_status: PaneRecordStore,
@@ -56,6 +57,7 @@ impl Pane {
             child_pid,
             pty_master,
             token: None,
+            pidfd_token: None,
             buffer,
             viewport,
             program_status: PaneRecordStore::new(),
@@ -402,6 +404,24 @@ impl Session {
                 .map_err(|_e| io::Error::new(io::ErrorKind::Other, "Failed to register PTY with calloop"))?;
 
             pane.token = Some(token);
+
+            if child_pid > 0 {
+                if let Some(pid) = Pid::from_raw(child_pid as i32) {
+                    if let Ok(pfd) = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::NONBLOCK) {
+                        let pidfd_source = Generic::new(pfd, Interest::READ, Mode::Level);
+                        let ptoken = self
+                            .loop_handle
+                            .insert_source(pidfd_source, move |_readiness, _fd, session| {
+                                log::info!("pidfd signaled exit for child_pid {} in pane_id {}", child_pid, pane_id);
+                                session.handle_child_exit(pane_id);
+                                Ok(PostAction::Remove)
+                            })
+                            .ok();
+                        pane.pidfd_token = ptoken;
+                    }
+                }
+            }
+
             tab.bsp_arena = BspArena::new(pane_id, rect);
             tab.panes.insert(pane_id, pane);
             tab.active_pane_id = pane_id;
@@ -568,6 +588,23 @@ impl Session {
 
         pane.token = Some(token);
 
+        if child_pid > 0 {
+            if let Some(pid) = Pid::from_raw(child_pid as i32) {
+                if let Ok(pfd) = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::NONBLOCK) {
+                    let pidfd_source = Generic::new(pfd, Interest::READ, Mode::Level);
+                    let ptoken = self
+                        .loop_handle
+                        .insert_source(pidfd_source, move |_readiness, _fd, session| {
+                            log::info!("pidfd signaled exit for child_pid {} in pane_id {}", child_pid, pane_id);
+                            session.handle_child_exit(pane_id);
+                            Ok(PostAction::Remove)
+                        })
+                        .ok();
+                    pane.pidfd_token = ptoken;
+                }
+            }
+        }
+
         let active_tab = &mut self.tabs[self.active_tab_idx];
         if active_tab.bsp_arena.is_empty() {
             active_tab.bsp_arena = BspArena::new(pane_id, rect);
@@ -587,6 +624,9 @@ impl Session {
         let active_tab = &mut self.tabs[self.active_tab_idx];
         if let Some(pane) = active_tab.panes.remove(&pane_id) {
             if let Some(token) = pane.token {
+                let _ = self.loop_handle.remove(token);
+            }
+            if let Some(token) = pane.pidfd_token {
                 let _ = self.loop_handle.remove(token);
             }
         }
@@ -639,6 +679,23 @@ impl Session {
             .map_err(|_e| io::Error::new(io::ErrorKind::Other, "Failed to register PTY with calloop"))?;
 
         new_pane.token = Some(token);
+
+        if child_pid > 0 {
+            if let Some(pid) = Pid::from_raw(child_pid as i32) {
+                if let Ok(pfd) = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::NONBLOCK) {
+                    let pidfd_source = Generic::new(pfd, Interest::READ, Mode::Level);
+                    let ptoken = self
+                        .loop_handle
+                        .insert_source(pidfd_source, move |_readiness, _fd, session| {
+                            log::info!("pidfd signaled exit for child_pid {} in pane_id {}", child_pid, new_pane_id);
+                            session.handle_child_exit(new_pane_id);
+                            Ok(PostAction::Remove)
+                        })
+                        .ok();
+                    new_pane.pidfd_token = ptoken;
+                }
+            }
+        }
 
         let active_tab = &mut self.tabs[self.active_tab_idx];
         active_tab.panes.insert(new_pane_id, new_pane);
@@ -840,9 +897,12 @@ impl Session {
             self.pid_to_pane.remove(&pid);
         }
 
-        // Remove pane and its calloop event source token
+        // Remove pane and its calloop event source tokens
         if let Some(pane) = tab.panes.remove(&pane_id) {
             if let Some(token) = pane.token {
+                let _ = self.loop_handle.remove(token);
+            }
+            if let Some(token) = pane.pidfd_token {
                 let _ = self.loop_handle.remove(token);
             }
         }
@@ -883,6 +943,27 @@ impl Session {
             return;
         };
         self.close_pane_in_tab(tab_idx, pane_id);
+    }
+
+    /// Invoked when a child shell process terminates (via pidfd readable event).
+    /// Sends SIGHUP and SIGCONT to the process group to terminate any orphaned background
+    /// daemons (e.g. npm, cargo watch, ssh) holding open the slave PTY, reaps the
+    /// zombie, and collapses the split immediately.
+    pub fn handle_child_exit(&mut self, pane_id: u32) {
+        let child_pid = self
+            .locate_pane(pane_id)
+            .and_then(|t_idx| self.tabs[t_idx].panes.get(&pane_id).map(|p| p.child_pid))
+            .or_else(|| self.stashed_panes.get(&pane_id).map(|s| s.pane.child_pid));
+
+        if let Some(pid_raw) = child_pid {
+            if let Some(pid) = Pid::from_raw(pid_raw as i32) {
+                let _ = kill_process_group(pid, Signal::HUP);
+                let _ = kill_process_group(pid, Signal::CONT);
+                let _ = waitpid(Some(pid), WaitOptions::NOHANG);
+            }
+        }
+
+        self.close_pane_and_check_exit(pane_id);
     }
 
     /// Force-close a pane: SIGKILL its entire process group, then close it.
@@ -1197,6 +1278,9 @@ impl Session {
                     log::debug!("PTY closed for stashed pane_id {}", pane_id);
                     if let Some(removed) = self.stashed_panes.remove(&pane_id) {
                         if let Some(token) = removed.pane.token {
+                            let _ = self.loop_handle.remove(token);
+                        }
+                        if let Some(token) = removed.pane.pidfd_token {
                             let _ = self.loop_handle.remove(token);
                         }
                         self.pid_to_pane.remove(&removed.pane.child_pid);
@@ -2508,8 +2592,11 @@ impl Session {
         loop {
             match waitpid(None, WaitOptions::NOHANG) {
                 Ok(Some((pid, _status))) => {
-                    let pid = pid.as_raw_pid() as u32;
-                    if let Some(pane_id) = self.pid_to_pane.remove(&pid) {
+                    let pid_raw = pid.as_raw_pid() as u32;
+                    let _ = kill_process_group(pid, Signal::HUP);
+                    let _ = kill_process_group(pid, Signal::CONT);
+
+                    if let Some(pane_id) = self.pid_to_pane.remove(&pid_raw) {
                         self.close_pane_and_check_exit(pane_id);
                     }
                 }
@@ -3852,5 +3939,29 @@ mod tests {
 
         let resp3 = session.dispatch_control_command("swap-pane");
         assert!(resp3.contains("\"status\":\"ok\""));
+    }
+
+    #[test]
+    fn test_handle_child_exit_closes_pane_and_cleans_mapping() {
+        let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
+        let (_stdout_r, stdout_w) = pipe().unwrap();
+        let mut session = Session::new(event_loop.handle(), stdout_w, 120, 40, String::new());
+
+        let (_r1, w1) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+        session.add_pane(101, w1, Viewport::new(0, 1, 120, 39)).unwrap();
+
+        let (_r2, w2) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+        session.split_active_pane(102, SplitAxis::Vertical, w2).unwrap();
+
+        assert_eq!(session.tabs[0].panes.len(), 2);
+        let pane2_id = session.tabs[0].active_pane_id;
+
+        // Simulate child process exit via handle_child_exit
+        session.handle_child_exit(pane2_id);
+
+        // Pane 2 should be cleanly closed and removed from both panes and pid_to_pane
+        assert_eq!(session.tabs[0].panes.len(), 1);
+        assert!(!session.pid_to_pane.contains_key(&102));
+        assert_eq!(session.tabs[0].panes.values().next().unwrap().viewport.width, 120);
     }
 }
