@@ -290,3 +290,6 @@ Comprehensive research notes, codebase analyses, and architectural blueprints fo
     - Interactive restoration via Choose-Tree (`Ctrl+B w` / `smux unhide-pane <ID>`): dedicated `── Stashed Panes [N] ──` section displaying process name, dimensions, and parked duration; restores as an automatic split or new tab.
     - Centralized, modular theme engine (`src/theme.rs`) replacing hardcoded RGBA values with presets (`light`, `tokyo-night`, `catppuccin`, `gruvbox`, `nord`, `ansi`).
     - Native Foot terminal integration: auto-detects `initial-color-theme=light` from `~/.config/foot/foot.ini`, respects `~/.config/smux/smux.toml`, and eliminates black-on-dark selection contrast bugs.
+
+55. **[Comprehensive Mathematical, Layout, and Memory Calculations](file:///home/zerosign/Repositories/devtool/console/docs/55_comprehensive_mathematical_and_layout_calculations.md)**
+    - An exhaustive technical taxonomy and mathematical reference of all calculations across smux: Memory alignment (64B L1 line & 4KB page bounds), BSP tree recursive geometric subdivision, directional Manhattan focus metrics, 2D VTE circular pointer arithmetic, 64-bit SWAR bit-twiddling, kinetic motion pacing physics, and centered UI layout formulas.
