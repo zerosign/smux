@@ -293,3 +293,6 @@ Comprehensive research notes, codebase analyses, and architectural blueprints fo
 
 55. **[Comprehensive Mathematical, Layout, and Memory Calculations](file:///home/zerosign/Repositories/devtool/console/docs/55_comprehensive_mathematical_and_layout_calculations.md)**
     - An exhaustive technical taxonomy and mathematical reference of all calculations across smux: Memory alignment (64B L1 line & 4KB page bounds), BSP tree recursive geometric subdivision, directional Manhattan focus metrics, 2D VTE circular pointer arithmetic, 64-bit SWAR bit-twiddling, kinetic motion pacing physics, and centered UI layout formulas.
+
+56. **[Comprehensive Algorithms and Data Structures Reference](file:///home/zerosign/Repositories/devtool/console/docs/56_comprehensive_algorithms_and_data_structures.md)**
+    - An exhaustive technical guide to all fundamental data structures, memory layouts, invariants, and algorithms in smux: 16-byte cache-aligned `TerminalCell` packing, double-mapped virtual circular memory ring, flat-array `BspArena` tree pruning, hardware CTZ damage bit-skipping, differential SIMD double-buffer diffing with jump cost threshold, and dual-layer `pidfd` lifecycle management.
