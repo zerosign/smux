@@ -99,7 +99,6 @@ impl TmuxKeybindingEngine {
         table.bind('>', Action::ResizePaneRight);
         table.bind('+', Action::ResizePaneDown);
         table.bind('z', Action::ToggleZoom);
-        table.bind(',', Action::RenameTab);
 
         // Tabs & Tree
         table.bind('c', Action::NewTab);
@@ -108,8 +107,9 @@ impl TmuxKeybindingEngine {
         table.bind('p', Action::PrevTab);
         table.bind('w', Action::ChooseTree);
         table.bind('W', Action::ChooseTree);
-        table.bind('r', Action::Redraw);
-        table.bind('R', Action::Redraw);
+        table.bind('r', Action::RenameTab);
+        table.bind('R', Action::RenameTab);
+        table.bind(',', Action::RenameTab);
 
         // Stash Pane into background pool
         table.bind('s', Action::StashPane);
@@ -190,6 +190,14 @@ mod tests {
         // Choose Tree (Ctrl+B w)
         assert_eq!(engine.process_byte(0x02), None);
         assert_eq!(engine.process_byte(b'w'), Some(InputEvent::Execute(Action::ChooseTree)));
+
+        // Rename Tab (Ctrl+B r / R / ,)
+        assert_eq!(engine.process_byte(0x02), None);
+        assert_eq!(engine.process_byte(b'r'), Some(InputEvent::Execute(Action::RenameTab)));
+        assert_eq!(engine.process_byte(0x02), None);
+        assert_eq!(engine.process_byte(b'R'), Some(InputEvent::Execute(Action::RenameTab)));
+        assert_eq!(engine.process_byte(0x02), None);
+        assert_eq!(engine.process_byte(b','), Some(InputEvent::Execute(Action::RenameTab)));
 
         // Force close pane (Ctrl+B x); graceful close moved to Ctrl+B X
         assert_eq!(engine.process_byte(0x02), None);

@@ -2015,6 +2015,15 @@ impl Session {
                     Err(e) => format!(r#"{{"status":"error","message":"{}"}}"#, e),
                 }
             }
+            "rename-tab" => {
+                if parts.len() < 2 {
+                    return r#"{"status":"error","message":"missing new title"}"#.to_string();
+                }
+                let new_title = parts[1..].join(" ");
+                self.tabs[self.active_tab_idx].title = new_title.clone();
+                self.needs_render = true;
+                format!(r#"{{"status":"ok","title":"{}"}}"#, new_title)
+            }
             "select-tab" => {
                 if parts.len() < 2 {
                     return r#"{"status":"error","message":"missing tab_id"}"#.to_string();
@@ -3883,6 +3892,10 @@ mod tests {
 
         let resp = session.dispatch_control_command("set-theme nonexistent");
         assert!(resp.contains("\"status\":\"error\""));
+
+        let resp_rename = session.dispatch_control_command("rename-tab my-custom-tab");
+        assert!(resp_rename.contains("\"status\":\"ok\""));
+        assert_eq!(session.tabs[session.active_tab_idx].title, "my-custom-tab");
     }
 
     #[test]

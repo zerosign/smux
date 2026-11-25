@@ -132,6 +132,7 @@ COMMANDS:
     list-tree               List hierarchical tree of tabs and panes as JSON
     list-tabs               List all tabs
     new-tab [TITLE]         Create a new tab
+    rename-tab <TITLE>      Rename active tab
     select-tab <ID>         Switch to tab by ID
     close-tab [ID]          Close tab
     list-panes [-a]         List panes (use -a to list across all tabs)
@@ -149,6 +150,7 @@ COMMANDS:
 KEYBINDINGS:
     Ctrl+B w / W            Open interactive choose-tree window, pane & stash selector
     Ctrl+B s / S            Stash active pane into background (restore via Ctrl+B w)
+    Ctrl+B r / R / ,        Rename active tab (inline prompt)
     Ctrl+B Space            Toggle active split between Horizontal and Vertical
     Ctrl+B {{ / }}          Swap active pane with sibling pane
     Ctrl+B %                Split pane vertically
