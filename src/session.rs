@@ -1741,11 +1741,6 @@ impl Session {
             *cell = TerminalCell::new(' ', 0xFFFFFFFF, self.theme.tab_bar_bg);
         }
 
-        // Draw session index on far left: "0"
-        if self.screen_cols > 0 {
-            front_bar[0] = TerminalCell::new('0', self.theme.tab_session_idx, self.theme.tab_bar_bg);
-        }
-
         // Draw search prompt if active in copy mode
         let search_prompt = active_tab
             .panes
