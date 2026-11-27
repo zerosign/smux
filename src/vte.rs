@@ -896,6 +896,19 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                     }
                 }
             }
+            52 => {
+                // OSC 52: Clipboard Manipulation (\x1b]52;c;<base64>\x1b\ or query \x1b]52;c;?\x1b\)
+                if let Ok(s) = std::str::from_utf8(payload) {
+                    if let Some((target, data)) = s.split_once(';') {
+                        if data == "?" {
+                            // Query clipboard: reply with empty response if no clipboard
+                            // to avoid hanging Neovim ':registers' (matches Foot commit c0d2c3e9)
+                            let response = format!("\x1b]52;{};\x1b\\", target);
+                            self.write_pty_response(response.as_bytes());
+                        }
+                    }
+                }
+            }
             0 | 2 => {
                 if let Ok(title) = std::str::from_utf8(payload) {
                     self.grid.title = title.to_string();
@@ -2183,5 +2196,32 @@ mod tests {
         // 2. Emit OSC 7 with file:///path
         parser.advance(&mut dispatcher, b"\x1b]7;file:///var/log\x07");
         assert_eq!(dispatcher.grid.cwd, Some(std::path::PathBuf::from("/var/log")));
+    }
+
+    #[test]
+    fn test_vte_osc_52_query_response() {
+        let (pipe_r, pipe_w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+        let pipe_w_fd = pipe_w.as_raw_fd();
+
+        let mut grid = PaneGrid::new(40, 20, pipe_w_fd);
+        let mut scrollback = Buffer::new(100, 40).unwrap();
+        let mut viewport = Viewport::new(0, 0, 40, 20);
+        let mut status = PaneRecordStore::new();
+
+        let mut parser = SmuxParser::new();
+        let mut dispatcher = VteDispatcher {
+            grid: &mut grid,
+            scrollback: &mut scrollback,
+            viewport: &mut viewport,
+            status_store: &mut status,
+        };
+
+        // Query clipboard via OSC 52 (\x1b]52;c;?\x1b\)
+        parser.advance(&mut dispatcher, b"\x1b]52;c;?\x1b\\");
+
+        let mut buf = [0u8; 64];
+        let n = rustix::io::read(&pipe_r, &mut buf).unwrap();
+        // Must send empty response to avoid hanging Neovim ':registers' (Foot #2493)
+        assert_eq!(&buf[..n], b"\x1b]52;c;\x1b\\");
     }
 }
