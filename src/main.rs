@@ -144,7 +144,7 @@ COMMANDS:
     hide-pane [ID]          Hide/stash pane to background (process continues running)
     unhide-pane <ID>        Restore hidden pane to active split or tab
     list-stashed            List all hidden/stashed panes as JSON
-    set-theme <THEME>       Set active UI theme (light, tokyo-night, catppuccin, gruvbox, nord, ansi)
+    set-theme <THEME>       Set active UI theme (oled, nord, tokyo-night, catppuccin, gruvbox, light, ansi)
     send-keys <KEYS>        Send raw keys to active pane
 
 KEYBINDINGS:

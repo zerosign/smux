@@ -45,25 +45,60 @@ impl Default for Theme {
 impl Theme {
     /// Loads theme from $SMUX_THEME env var or ~/.config/smux/smux.toml, falling back to tokyo-night.
     pub fn from_env_or_default() -> Self {
-        if let Ok(env_theme) = std::env::var("SMUX_THEME") {
-            if let Some(t) = Self::from_name(&env_theme) {
-                return t;
+        let mut theme = if let Ok(env_theme) = std::env::var("SMUX_THEME") {
+            Self::from_name(&env_theme).unwrap_or_else(Self::tokyo_night)
+        } else if let Some(cfg_theme) = Self::read_config_theme() {
+            Self::from_name(&cfg_theme).unwrap_or_else(Self::tokyo_night)
+        } else if Self::detect_foot_light_mode() {
+            Self::light()
+        } else {
+            Self::tokyo_night()
+        };
+
+        // Check if user requested OLED black menu (e.g. oled_menu = true or menu_bg = "oled")
+        if Self::read_config_oled_menu() {
+            theme.overlay_bg = color::rgb(0, 0, 0);
+            theme.overlay_inner_bg = color::rgb(0, 0, 0);
+            theme.overlay_border = color::rgb(0x44, 0x44, 0x55);
+        }
+
+        theme
+    }
+
+    fn read_config_oled_menu() -> bool {
+        let home = match std::env::var("HOME") {
+            Ok(h) => h,
+            Err(_) => return false,
+        };
+        let candidates = [
+            PathBuf::from(&home).join(".config/smux/smux.toml"),
+            PathBuf::from(&home).join(".config/smux/config.toml"),
+        ];
+
+        for path in &candidates {
+            if let Ok(content) = std::fs::read_to_string(path) {
+                for line in content.lines() {
+                    let trimmed = line.trim();
+                    if trimmed.starts_with("oled_menu") || trimmed.starts_with("oled") {
+                        if let Some((_, val)) = trimmed.split_once('=') {
+                            let v = val.trim().trim_matches('"').trim_matches('\'').trim();
+                            if v == "true" || v == "1" || v == "oled" || v == "black" {
+                                return true;
+                            }
+                        }
+                    }
+                    if trimmed.starts_with("menu_bg") || trimmed.starts_with("menu_color") {
+                        if let Some((_, val)) = trimmed.split_once('=') {
+                            let v = val.trim().trim_matches('"').trim_matches('\'').trim();
+                            if v == "oled" || v == "black" || v == "#000000" {
+                                return true;
+                            }
+                        }
+                    }
+                }
             }
         }
-
-        // Try reading ~/.config/smux/smux.toml or ~/.config/smux/config.toml
-        if let Some(cfg_theme) = Self::read_config_theme() {
-            if let Some(t) = Self::from_name(&cfg_theme) {
-                return t;
-            }
-        }
-
-        // Auto-detect light mode from foot.ini if running under foot terminal
-        if Self::detect_foot_light_mode() {
-            return Self::light();
-        }
-
-        Self::tokyo_night()
+        false
     }
 
     fn detect_foot_light_mode() -> bool {
@@ -274,8 +309,36 @@ impl Theme {
         }
     }
 
+    /// True OLED Black Palette (#000000 background for choose-tree modal, tab bar, and borders)
+    pub fn oled_black() -> Self {
+        Self {
+            name: "oled-black",
+            border_active: color::rgb(0xc0, 0xca, 0xf5),
+            border_inactive: color::rgb(0x22, 0x22, 0x22),
+            tab_bar_bg: color::DEFAULT_BG,
+            tab_active_fg: color::rgb(255, 255, 255),
+            tab_inactive_fg: color::rgb(0x66, 0x66, 0x66),
+            tab_bullet: color::rgb(0x9e, 0xce, 0x6a),
+            tab_session_idx: color::rgb(0x66, 0x66, 0x66),
+            overlay_border: color::rgb(0x7a, 0xa2, 0xf7),
+            overlay_bg: color::rgb(0, 0, 0),                   // True OLED Black #000000
+            overlay_inner_bg: color::rgb(0, 0, 0),             // True OLED Black #000000
+            overlay_selected_bg: color::rgb(0x28, 0x34, 0x57), // Selection contrast blue
+            overlay_title: color::rgb(0x7d, 0xcf, 0xff),
+            overlay_shortcuts: color::rgb(0xa9, 0xb1, 0xd6),
+            overlay_detail: color::rgb(0x7a, 0x88, 0xcf),
+            overlay_detail_selected: color::rgb(0xbb, 0x9a, 0xf7),
+            overlay_active_badge: color::rgb(0x9e, 0xce, 0x6a),
+            overlay_stashed_badge: color::rgb(0xe0, 0xaf, 0x68),
+            overlay_more_indicator: color::rgb(0xe0, 0xaf, 0x68),
+            selection_bg: color::rgb(0x28, 0x34, 0x57),
+            selection_fg: color::rgb(255, 255, 255),
+        }
+    }
+
     pub fn from_name(name: &str) -> Option<Self> {
         match name.to_lowercase().as_str() {
+            "oled" | "oled-black" | "black-oled" | "black" => Some(Self::oled_black()),
             "light" | "white" | "github-light" => Some(Self::light()),
             "tokyo-night" | "tokyonight" => Some(Self::tokyo_night()),
             "catppuccin" | "catppuccin-mocha" => Some(Self::catppuccin_mocha()),
