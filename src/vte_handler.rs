@@ -1442,6 +1442,26 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                 self.grid.insert_mode = false;
                 self.grid.update_fast_ascii_flag();
             }
+            // DECRQM — Request Mode (DEC Private Mode: \x1b[? Ps $ p)
+            // Used by Neovim 0.10+ to probe Synchronized Output (Mode 2026),
+            // Bracketed Paste (2004), and Focus Reporting (1004).
+            b'p' if intermediates.first() == Some(&b'$') => {
+                if is_private {
+                    let mode = params.get(0, 0);
+                    let is_known = matches!(
+                        mode,
+                        1 | 7 | 25 | 1000 | 1002 | 1003 | 1004 | 1006 | 1047 | 1049 | 2004 | 2026
+                    );
+                    let state = if is_known {
+                        if self.dec_mode_value(mode) { 1 } else { 2 } // 1 = set, 2 = reset
+                    } else {
+                        0 // not recognized
+                    };
+                    let response = format!("\x1b[?{};{}$y", mode, state);
+                    self.write_pty_response(response.as_bytes());
+                    log::trace!("Replied to DECRQM query for mode {} -> state {}", mode, state);
+                }
+            }
             _ => {}
         }
         self.sync_cursor();
@@ -1534,6 +1554,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::fd::AsRawFd;
     use crate::parser::SmuxParser;
 
     #[test]
@@ -2041,5 +2062,36 @@ mod tests {
         // 5. Colon 256-color FG: 38:5:idx
         parser.advance(&mut dispatcher, b"\x1b[38:5:196m");
         assert_eq!(dispatcher.grid.pen.fg, crate::pen::color::indexed256(196));
+    }
+
+    #[test]
+    fn test_vte_decrqm_mode_query() {
+        let (pipe_r, pipe_w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+        let pipe_w_fd = pipe_w.as_raw_fd();
+
+        let mut grid = PaneGrid::new(40, 20, pipe_w_fd);
+        let mut scrollback = Buffer::new(100, 40).unwrap();
+        let mut viewport = Viewport::new(0, 0, 40, 20);
+        let mut status = PaneRecordStore::new();
+
+        let mut parser = SmuxParser::new();
+        let mut dispatcher = VteDispatcher {
+            grid: &mut grid,
+            scrollback: &mut scrollback,
+            viewport: &mut viewport,
+            status_store: &mut status,
+        };
+
+        // Query Mode 2026 (Synchronized Output) via DECRQM (\x1b[?2026$p)
+        parser.advance(&mut dispatcher, b"\x1b[?2026$p");
+
+        let mut buf = [0u8; 64];
+        let n = rustix::io::read(&pipe_r, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"\x1b[?2026;2$y"); // 2 = reset (supported)
+
+        // Now enable Mode 2026 (\x1b[?2026h) and query again
+        parser.advance(&mut dispatcher, b"\x1b[?2026h\x1b[?2026$p");
+        let n = rustix::io::read(&pipe_r, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"\x1b[?2026;1$y"); // 1 = set (active)
     }
 }
