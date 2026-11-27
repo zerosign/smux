@@ -14,7 +14,7 @@ pub mod copy_mode;
 pub mod osc_7501;
 pub mod keybindings;
 pub mod mouse;
-pub mod vte_handler;
+pub mod vte;
 pub mod pty;
 pub mod session;
 pub mod choose_tree;

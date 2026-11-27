@@ -19,7 +19,7 @@ use crate::ring::Buffer;
 use crate::simd::diff_and_render_rows;
 use crate::sink::{FrameBuffer, FrameScope, HostStdout};
 use crate::tabbar::{TabBar, TabBarAction, TabBarPosition};
-use crate::vte_handler::{PaneGrid, VteDispatcher};
+use crate::vte::{PaneGrid, VteDispatcher};
 use crate::render_policy::RenderGovernor;
 use crate::theme::Theme;
 
