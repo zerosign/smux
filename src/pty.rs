@@ -42,9 +42,16 @@ pub fn spawn_login_shell(
     sock_path: &str,
     pane_id: u32,
     tab_id: u32,
+    cwd: Option<&std::path::Path>,
 ) -> io::Result<u32> {
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
     let mut cmd = std::process::Command::new(&shell);
+
+    if let Some(dir) = cwd {
+        if dir.is_dir() {
+            cmd.current_dir(dir);
+        }
+    }
 
     // Pass slave FD to child stdio (automatically dup'd & non-stdio FDs closed)
     cmd.stdin(slave.try_clone()?);

@@ -115,6 +115,7 @@ pub struct PaneGrid {
     pub mouse_reporting: bool,
     pub alternate_screen: bool,
     pub title: String,
+    pub cwd: Option<std::path::PathBuf>,
     pub pty_master_fd: i32,
     pub g0_charset: Charset,
     pub g1_charset: Charset,
@@ -153,6 +154,7 @@ impl PaneGrid {
             mouse_reporting: false,
             alternate_screen: false,
             title: String::new(),
+            cwd: None,
             pty_master_fd,
             g0_charset: Charset::Ascii,
             g1_charset: Charset::Ascii,
@@ -327,6 +329,7 @@ impl PaneGrid {
         self.bracketed_paste = false;
         self.focus_reporting = false;
         self.insert_mode = false;
+        self.cwd = None;
         self.xtsaved_dec.clear();
         self.update_fast_ascii_flag();
         self.clear_all_wide();
@@ -885,6 +888,14 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                     self.status_store.apply(cmd);
                 }
             }
+            7 => {
+                // OSC 7: Current Working Directory (\x1b]7;file://hostname/path\x1b\)
+                if let Ok(uri) = std::str::from_utf8(payload) {
+                    if let Some(path) = parse_osc_7_path(uri) {
+                        self.grid.cwd = Some(path);
+                    }
+                }
+            }
             0 | 2 => {
                 if let Ok(title) = std::str::from_utf8(payload) {
                     self.grid.title = title.to_string();
@@ -898,8 +909,20 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             }
             11 => {
                 if payload == b"?" {
-                    let response = b"\x1b]11;rgb:0000/0000/0000\x1b\\";
-                    self.write_pty_response(response);
+                    let (r, g, b) = match self.grid.pen.bg {
+                        c if (c & 0xFF_00_00_00) == crate::pen::color::TAG_RGB => {
+                            let r = ((c >> 16) & 0xFF) as u8;
+                            let g = ((c >> 8) & 0xFF) as u8;
+                            let b = (c & 0xFF) as u8;
+                            (r, g, b)
+                        }
+                        _ => (0, 0, 0),
+                    };
+                    let response = format!(
+                        "\x1b]11;rgb:{:02x}{:02x}/{:02x}{:02x}/{:02x}{:02x}\x1b\\",
+                        r, r, g, g, b, b
+                    );
+                    self.write_pty_response(response.as_bytes());
                 }
             }
             _ => {}
@@ -1450,7 +1473,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                     let mode = params.get(0, 0);
                     let is_known = matches!(
                         mode,
-                        1 | 7 | 25 | 1000 | 1002 | 1003 | 1004 | 1006 | 1047 | 1049 | 2004 | 2026
+                        1 | 7 | 25 | 1000 | 1002 | 1003 | 1004 | 1006 | 1047 | 1049 | 2004 | 2026 | 2031
                     );
                     let state = if is_known {
                         if self.dec_mode_value(mode) { 1 } else { 2 } // 1 = set, 2 = reset
@@ -1549,6 +1572,49 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
         }
         self.sync_cursor();
     }
+}
+
+pub fn parse_osc_7_path(uri: &str) -> Option<std::path::PathBuf> {
+    let stripped = uri.strip_prefix("file://")?;
+    // Strip optional hostname: e.g. file://localhost/home/user or file:///home/user
+    let path_str = if let Some(idx) = stripped.find('/') {
+        &stripped[idx..]
+    } else {
+        stripped
+    };
+
+    let decoded = url_decode(path_str);
+    let p = std::path::PathBuf::from(decoded);
+    if p.is_absolute() {
+        Some(p)
+    } else {
+        None
+    }
+}
+
+fn url_decode(s: &str) -> String {
+    let mut result = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '%' {
+            let h1 = chars.next();
+            let h2 = chars.next();
+            if let (Some(c1), Some(c2)) = (h1, h2) {
+                let hex = format!("{}{}", c1, c2);
+                if let Ok(byte) = u8::from_str_radix(&hex, 16) {
+                    result.push(byte as char);
+                    continue;
+                } else {
+                    result.push('%');
+                    result.push(c1);
+                    result.push(c2);
+                    continue;
+                }
+            }
+        }
+        result.push(ch);
+    }
+    result
 }
 
 #[cfg(test)]
@@ -2093,5 +2159,29 @@ mod tests {
         parser.advance(&mut dispatcher, b"\x1b[?2026h\x1b[?2026$p");
         let n = rustix::io::read(&pipe_r, &mut buf).unwrap();
         assert_eq!(&buf[..n], b"\x1b[?2026;1$y"); // 1 = set (active)
+    }
+
+    #[test]
+    fn test_vte_osc_7_cwd_parsing() {
+        let mut grid = PaneGrid::new(40, 20, -1);
+        let mut scrollback = Buffer::new(100, 40).unwrap();
+        let mut viewport = Viewport::new(0, 0, 40, 20);
+        let mut status = PaneRecordStore::new();
+
+        let mut parser = SmuxParser::new();
+        let mut dispatcher = VteDispatcher {
+            grid: &mut grid,
+            scrollback: &mut scrollback,
+            viewport: &mut viewport,
+            status_store: &mut status,
+        };
+
+        // 1. Emit OSC 7 with hostname and URL-encoded spaces: file://myhost/home/user/my%20project
+        parser.advance(&mut dispatcher, b"\x1b]7;file://myhost/home/user/my%20project\x1b\\");
+        assert_eq!(dispatcher.grid.cwd, Some(std::path::PathBuf::from("/home/user/my project")));
+
+        // 2. Emit OSC 7 with file:///path
+        parser.advance(&mut dispatcher, b"\x1b]7;file:///var/log\x07");
+        assert_eq!(dispatcher.grid.cwd, Some(std::path::PathBuf::from("/var/log")));
     }
 }

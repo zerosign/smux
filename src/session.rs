@@ -383,7 +383,14 @@ impl Session {
             let pane_id = self.next_pane_id;
             self.next_pane_id += 1;
 
-            let child_pid = crate::pty::spawn_login_shell(pty_pair.slave, &self.sock_path, pane_id, new_tab_id)?;
+            let cwd = self.active_pane_cwd();
+            let child_pid = crate::pty::spawn_login_shell(
+                pty_pair.slave,
+                &self.sock_path,
+                pane_id,
+                new_tab_id,
+                cwd.as_deref(),
+            )?;
             let viewport = Viewport::new(0, base_y, cols, rows);
             let rect = Rect::new(0, base_y, cols, rows);
             let raw_fd = pty_pair.master.as_raw_fd();
@@ -470,7 +477,10 @@ impl Session {
 
     pub fn switch_to_tab(&mut self, idx: usize) {
         if idx < self.tabs.len() {
+            let prev_pane = self.tabs.get(self.active_tab_idx).map(|t| t.active_pane_id).unwrap_or(0);
             self.active_tab_idx = idx;
+            let next_pane = self.tabs.get(self.active_tab_idx).map(|t| t.active_pane_id).unwrap_or(0);
+            self.update_pane_focus(prev_pane, next_pane);
             self.invalidate_all_panes();
             log::debug!("Switched to tab idx {} (id {})", idx, self.tabs[idx].id);
         }
@@ -556,6 +566,63 @@ impl Session {
             (pane.viewport.width, pane.viewport.height)
         } else {
             (self.screen_cols, self.screen_rows.saturating_sub(1))
+        }
+    }
+
+    /// Resolve the current working directory of the active pane.
+    /// Prioritizes OSC 7 reported path, falling back to Linux procfs (/proc/<pid>/cwd).
+    pub fn active_pane_cwd(&self) -> Option<std::path::PathBuf> {
+        let active_tab = self.tabs.get(self.active_tab_idx)?;
+        let pane = active_tab.panes.get(&active_tab.active_pane_id)?;
+
+        // Priority 1: OSC 7 reported working directory
+        if let Some(ref cwd) = pane.grid.cwd {
+            if cwd.is_dir() {
+                return Some(cwd.clone());
+            }
+        }
+
+        // Priority 2: Fallback to reading /proc/<child_pid>/cwd via kernel procfs
+        if pane.child_pid > 0 {
+            if let Ok(link) = std::fs::read_link(format!("/proc/{}/cwd", pane.child_pid)) {
+                if link.is_dir() {
+                    return Some(link);
+                }
+            }
+        }
+
+        None
+    }
+
+    /// Emits FocusOut (\x1b[O) to previous pane and FocusIn (\x1b[I) to newly focused pane
+    /// if DEC Mode 1004 (Focus Reporting) was requested by child applications (e.g. Neovim, fish).
+    pub fn update_pane_focus(&mut self, prev_pane_id: u32, next_pane_id: u32) {
+        if prev_pane_id == next_pane_id {
+            return;
+        }
+
+        // 1. Emit FocusOut (\x1b[O) to previous pane
+        if prev_pane_id > 0 {
+            if let Some(tab_idx) = self.locate_pane(prev_pane_id) {
+                if let Some(pane) = self.tabs[tab_idx].panes.get(&prev_pane_id) {
+                    if pane.grid.focus_reporting {
+                        let _ = rustix::io::write(&pane.pty_master, b"\x1b[O");
+                        log::trace!("Emitted FocusOut (\\x1b[O) to pane #{}", prev_pane_id);
+                    }
+                }
+            }
+        }
+
+        // 2. Emit FocusIn (\x1b[I) to newly focused pane
+        if next_pane_id > 0 {
+            if let Some(tab_idx) = self.locate_pane(next_pane_id) {
+                if let Some(pane) = self.tabs[tab_idx].panes.get(&next_pane_id) {
+                    if pane.grid.focus_reporting {
+                        let _ = rustix::io::write(&pane.pty_master, b"\x1b[I");
+                        log::trace!("Emitted FocusIn (\\x1b[I) to pane #{}", next_pane_id);
+                    }
+                }
+            }
         }
     }
 
@@ -871,8 +938,10 @@ impl Session {
         }
 
         if let Some(id) = best_id {
+            let prev_id = active_tab.active_pane_id;
             active_tab.zoomed_pane = None;
             active_tab.active_pane_id = id;
+            self.update_pane_focus(prev_id, id);
             self.invalidate_all_panes();
             self.needs_render = true;
         }
@@ -913,6 +982,7 @@ impl Session {
             .remove_pane(pane_id)
             .or_else(|| tab.panes.keys().next().copied())
             .unwrap_or(0);
+        let next_active = tab.active_pane_id;
 
         tab.apply_layout_and_notify_children();
 
@@ -935,6 +1005,8 @@ impl Session {
             self.should_exit = true;
             log::info!("All tabs empty, exiting smux");
         }
+
+        self.update_pane_focus(pane_id, next_active);
     }
 
     pub fn close_pane_and_check_exit(&mut self, pane_id: u32) {
@@ -1425,11 +1497,13 @@ impl Session {
             }
             ChooseTreeTarget::Pane { tab_idx, pane_id } => {
                 if tab_idx < self.tabs.len() {
+                    let prev_id = self.tabs.get(self.active_tab_idx).map(|t| t.active_pane_id).unwrap_or(0);
                     self.active_tab_idx = tab_idx;
                     let tab = &mut self.tabs[self.active_tab_idx];
                     if tab.panes.contains_key(&pane_id) {
                         tab.active_pane_id = pane_id;
                     }
+                    self.update_pane_focus(prev_id, pane_id);
                 }
             }
             ChooseTreeTarget::StashedPane { pane_id } => {
@@ -1598,7 +1672,18 @@ impl Session {
 
         if let MouseEventKind::Press(MouseButton::Left) = event.kind {
             if active_tab.active_pane_id != pane_id {
+                let prev_id = active_tab.active_pane_id;
                 active_tab.active_pane_id = pane_id;
+                if let Some(prev) = active_tab.panes.get(&prev_id) {
+                    if prev.grid.focus_reporting {
+                        let _ = rustix::io::write(&prev.pty_master, b"\x1b[O");
+                    }
+                }
+                if let Some(next) = active_tab.panes.get(&pane_id) {
+                    if next.grid.focus_reporting {
+                        let _ = rustix::io::write(&next.pty_master, b"\x1b[I");
+                    }
+                }
                 self.needs_render = true;
             }
         }
@@ -2144,9 +2229,10 @@ impl Session {
                     SplitAxis::Vertical => ((active_w.saturating_sub(1) / 2).max(1), active_h),
                     SplitAxis::Horizontal => (active_w, (active_h.saturating_sub(1) / 2).max(1)),
                 };
+                let cwd = self.active_pane_cwd();
                 match crate::pty::open_nonblocking_pty(split_w, split_h) {
                     Ok(pair) => {
-                        let child_pid = match crate::pty::spawn_login_shell(pair.slave, &self.sock_path, new_pane_id, tab_id) {
+                        let child_pid = match crate::pty::spawn_login_shell(pair.slave, &self.sock_path, new_pane_id, tab_id, cwd.as_deref()) {
                             Ok(pid) => pid,
                             Err(e) => return format!(r#"{{"status":"error","message":"{}"}}"#, e),
                         };
@@ -3971,5 +4057,55 @@ mod tests {
         assert_eq!(session.tabs[0].panes.len(), 1);
         assert!(!session.pid_to_pane.contains_key(&102));
         assert_eq!(session.tabs[0].panes.values().next().unwrap().viewport.width, 120);
+    }
+
+    #[test]
+    fn test_focus_reporting_emits_focus_in_and_out() {
+        let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
+        let (_stdout_r, stdout_w) = pipe().unwrap();
+        let mut session = Session::new(event_loop.handle(), stdout_w, 120, 40, String::new());
+
+        let (r1, w1) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+        let p1 = session.add_pane(101, w1, Viewport::new(0, 1, 60, 39)).unwrap();
+
+        let (r2, w2) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+        let p2 = session.split_active_pane(102, SplitAxis::Vertical, w2).unwrap();
+
+        // Enable Mode 1004 (Focus Reporting) on both panes
+        session.tabs[0].panes.get_mut(&p1).unwrap().grid.focus_reporting = true;
+        session.tabs[0].panes.get_mut(&p2).unwrap().grid.focus_reporting = true;
+
+        // Drain any initial bytes from pipes
+        let mut buf = [0u8; 64];
+        let _ = rustix::io::read(&r1, &mut buf);
+        let _ = rustix::io::read(&r2, &mut buf);
+
+        // Switch focus from p2 back to p1
+        session.update_pane_focus(p2, p1);
+
+        // p2 must have received FocusOut (\x1b[O)
+        let n = rustix::io::read(&r2, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"\x1b[O");
+
+        // p1 must have received FocusIn (\x1b[I)
+        let n = rustix::io::read(&r1, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"\x1b[I");
+    }
+
+    #[test]
+    fn test_active_pane_cwd_resolution() {
+        let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
+        let (_stdout_r, stdout_w) = pipe().unwrap();
+        let mut session = Session::new(event_loop.handle(), stdout_w, 120, 40, String::new());
+
+        let (_r1, w1) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+        let p1 = session.add_pane(101, w1, Viewport::new(0, 1, 120, 39)).unwrap();
+
+        // Initially no cwd
+        assert_eq!(session.active_pane_cwd(), None);
+
+        // Simulate shell emitting OSC 7 for /tmp
+        session.tabs[0].panes.get_mut(&p1).unwrap().grid.cwd = Some(std::path::PathBuf::from("/tmp"));
+        assert_eq!(session.active_pane_cwd(), Some(std::path::PathBuf::from("/tmp")));
     }
 }

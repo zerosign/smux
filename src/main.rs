@@ -224,7 +224,7 @@ fn main() -> io::Result<()> {
 
     // Initial Login Shell
     let pty_pair = open_nonblocking_pty(cols, rows.saturating_sub(1))?;
-    let child_pid = spawn_login_shell(pty_pair.slave, &sock_path.to_string_lossy(), 1, 1)?;
+    let child_pid = spawn_login_shell(pty_pair.slave, &sock_path.to_string_lossy(), 1, 1, None)?;
     let base_y = if session.tab_bar.position == TabBarPosition::Top { 1 } else { 0 };
     let viewport = Viewport::new(0, base_y, cols, rows.saturating_sub(1));
     session.add_pane(child_pid, pty_pair.master, viewport)?;
@@ -623,6 +623,7 @@ fn main() -> io::Result<()> {
                                     let (active_w, active_h) = session.active_pane_size();
                                     let split_w = (active_w.saturating_sub(1) / 2).max(1);
                                     let split_h = active_h;
+                                    let cwd = session.active_pane_cwd();
                                     if let Ok(pair) = open_nonblocking_pty(split_w, split_h) {
                                         let active_tab = &session.tabs[session.active_tab_idx];
                                         let new_id = session.next_pane_id;
@@ -631,6 +632,7 @@ fn main() -> io::Result<()> {
                                             &sock_path.to_string_lossy(),
                                             new_id,
                                             active_tab.id,
+                                            cwd.as_deref(),
                                         )?;
                                         let _ = session.split_active_pane(child_pid, SplitAxis::Vertical, pair.master);
                                     }
@@ -639,6 +641,7 @@ fn main() -> io::Result<()> {
                                     let (active_w, active_h) = session.active_pane_size();
                                     let split_w = active_w;
                                     let split_h = (active_h.saturating_sub(1) / 2).max(1);
+                                    let cwd = session.active_pane_cwd();
                                     if let Ok(pair) = open_nonblocking_pty(split_w, split_h) {
                                         let active_tab = &session.tabs[session.active_tab_idx];
                                         let new_id = session.next_pane_id;
@@ -647,6 +650,7 @@ fn main() -> io::Result<()> {
                                             &sock_path.to_string_lossy(),
                                             new_id,
                                             active_tab.id,
+                                            cwd.as_deref(),
                                         )?;
                                         let _ = session.split_active_pane(child_pid, SplitAxis::Horizontal, pair.master);
                                     }
@@ -686,16 +690,28 @@ fn main() -> io::Result<()> {
                                     session.switch_to_tab(idx as usize);
                                 }
                                 Action::FocusNextPane => {
-                                    let active_tab = &mut session.tabs[session.active_tab_idx];
-                                    if active_tab.panes.len() > 1 {
-                                        let mut pane_ids: Vec<u32> = active_tab.panes.keys().copied().collect();
-                                        pane_ids.sort();
-                                        if let Some(pos) = pane_ids.iter().position(|&id| id == active_tab.active_pane_id) {
-                                            let next_pos = (pos + 1) % pane_ids.len();
-                                            active_tab.active_pane_id = pane_ids[next_pos];
-                                            session.needs_render = true;
-                                            log::debug!("Switched active pane focus to {}", active_tab.active_pane_id);
+                                    let focus_change = {
+                                        let active_tab = &mut session.tabs[session.active_tab_idx];
+                                        if active_tab.panes.len() > 1 {
+                                            let mut pane_ids: Vec<u32> = active_tab.panes.keys().copied().collect();
+                                            pane_ids.sort();
+                                            if let Some(pos) = pane_ids.iter().position(|&id| id == active_tab.active_pane_id) {
+                                                let prev_id = active_tab.active_pane_id;
+                                                let next_pos = (pos + 1) % pane_ids.len();
+                                                let next_id = pane_ids[next_pos];
+                                                active_tab.active_pane_id = next_id;
+                                                Some((prev_id, next_id))
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
                                         }
+                                    };
+                                    if let Some((prev_id, next_id)) = focus_change {
+                                        session.update_pane_focus(prev_id, next_id);
+                                        session.needs_render = true;
+                                        log::debug!("Switched active pane focus to {}", next_id);
                                     }
                                 }
                                 Action::FocusPaneLeft => {
