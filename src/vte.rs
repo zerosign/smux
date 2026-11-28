@@ -127,6 +127,7 @@ pub struct PaneGrid {
     pub bracketed_paste: bool,
     pub focus_reporting: bool,
     pub insert_mode: bool,
+    pub origin_mode: bool,
     pub saved_primary: Option<SavedPrimaryGrid>,
     pub saved_cursor_pos: (usize, usize),
     pub saved_pen: Pen,
@@ -166,6 +167,7 @@ impl PaneGrid {
             bracketed_paste: false,
             focus_reporting: false,
             insert_mode: false,
+            origin_mode: false,
             saved_primary: None,
             saved_cursor_pos: (0, 0),
             saved_pen: Pen::DEFAULT,
@@ -341,6 +343,7 @@ impl PaneGrid {
         self.bracketed_paste = false;
         self.focus_reporting = false;
         self.insert_mode = false;
+        self.origin_mode = false;
         self.cwd = None;
         self.xtsaved_dec.clear();
         self.update_fast_ascii_flag();
@@ -462,6 +465,29 @@ impl PaneGrid {
     }
 }
 
+fn decode_hex_bytes(hex: &[u8]) -> Option<Vec<u8>> {
+    if hex.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    for pair in hex.chunks_exact(2) {
+        let hi = (pair[0] as char).to_digit(16)?;
+        let lo = (pair[1] as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Some(out)
+}
+
+fn encode_hex_bytes(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    out
+}
+
 fn parse_sgr_color(params: &CsiParams, start_idx: usize) -> Option<(u32, usize)> {
     if start_idx + 1 >= params.len() {
         return None;
@@ -529,6 +555,7 @@ impl<'a> VteDispatcher<'a> {
     pub fn dec_mode_value(&self, mode: u16) -> bool {
         match mode {
             1 => self.grid.cursor_key_mode,
+            6 => self.grid.origin_mode,
             7 => self.grid.auto_wrap,
             25 => self.grid.cursor_style.visible,
             1000 | 1002 | 1003 | 1006 => self.grid.mouse_reporting,
@@ -543,6 +570,11 @@ impl<'a> VteDispatcher<'a> {
     pub fn set_dec_mode(&mut self, mode: u16, enable: bool) {
         match mode {
             1 => self.grid.cursor_key_mode = enable,
+            6 => {
+                self.grid.origin_mode = enable;
+                self.grid.cursor_col = 0;
+                self.grid.cursor_row = if enable { self.grid.scroll_top } else { 0 };
+            }
             7 => self.grid.auto_wrap = enable,
             25 => self.grid.cursor_style.visible = enable,
             1000 | 1002 | 1003 | 1006 => self.grid.mouse_reporting = enable,
@@ -928,7 +960,33 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
         }
     }
 
-    fn dcs_dispatch(&mut self, _params: &CsiParams, _intermediates: &[u8], _action: u8, _payload: &[u8]) {}
+    fn dcs_dispatch(&mut self, _params: &CsiParams, intermediates: &[u8], action: u8, payload: &[u8]) {
+        // XTGETTCAP: DCS + q <hex-cap>[;<hex-cap>...] ST
+        if intermediates == b"+" && action == b'q' {
+            for hex_cap in payload.split(|&b| b == b';') {
+                if hex_cap.is_empty() {
+                    continue;
+                }
+                let cap_bytes = match decode_hex_bytes(hex_cap) {
+                    Some(b) => b,
+                    None => continue,
+                };
+                let hex_key = std::str::from_utf8(hex_cap).unwrap_or("");
+                let val: Option<&[u8]> = match cap_bytes.as_slice() {
+                    b"TN" | b"name" => Some(b"smux"),
+                    b"RGB" => Some(b"8/8/8"),
+                    b"Tc" | b"Sync" => Some(b""),
+                    _ => None,
+                };
+                let resp = match val {
+                    Some(v) if v.is_empty() => format!("\x1bP1+r{}\x1b\\", hex_key),
+                    Some(v) => format!("\x1bP1+r{}={}\x1b\\", hex_key, encode_hex_bytes(v)),
+                    None => format!("\x1bP0+r{}\x1b\\", hex_key),
+                };
+                self.write_pty_response(resp.as_bytes());
+            }
+        }
+    }
 
     fn csi_dispatch(
         &mut self,
@@ -943,7 +1001,11 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             b'H' | b'f' => {
                 let row = params.get(0, 1) as usize;
                 let col = params.get(1, 1) as usize;
-                self.grid.cursor_row = (row.saturating_sub(1)).min(self.grid.height.saturating_sub(1));
+                self.grid.cursor_row = if self.grid.origin_mode {
+                    (self.grid.scroll_top + row.saturating_sub(1)).min(self.grid.scroll_bottom)
+                } else {
+                    (row.saturating_sub(1)).min(self.grid.height.saturating_sub(1))
+                };
                 self.grid.cursor_col = (col.saturating_sub(1)).min(self.grid.width.saturating_sub(1));
                 self.viewport.cursor_col = self.grid.cursor_col as u16;
                 self.viewport.cursor_row = self.grid.cursor_row as u16;
@@ -969,7 +1031,8 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             // Cursor Back (CUB)
             b'D' => {
                 let n = params.get(0, 1) as usize;
-                self.grid.cursor_col = self.grid.cursor_col.saturating_sub(n.max(1));
+                let clamped = self.grid.cursor_col.min(self.grid.width.saturating_sub(1));
+                self.grid.cursor_col = clamped.saturating_sub(n.max(1));
                 self.viewport.cursor_col = self.grid.cursor_col as u16;
             }
             // Cursor Next Line (CNL)
@@ -1050,10 +1113,11 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             b'K' => {
                 let mode = params.get(0, 0);
                 let row_start = self.grid.row_start(self.grid.cursor_row);
+                let cur_col = self.grid.cursor_col.min(self.grid.width.saturating_sub(1));
                 let empty = self.grid.erase_cell();
                 match mode {
                     0 => {
-                        let start = row_start + self.grid.cursor_col;
+                        let start = row_start + cur_col;
                         let end = row_start + self.grid.width;
                         if start < end && end <= self.grid.cells.len() {
                             for c in &mut self.grid.cells[start..end] {
@@ -1063,7 +1127,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                     }
                     1 => {
                         let start = row_start;
-                        let end = (row_start + self.grid.cursor_col + 1).min(row_start + self.grid.width);
+                        let end = (row_start + cur_col + 1).min(row_start + self.grid.width);
                         for c in &mut self.grid.cells[start..end] {
                             *c = empty;
                         }
@@ -1091,7 +1155,11 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             // Line Position Absolute (VPA)
             b'd' => {
                 let row = params.get(0, 1) as usize;
-                self.grid.cursor_row = row.saturating_sub(1).min(self.grid.height.saturating_sub(1));
+                self.grid.cursor_row = if self.grid.origin_mode {
+                    (self.grid.scroll_top + row.saturating_sub(1)).min(self.grid.scroll_bottom)
+                } else {
+                    row.saturating_sub(1).min(self.grid.height.saturating_sub(1))
+                };
                 self.viewport.cursor_row = self.grid.cursor_row as u16;
             }
             // Set Scrolling Region (DECSTBM)
@@ -1314,10 +1382,11 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                     self.write_pty_response(response);
                     log::trace!("Replied to DSR 5n status query from PTY fd {}", self.grid.pty_master_fd);
                 } else if code == 6 {
+                    let col = self.grid.cursor_col.min(self.grid.width.saturating_sub(1)) + 1;
                     let response = if is_private {
-                        format!("\x1b[?{};{}R", self.grid.cursor_row + 1, self.grid.cursor_col + 1)
+                        format!("\x1b[?{};{}R", self.grid.cursor_row + 1, col)
                     } else {
-                        format!("\x1b[{};{}R", self.grid.cursor_row + 1, self.grid.cursor_col + 1)
+                        format!("\x1b[{};{}R", self.grid.cursor_row + 1, col)
                     };
                     self.write_pty_response(response.as_bytes());
                     log::trace!("Replied to CPR query from PTY fd {}: {}", self.grid.pty_master_fd, response);
@@ -1451,6 +1520,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                 self.grid.bracketed_paste = false;
                 self.grid.focus_reporting = false;
                 self.grid.insert_mode = false;
+                self.grid.origin_mode = false;
                 self.grid.update_fast_ascii_flag();
             }
             // DECRQM — Request Mode (DEC Private Mode: \x1b[? Ps $ p)
@@ -1461,7 +1531,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                     let mode = params.get(0, 0);
                     let is_known = matches!(
                         mode,
-                        1 | 7 | 25 | 1000 | 1002 | 1003 | 1004 | 1006 | 1047 | 1049 | 2004 | 2026 | 2031
+                        1 | 6 | 7 | 25 | 1000 | 1002 | 1003 | 1004 | 1006 | 1047 | 1049 | 2004 | 2026 | 2031
                     );
                     let state = if is_known {
                         if self.dec_mode_value(mode) { 1 } else { 2 } // 1 = set, 2 = reset
@@ -2198,5 +2268,64 @@ mod tests {
         let n = rustix::io::read(&pipe_r, &mut buf).unwrap();
         // Must send empty response to avoid hanging Neovim ':registers' (Foot #2493)
         assert_eq!(&buf[..n], b"\x1b]52;c;\x1b\\");
+    }
+
+    #[test]
+    fn test_vte_xtgettcap_dcs_query() {
+        let (pipe_r, pipe_w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+        let mut grid = PaneGrid::new(40, 20, pipe_w.as_raw_fd());
+        let mut scrollback = Buffer::new(100, 40).unwrap();
+        let mut viewport = Viewport::new(0, 0, 40, 20);
+        let mut status = PaneRecordStore::new();
+
+        let mut parser = SmuxParser::new();
+        let mut dispatcher = VteDispatcher {
+            grid: &mut grid,
+            scrollback: &mut scrollback,
+            viewport: &mut viewport,
+            status_store: &mut status,
+        };
+
+        // Query RGB (524742), Tc (5463), and unknown "foo" (666f6f)
+        parser.advance(&mut dispatcher, b"\x1bP+q524742;5463;666f6f\x1b\\");
+
+        let mut buf = [0u8; 256];
+        let n = rustix::io::read(&pipe_r, &mut buf).unwrap();
+        let out = std::str::from_utf8(&buf[..n]).unwrap();
+        assert!(out.contains("\x1bP1+r524742=382f382f38\x1b\\"), "got {:?}", out);
+        assert!(out.contains("\x1bP1+r5463\x1b\\"), "got {:?}", out);
+        assert!(out.contains("\x1bP0+r666f6f\x1b\\"), "got {:?}", out);
+    }
+
+    #[test]
+    fn test_vte_decom_origin_mode_and_right_margin_cpr() {
+        let (pipe_r, pipe_w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+        let mut grid = PaneGrid::new(5, 10, pipe_w.as_raw_fd());
+        let mut scrollback = Buffer::new(100, 5).unwrap();
+        let mut viewport = Viewport::new(0, 0, 5, 10);
+        let mut status = PaneRecordStore::new();
+
+        let mut parser = SmuxParser::new();
+        let mut dispatcher = VteDispatcher {
+            grid: &mut grid,
+            scrollback: &mut scrollback,
+            viewport: &mut viewport,
+            status_store: &mut status,
+        };
+
+        // DECSTBM rows 3..=7 (1-based: 3;7) + DECOM (?6h) + CUP 1;1H
+        parser.advance(&mut dispatcher, b"\x1b[3;7r\x1b[?6h\x1b[1;1H");
+        assert_eq!(dispatcher.grid.cursor_row, 2);
+        assert_eq!(dispatcher.grid.cursor_col, 0);
+
+        // CUP 99;1H must clamp to scroll_bottom (6)
+        parser.advance(&mut dispatcher, b"\x1b[99;1H");
+        assert_eq!(dispatcher.grid.cursor_row, 6);
+
+        // Reset DECOM (?6l) and write 5 chars filling 5-col width, then query CPR
+        parser.advance(&mut dispatcher, b"\x1b[?6l\x1b[1;1HABCDE\x1b[6n");
+        let mut buf = [0u8; 64];
+        let n = rustix::io::read(&pipe_r, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"\x1b[1;5R");
     }
 }
