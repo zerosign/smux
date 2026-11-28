@@ -2,7 +2,7 @@ use std::simd::prelude::SimdUint;
 
 use crate::parser::{CsiParams, TerminalHandler};
 
-use crate::cell::TerminalCell;
+use crate::cell::{FLAG_GRAPHEME, FLAG_HYPERLINK, FLAG_UL_COLOR, FLAG_WIDE_SPACER, TerminalCell};
 use crate::compositor::Viewport;
 use crate::cursor::CursorStyle;
 use crate::osc_7501::{parse_osc_7501, PaneRecordStore};
@@ -156,6 +156,11 @@ pub struct PaneGrid {
     pub modify_other_keys: u8,
     pub pointer_shape: Option<String>,
     pub pending_pointer_shape: Option<String>,
+    pub pending_sixels: Vec<Vec<u8>>,
+    pub grapheme_clustering: bool,
+    pub grapheme_pool: Vec<String>,
+    pub last_cell_pos: Option<(usize, usize)>,
+    pub pending_zwj: bool,
 }
 
 impl PaneGrid {
@@ -212,6 +217,48 @@ impl PaneGrid {
             modify_other_keys: 0,
             pointer_shape: None,
             pending_pointer_shape: None,
+            pending_sixels: Vec::new(),
+            grapheme_clustering: false,
+            grapheme_pool: Vec::new(),
+            last_cell_pos: None,
+            pending_zwj: false,
+        }
+    }
+
+    #[inline(always)]
+    pub fn sync_pen_flags(&mut self) {
+        self.pen.update_template();
+        let mut flags = 0u8;
+        if self.ul_color != 0 {
+            flags |= FLAG_UL_COLOR;
+        }
+        if self.active_hyperlink.is_some() {
+            flags |= FLAG_HYPERLINK;
+        }
+        self.pen.ascii_template.flags = flags;
+    }
+
+    #[inline(always)]
+    pub fn clear_row_extras(&mut self, phys_r: usize) {
+        if !self.ul_colors.is_empty() {
+            self.ul_colors.retain(|&(r, _), _| r != phys_r);
+        }
+        if !self.hyperlink_cells.is_empty() {
+            self.hyperlink_cells.retain(|&(r, _), _| r != phys_r);
+        }
+    }
+
+    #[inline(always)]
+    pub fn record_cell_extras(&mut self, phys_r: usize, col: usize) {
+        if self.ul_color != 0 {
+            self.ul_colors.insert((phys_r, col), self.ul_color);
+        } else if !self.ul_colors.is_empty() {
+            self.ul_colors.remove(&(phys_r, col));
+        }
+        if let Some(id) = self.active_hyperlink {
+            self.hyperlink_cells.insert((phys_r, col), id);
+        } else if !self.hyperlink_cells.is_empty() {
+            self.hyperlink_cells.remove(&(phys_r, col));
         }
     }
 
@@ -402,6 +449,11 @@ impl PaneGrid {
         self.modify_other_keys = 0;
         self.pointer_shape = None;
         self.pending_pointer_shape = None;
+        self.pending_sixels.clear();
+        self.grapheme_clustering = false;
+        self.grapheme_pool.clear();
+        self.last_cell_pos = None;
+        self.pending_zwj = false;
         self.update_fast_ascii_flag();
         self.clear_all_wide();
         viewport.damage.mark_all(self.height);
@@ -445,6 +497,8 @@ impl PaneGrid {
         self.row_map[top..=bottom].rotate_left(n);
         let empty = self.erase_cell();
         for r in (bottom + 1 - n)..=bottom {
+            let phys_r = self.row_map[r];
+            self.clear_row_extras(phys_r);
             self.row_cells_mut(r).fill(empty);
         }
         if self.has_wide_chars {
@@ -473,6 +527,8 @@ impl PaneGrid {
         self.row_map[top..=bottom].rotate_left(n);
         let empty = self.erase_cell();
         for r in (bottom + 1 - n)..=bottom {
+            let phys_r = self.row_map[r];
+            self.clear_row_extras(phys_r);
             self.row_cells_mut(r).fill(empty);
         }
         if self.has_wide_chars {
@@ -501,6 +557,8 @@ impl PaneGrid {
         self.row_map[top..=bottom].rotate_right(n);
         let empty = self.erase_cell();
         for r in top..(top + n) {
+            let phys_r = self.row_map[r];
+            self.clear_row_extras(phys_r);
             self.row_cells_mut(r).fill(empty);
         }
         if self.has_wide_chars {
@@ -620,6 +678,7 @@ impl<'a> VteDispatcher<'a> {
             2026 => self.grid.sync_output,
             2031 => self.grid.color_scheme_reporting,
             2048 => self.grid.in_band_resize,
+            2027 => self.grid.grapheme_clustering,
             1049 | 1047 | 47 => self.grid.alternate_screen,
             _ => false,
         }
@@ -639,6 +698,7 @@ impl<'a> VteDispatcher<'a> {
             1004 => self.grid.focus_reporting = enable,
             2004 => self.grid.bracketed_paste = enable,
             2026 => self.grid.sync_output = enable,
+            2027 => self.grid.grapheme_clustering = enable,
             2031 => self.grid.color_scheme_reporting = enable,
             2048 => {
                 self.grid.in_band_resize = enable;
@@ -803,8 +863,23 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                 }
 
                 self.viewport.damage.mark_row(cur_row);
+                if (self.grid.pen.ascii_template.flags & (FLAG_UL_COLOR | FLAG_HYPERLINK)) != 0 {
+                    let phys_r = self.grid.row_map[cur_row];
+                    let base_col = self.grid.cursor_col;
+                    for offset in 0..to_write {
+                        self.grid.record_cell_extras(phys_r, base_col + offset);
+                    }
+                } else if !self.grid.ul_colors.is_empty() || !self.grid.hyperlink_cells.is_empty() {
+                    let phys_r = self.grid.row_map[cur_row];
+                    let base_col = self.grid.cursor_col;
+                    for offset in 0..to_write {
+                        self.grid.record_cell_extras(phys_r, base_col + offset);
+                    }
+                }
                 self.grid.cursor_col += to_write;
                 self.grid.last_graphic_char = Some(chunk[to_write - 1] as char);
+                self.grid.last_cell_pos = Some((self.grid.row_map[cur_row], self.grid.cursor_col.saturating_sub(1)));
+                self.grid.pending_zwj = false;
                 self.viewport.cursor_col = self.grid.cursor_col as u16;
                 self.viewport.cursor_row = cur_row as u16;
             }
@@ -852,9 +927,39 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
         self.grid.last_graphic_char = Some(c);
 
         let char_w = fast_char_width(c);
-        if char_w == 0 {
+        let is_extender = c == '\u{200D}'
+            || matches!(c, '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}' | '\u{1F3FB}'..='\u{1F3FF}')
+            || char_w == 0;
+        if self.grid.grapheme_clustering && (is_extender || self.grid.pending_zwj) {
+            if let Some((phys_r, col)) = self.grid.last_cell_pos {
+                let idx = phys_r * self.grid.width + col;
+                if idx < self.grid.cells.len() {
+                    let existing = &mut self.grid.cells[idx];
+                    if (existing.flags & FLAG_GRAPHEME) != 0 {
+                        if let Some(s) = self.grid.grapheme_pool.get_mut(existing.codepoint as usize) {
+                            s.push(c);
+                        }
+                    } else if let Some(base_ch) = char::from_u32(existing.codepoint) {
+                        let mut cluster = String::with_capacity(8);
+                        cluster.push(base_ch);
+                        cluster.push(c);
+                        let pool_id = self.grid.grapheme_pool.len() as u32;
+                        self.grid.grapheme_pool.push(cluster);
+                        existing.codepoint = pool_id;
+                        existing.flags |= FLAG_GRAPHEME;
+                    }
+                    self.grid.pending_zwj = c == '\u{200D}';
+                    self.viewport.damage.mark_row(self.grid.cursor_row.min(self.grid.height.saturating_sub(1)));
+                    return;
+                }
+            }
+            if char_w == 0 {
+                return;
+            }
+        } else if char_w == 0 {
             return;
         }
+        self.grid.pending_zwj = false;
 
         if self.grid.cursor_row >= self.grid.height {
             self.grid.cursor_row = self.grid.height.saturating_sub(1);
@@ -888,7 +993,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
         if idx < self.grid.cells.len() {
             // If the cell being overwritten was a wide char spacer (flags == 1),
             // clear the preceding primary cell so it doesn't leave an orphaned wide char.
-            if self.grid.cells[idx].flags == 1 && self.grid.cursor_col > 0 {
+            if self.grid.cells[idx].flags == FLAG_WIDE_SPACER && self.grid.cursor_col > 0 {
                 self.grid.cells[idx - 1] = TerminalCell::default();
             }
 
@@ -896,8 +1001,12 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
 
             let mut cell = TerminalCell::new(c, self.grid.pen.fg, self.grid.pen.bg);
             cell.attr = self.grid.pen.attr;
+            cell.flags = self.grid.pen.ascii_template.flags;
             cell.width = char_w as u8;
             self.grid.cells[idx] = cell;
+            let phys_r = self.grid.row_map[self.grid.cursor_row];
+            self.grid.record_cell_extras(phys_r, self.grid.cursor_col);
+            self.grid.last_cell_pos = Some((phys_r, self.grid.cursor_col));
 
             if char_w == 2 {
                 self.grid.mark_row_wide(self.grid.cursor_row);
@@ -989,6 +1098,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                             self.grid.hyperlinks.push(uri.to_string());
                             self.grid.active_hyperlink = Some(idx);
                         }
+                        self.grid.sync_pen_flags();
                     }
                 }
             }
@@ -1123,7 +1233,25 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
         }
     }
 
-    fn dcs_dispatch(&mut self, _params: &CsiParams, intermediates: &[u8], action: u8, payload: &[u8]) {
+    fn dcs_dispatch(&mut self, params: &CsiParams, intermediates: &[u8], action: u8, payload: &[u8]) {
+        // Sixel Graphics: DCS P1 ; P2 ; P3 q <sixel_data> ST
+        if intermediates.is_empty() && action == b'q' {
+            if self.grid.pending_sixels.len() < 16 {
+                let mut seq = Vec::with_capacity(payload.len() + 24);
+                seq.extend_from_slice(b"\x1bP");
+                for idx in 0..params.len() {
+                    if idx > 0 {
+                        seq.push(b';');
+                    }
+                    seq.extend_from_slice(params.values[idx].to_string().as_bytes());
+                }
+                seq.push(b'q');
+                seq.extend_from_slice(payload);
+                seq.extend_from_slice(b"\x1b\\");
+                self.grid.pending_sixels.push(seq);
+            }
+            return;
+        }
         // XTGETTCAP: DCS + q <hex-cap>[;<hex-cap>...] ST
         if intermediates == b"+" && action == b'q' {
             for hex_cap in payload.split(|&b| b == b';') {
@@ -1553,6 +1681,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                     self.grid.pen = Pen::DEFAULT;
                 }
                 self.grid.pen.update_template();
+                self.grid.sync_pen_flags();
             }
             // Repeat Preceding Graphic Character (REP: \x1b[Ps b)
             b'b' => {
@@ -1759,6 +1888,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                 self.grid.origin_mode = false;
                 self.grid.in_band_resize = false;
                 self.grid.color_scheme_reporting = false;
+                self.grid.grapheme_clustering = false;
                 self.grid.modify_other_keys = 0;
                 self.grid.update_fast_ascii_flag();
             }
@@ -1770,7 +1900,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                     let mode = params.get(0, 0);
                     let is_known = matches!(
                         mode,
-                        1 | 6 | 7 | 25 | 1000 | 1002 | 1003 | 1004 | 1006 | 1047 | 1049 | 2004 | 2026 | 2031 | 2048
+                        1 | 6 | 7 | 25 | 1000 | 1002 | 1003 | 1004 | 1006 | 1047 | 1049 | 2004 | 2026 | 2027 | 2031 | 2048
                     );
                     let state = if is_known {
                         if self.dec_mode_value(mode) { 1 } else { 2 } // 1 = set, 2 = reset
@@ -2689,5 +2819,34 @@ mod tests {
         assert_eq!(dispatcher.grid.pending_pointer_shape.as_deref(), Some("pointer"));
         assert_eq!(dispatcher.grid.modify_other_keys, 2);
         assert_eq!(dispatcher.grid.pen, Pen::DEFAULT);
+    }
+
+    #[test]
+    fn test_vte_sixel_dcs_and_mode_2027_grapheme_clustering() {
+        let mut grid = PaneGrid::new(40, 10, -1);
+        let mut scrollback = Buffer::new(100, 40).unwrap();
+        let mut viewport = Viewport::new(0, 0, 40, 10);
+        let mut status = PaneRecordStore::new();
+
+        let mut parser = SmuxParser::new();
+        let mut dispatcher = VteDispatcher {
+            grid: &mut grid,
+            scrollback: &mut scrollback,
+            viewport: &mut viewport,
+            status_store: &mut status,
+        };
+
+        // Sixel DCS
+        parser.advance(&mut dispatcher, b"\x1bP0;1q\"1;1;10;10#0~-\x1b\\");
+        assert_eq!(dispatcher.grid.pending_sixels.len(), 1);
+        assert!(dispatcher.grid.pending_sixels[0].starts_with(b"\x1bP0;1q"));
+
+        // Mode 2027 grapheme clustering: ZWJ family/coder emoji stays in 1 cell
+        parser.advance(&mut dispatcher, "\x1b[?2027h👨\u{200D}💻".as_bytes());
+        assert!(dispatcher.grid.grapheme_clustering);
+        let c = dispatcher.grid.cell(0, 0);
+        assert_ne!(c.flags & FLAG_GRAPHEME, 0);
+        assert_eq!(dispatcher.grid.grapheme_pool[c.codepoint as usize], "👨\u{200D}💻");
+        assert_eq!(dispatcher.grid.cursor_col, 2); // Wide emoji = 2 cols, NOT 4
     }
 }

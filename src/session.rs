@@ -16,7 +16,7 @@ use crate::mouse::{virtualize_mouse_for_pane, MouseButton, MouseEvent, MouseEven
 use crate::osc_7501::PaneRecordStore;
 use crate::pen::Pen;
 use crate::ring::Buffer;
-use crate::simd::diff_and_render_rows;
+use crate::simd::{RenderExtras, diff_and_render_rows_with_extras};
 use crate::sink::{FrameBuffer, FrameScope, HostStdout};
 use crate::tabbar::{TabBar, TabBarAction, TabBarPosition};
 use crate::vte::{PaneGrid, VteDispatcher};
@@ -2021,18 +2021,80 @@ impl Session {
         }
 
         // 3. Differential scan and escape sequence emission
+        let active_tab = &self.tabs[self.active_tab_idx];
+        let is_single_pane = active_tab.panes.len() == 1 || active_tab.zoomed_pane.is_some();
+        let has_extras = active_tab.panes.values().any(|p| {
+            !p.grid.ul_colors.is_empty()
+                || !p.grid.hyperlink_cells.is_empty()
+                || !p.grid.grapheme_pool.is_empty()
+        });
+
+        let mut screen_ul: HashMap<(usize, usize), u32> = HashMap::new();
+        let mut screen_links: HashMap<(usize, usize), &str> = HashMap::new();
+        let active_graphemes: &[String] = active_tab
+            .panes
+            .get(&active_tab.active_pane_id)
+            .map_or(&[], |p| p.grid.grapheme_pool.as_slice());
+
+        if has_extras {
+            for (&pane_id, pane) in &active_tab.panes {
+                if let Some(z_id) = active_tab.zoomed_pane {
+                    if pane_id != z_id {
+                        continue;
+                    }
+                }
+                if pane.viewport.scroll_offset != 0 {
+                    continue;
+                }
+                let (ix, iy) = pane.content_origin(is_single_pane);
+                let (iw, ih) = pane.content_size(is_single_pane);
+                let (inner_x, inner_y, inner_w, inner_h) = (ix as usize, iy as usize, iw as usize, ih as usize);
+                for (&(phys_r, c), &ul) in &pane.grid.ul_colors {
+                    if c < inner_w {
+                        if let Some(vis_r) = pane.grid.row_map.iter().position(|&pr| pr == phys_r) {
+                            if vis_r < inner_h {
+                                screen_ul.insert((inner_y + vis_r, inner_x + c), ul);
+                            }
+                        }
+                    }
+                }
+                for (&(phys_r, c), &link_id) in &pane.grid.hyperlink_cells {
+                    if c < inner_w {
+                        if let Some(vis_r) = pane.grid.row_map.iter().position(|&pr| pr == phys_r) {
+                            if vis_r < inner_h {
+                                if let Some(url) = pane.grid.hyperlinks.get(link_id as usize) {
+                                    screen_links.insert((inner_y + vis_r, inner_x + c), url.as_str());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let extras_ref = if has_extras {
+            Some(RenderExtras {
+                ul_colors: &screen_ul,
+                links: &screen_links,
+                graphemes: active_graphemes,
+            })
+        } else {
+            None
+        };
+
         let mut scope = FrameScope::begin(
             &mut self.frame_buffer,
             &mut self.physical_cursor,
             &mut self.pen,
         );
 
-        diff_and_render_rows(
+        diff_and_render_rows_with_extras(
             &self.compositor.front,
             &mut self.compositor.back,
             &self.compositor.damage,
             self.screen_cols as usize,
             &mut scope,
+            extras_ref.as_ref(),
         );
 
         let (cursor_col, cursor_row, cursor_style) = if self.choose_tree.is_some() {
@@ -2086,6 +2148,16 @@ impl Session {
             if let Some(shape) = pane.grid.pending_pointer_shape.take() {
                 let seq = format!("\x1b]22;{}\x1b\\", shape);
                 self.frame_buffer.write_str(&seq);
+            }
+            if !pane.grid.pending_sixels.is_empty() {
+                let (base_x, base_y) = pane.content_origin(is_single_pane);
+                let (cw, ch) = pane.content_size(is_single_pane);
+                let sx = base_x + (pane.grid.cursor_col as u16).min(cw.saturating_sub(1));
+                let sy = base_y + (pane.grid.cursor_row as u16).min(ch.saturating_sub(1));
+                for sixel in pane.grid.pending_sixels.drain(..) {
+                    self.frame_buffer.write_cursor_move(sy + 1, sx + 1);
+                    self.frame_buffer.extend_from_slice(&sixel);
+                }
             }
         }
 

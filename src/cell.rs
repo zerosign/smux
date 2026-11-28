@@ -1,5 +1,10 @@
 use bytemuck::{Pod, Zeroable};
 
+pub const FLAG_WIDE_SPACER: u8 = 1;
+pub const FLAG_UL_COLOR: u8 = 2;
+pub const FLAG_HYPERLINK: u8 = 4;
+pub const FLAG_GRAPHEME: u8 = 8;
+
 /// 16-byte cache-aligned TerminalCell.
 /// Exactly 4 cells fit into a single 64-byte L1 CPU cache line.
 #[repr(C, align(16))]
