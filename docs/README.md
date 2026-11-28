@@ -296,3 +296,6 @@ Comprehensive research notes, codebase analyses, and architectural blueprints fo
 
 56. **[Comprehensive Algorithms and Data Structures Reference](file:///home/zerosign/Repositories/devtool/console/docs/56_comprehensive_algorithms_and_data_structures.md)**
     - An exhaustive technical guide to all fundamental data structures, memory layouts, invariants, and algorithms in smux: 16-byte cache-aligned `TerminalCell` packing, double-mapped virtual circular memory ring, flat-array `BspArena` tree pruning, hardware CTZ damage bit-skipping, differential SIMD double-buffer diffing with jump cost threshold, and dual-layer `pidfd` lifecycle management.
+
+57. **[Comprehensive Protocols Reference](file:///home/zerosign/Repositories/devtool/console/smux/docs/57_comprehensive_protocols_reference.md)**
+    - Authoritative specification of all protocols in `smux`: Control Plane Unix socket IPC (including `session`/`terminal_pid`/`tty` metadata and all 19 commands), VTE/ANSI/CSI/DECSET/DECRQM/XTSAVE/ITU-T T.416 escape handling, host terminal integration (OSC 2 window titles, OSC 52 clipboard, DEC 2004 bracketed paste, SGR 1006 mouse), and OSC 7501 structured program status reporting.

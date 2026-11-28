@@ -1,53 +1,29 @@
-//! SIMD / SWAR printable ASCII scanner for terminal stream ingestion.
+//! Explicit `std::simd` printable ASCII scanner for terminal stream ingestion.
 //!
-//! Scans contiguous slices of bytes to find runs of printable 7-bit ASCII characters
-//! (`0x20..=0x7E`). These characters can be blitted directly into the terminal grid
-//! in bulk, bypassing the state machine, branch table, and Unicode decoders.
+//! Scans contiguous byte slices to find runs of printable 7-bit ASCII characters
+//! (`0x20..=0x7E`). Uses runtime-dispatched 256-bit AVX2 (`u8x32`) when supported
+//! by the CPU, 128-bit SSE2 (`u8x16`) as the baseline vector path, and a scalar
+//! loop for the remaining tail bytes.
 
-const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
-const LOW_SEVEN: u64 = 0x7F7F_7F7F_7F7F_7F7F;
-const OFFSET_60: u64 = 0x6060_6060_6060_6060;
-const ONES: u64 = 0x0101_0101_0101_0101;
+use std::simd::cmp::SimdPartialOrd;
+use std::simd::{Simd, u8x16, u8x32};
 
-/// Checks an 8-byte chunk for any byte outside the printable ASCII range `0x20..=0x7E`.
-/// Returns a bitmask where the high bit of each non-ASCII byte is set.
 #[inline(always)]
-fn check_non_ascii_u64(chunk: u64) -> u64 {
-    // 1. Any byte with high bit set (>= 0x80, e.g. UTF-8 multi-byte lead)
-    let has_high = chunk & HIGH_BITS;
-
-    // 2. Any byte < 0x20 (control character, including ESC 0x1b, \n, \r, \t)
-    // For b < 32, (b + 96) < 128, so bit 7 is 0.
-    let below_20 = (!((chunk & LOW_SEVEN).wrapping_add(OFFSET_60))) & HIGH_BITS;
-
-    // 3. Any byte == 0x7F (DEL)
-    let diff = chunk ^ LOW_SEVEN;
-    let is_7f = diff.wrapping_sub(ONES) & !diff & HIGH_BITS;
-
-    has_high | below_20 | is_7f
-}
-
-/// Scans a byte slice and returns the length of the leading contiguous run
-/// of printable ASCII characters (`0x20..=0x7E`).
-#[inline(always)]
-pub fn scan_ascii_run(bytes: &[u8]) -> usize {
-    let mut i = 0;
+fn scan_ascii_run_16(bytes: &[u8], mut i: usize) -> usize {
     let len = bytes.len();
+    let min_ascii = u8x16::splat(0x20);
+    let max_ascii = u8x16::splat(0x7E);
 
-    // Fast SWAR 8-byte word processing
-    while i + 8 <= len {
-        // Read 8 bytes natively in little-endian
-        let chunk = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
-        let mask = check_non_ascii_u64(chunk);
+    while i + 16 <= len {
+        let chunk = Simd::<u8, 16>::from_slice(&bytes[i..i + 16]);
+        let invalid = chunk.simd_lt(min_ascii) | chunk.simd_gt(max_ascii);
+        let mask = invalid.to_bitmask();
         if mask != 0 {
-            // First non-ASCII byte index in little-endian word:
-            let offset = (mask.trailing_zeros() / 8) as usize;
-            return i + offset;
+            return i + mask.trailing_zeros() as usize;
         }
-        i += 8;
+        i += 16;
     }
 
-    // Scalar fallback for remaining 0..7 trailing bytes
     while i < len {
         let b = bytes[i];
         if b < 0x20 || b > 0x7E {
@@ -57,6 +33,42 @@ pub fn scan_ascii_run(bytes: &[u8]) -> usize {
     }
 
     i
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn scan_ascii_run_avx2(bytes: &[u8]) -> usize {
+    let mut i = 0;
+    let len = bytes.len();
+    let min_ascii = u8x32::splat(0x20);
+    let max_ascii = u8x32::splat(0x7E);
+
+    while i + 32 <= len {
+        let chunk = Simd::<u8, 32>::from_slice(&bytes[i..i + 32]);
+        let invalid = chunk.simd_lt(min_ascii) | chunk.simd_gt(max_ascii);
+        let mask = invalid.to_bitmask();
+        if mask != 0 {
+            return i + mask.trailing_zeros() as usize;
+        }
+        i += 32;
+    }
+
+    scan_ascii_run_16(bytes, i)
+}
+
+/// Scans a byte slice and returns the length of the leading contiguous run
+/// of printable ASCII characters (`0x20..=0x7E`).
+#[inline(always)]
+pub fn scan_ascii_run(bytes: &[u8]) -> usize {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if bytes.len() >= 32 && std::is_x86_feature_detected!("avx2") {
+            // SAFETY: Guarded by `is_x86_feature_detected!("avx2")`.
+            return unsafe { scan_ascii_run_avx2(bytes) };
+        }
+    }
+
+    scan_ascii_run_16(bytes, 0)
 }
 
 #[cfg(test)]
@@ -98,5 +110,17 @@ mod tests {
     fn test_ascii_scan_boundary_del() {
         let text = b"abc\x7Fdef";
         assert_eq!(scan_ascii_run(text), 3);
+    }
+
+    #[test]
+    fn test_ascii_scan_long_avx2_and_sse2_boundaries() {
+        let mut buf = vec![b'A'; 100];
+        assert_eq!(scan_ascii_run(&buf), 100);
+
+        for pos in [0, 15, 16, 17, 31, 32, 33, 63, 64, 99] {
+            buf.fill(b'A');
+            buf[pos] = 0x1b;
+            assert_eq!(scan_ascii_run(&buf), pos, "failed at pos {}", pos);
+        }
     }
 }

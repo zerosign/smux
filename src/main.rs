@@ -1,3 +1,5 @@
+#![feature(portable_simd)]
+
 pub mod parser;
 pub mod cell;
 pub mod damage;
