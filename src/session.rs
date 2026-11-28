@@ -331,6 +331,8 @@ pub struct Session {
     /// Dirty latch for the tab bar so unchanged frames skip `layout_tabs` & row redraws.
     pub tab_bar_dirty: bool,
     tab_bar_had_overlay: bool,
+    /// Timestamp of the last stdin input, used for hybrid idle `epoll_wait` timeout.
+    pub last_input_at: Option<std::time::Instant>,
 }
 
 impl Session {
@@ -391,6 +393,7 @@ impl Session {
             pty_yielded: false,
             tab_bar_dirty: true,
             tab_bar_had_overlay: false,
+            last_input_at: None,
         }
     }
 

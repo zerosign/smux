@@ -249,7 +249,9 @@ fn main() -> io::Result<()> {
             };
 
             log::trace!("stdin read {} bytes: {:?}", n, &buf[..n]);
-            session.governor.on_stdin(n, session.pasting, std::time::Instant::now());
+            let now = std::time::Instant::now();
+            session.last_input_at = Some(now);
+            session.governor.on_stdin(n, session.pasting, now);
 
             // Bracketed paste framing (DEC 2004) is consumed FIRST: while a paste
             // is in flight its bytes are data — the keybinding engine, prompts,
@@ -872,9 +874,12 @@ fn main() -> io::Result<()> {
 
     // Run Event Loop
     loop {
+        let recently_active = session
+            .last_input_at
+            .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(200));
         let timeout = if session.pty_yielded {
             Some(std::time::Duration::ZERO)
-        } else if session.needs_render {
+        } else if session.needs_render || recently_active {
             Some(std::time::Duration::from_millis(8))
         } else {
             None
