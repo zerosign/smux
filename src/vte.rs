@@ -150,6 +150,12 @@ pub struct PaneGrid {
     pub pending_notifications: Vec<(String, String)>,
     pub kitty_kbd_stack: Vec<u8>,
     pub pending_apc_forwards: Vec<Vec<u8>>,
+    pub in_band_resize: bool,
+    pub color_scheme_reporting: bool,
+    pub is_light_theme: bool,
+    pub modify_other_keys: u8,
+    pub pointer_shape: Option<String>,
+    pub pending_pointer_shape: Option<String>,
 }
 
 impl PaneGrid {
@@ -200,6 +206,12 @@ impl PaneGrid {
             pending_notifications: Vec::new(),
             kitty_kbd_stack: Vec::new(),
             pending_apc_forwards: Vec::new(),
+            in_band_resize: false,
+            color_scheme_reporting: false,
+            is_light_theme: false,
+            modify_other_keys: 0,
+            pointer_shape: None,
+            pending_pointer_shape: None,
         }
     }
 
@@ -318,6 +330,12 @@ impl PaneGrid {
         self.clear_all_wide();
 
         // Also resize saved primary buffer if currently in alternate screen
+        if self.in_band_resize && self.pty_master_fd >= 0 {
+            let seq = format!("\x1b[48;{};{};0;0t", new_h, new_w);
+            let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(self.pty_master_fd) };
+            let _ = rustix::io::write(fd, seq.as_bytes());
+        }
+
         if let Some(ref mut primary) = self.saved_primary {
             let mut new_primary = vec![TerminalCell::default(); new_w * new_h];
             let p_copy_w = primary.width.min(new_w);
@@ -379,6 +397,11 @@ impl PaneGrid {
         self.pending_notifications.clear();
         self.kitty_kbd_stack.clear();
         self.pending_apc_forwards.clear();
+        self.in_band_resize = false;
+        self.color_scheme_reporting = false;
+        self.modify_other_keys = 0;
+        self.pointer_shape = None;
+        self.pending_pointer_shape = None;
         self.update_fast_ascii_flag();
         self.clear_all_wide();
         viewport.damage.mark_all(self.height);
@@ -595,6 +618,8 @@ impl<'a> VteDispatcher<'a> {
             1004 => self.grid.focus_reporting,
             2004 => self.grid.bracketed_paste,
             2026 => self.grid.sync_output,
+            2031 => self.grid.color_scheme_reporting,
+            2048 => self.grid.in_band_resize,
             1049 | 1047 | 47 => self.grid.alternate_screen,
             _ => false,
         }
@@ -614,6 +639,14 @@ impl<'a> VteDispatcher<'a> {
             1004 => self.grid.focus_reporting = enable,
             2004 => self.grid.bracketed_paste = enable,
             2026 => self.grid.sync_output = enable,
+            2031 => self.grid.color_scheme_reporting = enable,
+            2048 => {
+                self.grid.in_band_resize = enable;
+                if enable {
+                    let seq = format!("\x1b[48;{};{};0;0t", self.grid.height, self.grid.width);
+                    self.write_pty_response(seq.as_bytes());
+                }
+            }
             1049 | 1047 | 47 => {
                 if enable {
                     if !self.grid.alternate_screen {
@@ -1023,6 +1056,14 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                     self.grid.title = title.to_string();
                 }
             }
+            22 => {
+                // OSC 22: Pointer shape (Foot / Kitty / Neovim)
+                if let Ok(shape) = std::str::from_utf8(payload) {
+                    let shape_s = shape.to_string();
+                    self.grid.pointer_shape = if shape_s.is_empty() { None } else { Some(shape_s.clone()) };
+                    self.grid.pending_pointer_shape = Some(shape_s);
+                }
+            }
             10 => {
                 if payload == b"?" {
                     let response = b"\x1b]10;rgb:ffff/ffff/ffff\x1b\\";
@@ -1430,6 +1471,12 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                 }
             }
             // SGR (Select Graphic Rendition) - Colors & Attributes
+            b'm' if params.has_prefix_greater => {
+                // xterm modifyOtherKeys: CSI > 4 ; <mode> m
+                if params.get(0, 0) == 4 {
+                    self.grid.modify_other_keys = params.get(1, 0) as u8;
+                }
+            }
             b'm' => {
                 if params.is_empty() {
                     self.grid.pen = Pen::DEFAULT;
@@ -1528,10 +1575,14 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                     log::trace!("Replied to DA1 query from PTY fd {}", self.grid.pty_master_fd);
                 }
             }
-            // Device Status Report (DSR / CPR - \x1b[5n, \x1b[6n)
+            // Device Status Report (DSR / CPR - \x1b[5n, \x1b[6n, \x1b[?996n)
             b'n' => {
                 let code = params.get(0, 0);
-                if code == 5 {
+                if is_private && code == 996 {
+                    let scheme = if self.grid.is_light_theme { 2 } else { 1 };
+                    let response = format!("\x1b[?997;{}n", scheme);
+                    self.write_pty_response(response.as_bytes());
+                } else if code == 5 {
                     let response = b"\x1b[0n";
                     self.write_pty_response(response);
                     log::trace!("Replied to DSR 5n status query from PTY fd {}", self.grid.pty_master_fd);
@@ -1706,6 +1757,9 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                 self.grid.focus_reporting = false;
                 self.grid.insert_mode = false;
                 self.grid.origin_mode = false;
+                self.grid.in_band_resize = false;
+                self.grid.color_scheme_reporting = false;
+                self.grid.modify_other_keys = 0;
                 self.grid.update_fast_ascii_flag();
             }
             // DECRQM — Request Mode (DEC Private Mode: \x1b[? Ps $ p)
@@ -1716,7 +1770,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                     let mode = params.get(0, 0);
                     let is_known = matches!(
                         mode,
-                        1 | 6 | 7 | 25 | 1000 | 1002 | 1003 | 1004 | 1006 | 1047 | 1049 | 2004 | 2026 | 2031
+                        1 | 6 | 7 | 25 | 1000 | 1002 | 1003 | 1004 | 1006 | 1047 | 1049 | 2004 | 2026 | 2031 | 2048
                     );
                     let state = if is_known {
                         if self.dec_mode_value(mode) { 1 } else { 2 } // 1 = set, 2 = reset
@@ -2591,5 +2645,49 @@ mod tests {
         parser.advance(&mut dispatcher, b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\");
         let n3 = rustix::io::read(&pipe_r, &mut buf).unwrap();
         assert_eq!(&buf[..n3], b"\x1b_Gi=31;OK\x1b\\");
+    }
+
+    #[test]
+    fn test_vte_mode_2048_2031_996n_osc22_and_modify_other_keys() {
+        let (pipe_r, pipe_w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+        let mut grid = PaneGrid::new(80, 24, pipe_w.as_raw_fd());
+        let mut scrollback = Buffer::new(100, 80).unwrap();
+        let mut viewport = Viewport::new(0, 0, 80, 24);
+        let mut status = PaneRecordStore::new();
+
+        let mut parser = SmuxParser::new();
+        let mut dispatcher = VteDispatcher {
+            grid: &mut grid,
+            scrollback: &mut scrollback,
+            viewport: &mut viewport,
+            status_store: &mut status,
+        };
+
+        // Mode 2048 enable + resize notification
+        parser.advance(&mut dispatcher, b"\x1b[?2048h");
+        let mut buf = [0u8; 128];
+        let n = rustix::io::read(&pipe_r, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"\x1b[48;24;80;0;0t");
+
+        dispatcher.grid.resize(100, 30);
+        let n2 = rustix::io::read(&pipe_r, &mut buf).unwrap();
+        assert_eq!(&buf[..n2], b"\x1b[48;30;100;0;0t");
+
+        // Color scheme query (dark -> 1, light -> 2)
+        parser.advance(&mut dispatcher, b"\x1b[?996n");
+        let n3 = rustix::io::read(&pipe_r, &mut buf).unwrap();
+        assert_eq!(&buf[..n3], b"\x1b[?997;1n");
+
+        dispatcher.grid.is_light_theme = true;
+        parser.advance(&mut dispatcher, b"\x1b[?996n");
+        let n4 = rustix::io::read(&pipe_r, &mut buf).unwrap();
+        assert_eq!(&buf[..n4], b"\x1b[?997;2n");
+
+        // OSC 22 pointer shape & modifyOtherKeys (must not alter Pen)
+        parser.advance(&mut dispatcher, b"\x1b]22;pointer\x1b\\\x1b[>4;2m");
+        assert_eq!(dispatcher.grid.pointer_shape.as_deref(), Some("pointer"));
+        assert_eq!(dispatcher.grid.pending_pointer_shape.as_deref(), Some("pointer"));
+        assert_eq!(dispatcher.grid.modify_other_keys, 2);
+        assert_eq!(dispatcher.grid.pen, Pen::DEFAULT);
     }
 }

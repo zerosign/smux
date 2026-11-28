@@ -2083,6 +2083,10 @@ impl Session {
                 self.frame_buffer.extend_from_slice(&apc);
                 self.frame_buffer.extend_from_slice(b"\x1b\\");
             }
+            if let Some(shape) = pane.grid.pending_pointer_shape.take() {
+                let seq = format!("\x1b]22;{}\x1b\\", shape);
+                self.frame_buffer.write_str(&seq);
+            }
         }
 
         let _ = self.host_stdout.flush(&self.frame_buffer)?;
@@ -2410,7 +2414,23 @@ impl Session {
             "set-theme" => {
                 let theme_name = parts.get(1).unwrap_or(&"");
                 if let Some(t) = Theme::from_name(theme_name) {
+                    let is_light = t.name == "light";
                     self.theme = t;
+                    let notif = if is_light { b"\x1b[?997;2n" } else { b"\x1b[?997;1n" };
+                    for tab in &mut self.tabs {
+                        for pane in tab.panes.values_mut() {
+                            pane.grid.is_light_theme = is_light;
+                            if pane.grid.color_scheme_reporting {
+                                let _ = rustix::io::write(&pane.pty_master, notif);
+                            }
+                        }
+                    }
+                    for stashed in self.stashed_panes.values_mut() {
+                        stashed.pane.grid.is_light_theme = is_light;
+                        if stashed.pane.grid.color_scheme_reporting {
+                            let _ = rustix::io::write(&stashed.pane.pty_master, notif);
+                        }
+                    }
                     self.invalidate_all_panes();
                     self.needs_render = true;
                     format!(r#"{{"status":"ok","theme":"{}"}}"#, self.theme.name)
