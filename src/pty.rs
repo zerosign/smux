@@ -106,8 +106,8 @@ impl TerminalGuard {
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
-        // Exit alternate screen, disable bracketed paste, restore cursor, disable SGR mouse
-        print!("\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?2004l\x1b[?25h\x1b[0 q\x1b[?1049l");
+        // Exit alternate screen, disable bracketed paste, restore cursor, disable SGR mouse, reset title
+        print!("\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?2004l\x1b[?25h\x1b[0 q\x1b[?1049l\x1b]2;\x07");
         let _ = io::Write::flush(&mut io::stdout());
         let _ = tcsetattr(
             rustix::stdio::stdin(),

@@ -318,6 +318,12 @@ pub struct Session {
     pub stashed_panes: HashMap<u32, StashedPane>,
     /// Active visual theme palette across all smux UI elements.
     pub theme: Theme,
+    /// Process ID of this smux multiplexer instance.
+    pub pid: u32,
+    /// Process ID of the parent terminal emulator (e.g. foot, alacritty).
+    pub terminal_pid: u32,
+    /// Controlling TTY path of the host terminal (e.g. "/dev/pts/0").
+    pub tty: String,
 }
 
 impl Session {
@@ -329,6 +335,13 @@ impl Session {
         sock_path: String,
     ) -> Self {
         let compositor = Compositor::new(cols as usize, rows as usize);
+        let pid = std::process::id();
+        let terminal_pid = rustix::process::getppid()
+            .map(|p| p.as_raw_pid() as u32)
+            .unwrap_or(0);
+        let tty = std::fs::read_link("/proc/self/fd/0")
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|_| "unknown".to_string());
         Self {
             tabs: vec![Tab::new(1, "#1".to_string())],
             active_tab_idx: 0,
@@ -364,6 +377,9 @@ impl Session {
             governor: RenderGovernor::default(),
             stashed_panes: HashMap::new(),
             theme: Theme::default(),
+            pid,
+            terminal_pid,
+            tty,
         }
     }
 
@@ -482,8 +498,25 @@ impl Session {
             let next_pane = self.tabs.get(self.active_tab_idx).map(|t| t.active_pane_id).unwrap_or(0);
             self.update_pane_focus(prev_pane, next_pane);
             self.invalidate_all_panes();
+            self.update_host_window_title();
             log::debug!("Switched to tab idx {} (id {})", idx, self.tabs[idx].id);
         }
+    }
+
+    /// Sets the outer terminal emulator window title via OSC 2.
+    /// Emits `\x1b]2;smux: <title> (<tty>)\x07`, which Wayland and X11 compositors
+    /// (Niri, Sway, Hyprland, River, KWin) display in window switchers (srun).
+    pub fn update_host_window_title(&mut self) {
+        if self.tty == "unknown" || self.tty.is_empty() {
+            return;
+        }
+        let active_tab = &self.tabs[self.active_tab_idx];
+        let title_seq = if active_tab.title.is_empty() {
+            format!("\x1b]2;smux ({})\x07", self.tty)
+        } else {
+            format!("\x1b]2;smux: {} ({})\x07", active_tab.title, self.tty)
+        };
+        let _ = self.host_stdout.flush(&crate::sink::FrameBuffer::from_bytes(title_seq.as_bytes()));
     }
 
     pub fn close_tab(&mut self, idx: usize) -> bool {
@@ -2107,6 +2140,7 @@ impl Session {
                 let new_title = parts[1..].join(" ");
                 self.tabs[self.active_tab_idx].title = new_title.clone();
                 self.needs_render = true;
+                self.update_host_window_title();
                 format!(r#"{{"status":"ok","title":"{}"}}"#, new_title)
             }
             "select-tab" => {
@@ -2169,7 +2203,19 @@ impl Session {
                         panes_json.join(",")
                     ));
                 }
-                format!(r#"{{"status":"ok","tree":[{}]}}"#, tabs_json.join(","))
+                format!(
+                    r#"{{"status":"ok","pid":{},"terminal_pid":{},"tty":"{}","session":{{"pid":{},"terminal_pid":{},"tty":"{}"}},"tree":[{}]}}"#,
+                    self.pid, self.terminal_pid, self.tty,
+                    self.pid, self.terminal_pid, self.tty,
+                    tabs_json.join(",")
+                )
+            }
+            "session" | "get-session" => {
+                format!(
+                    r#"{{"status":"ok","pid":{},"terminal_pid":{},"tty":"{}","session":{{"pid":{},"terminal_pid":{},"tty":"{}"}}}}"#,
+                    self.pid, self.terminal_pid, self.tty,
+                    self.pid, self.terminal_pid, self.tty
+                )
             }
             "list-panes" => {
                 let all = parts.iter().any(|&p| p == "-a" || p == "--all");
@@ -2213,7 +2259,12 @@ impl Session {
                         ));
                     }
                 }
-                format!(r#"{{"status":"ok","panes":[{}]}}"#, list.join(","))
+                format!(
+                    r#"{{"status":"ok","pid":{},"terminal_pid":{},"tty":"{}","session":{{"pid":{},"terminal_pid":{},"tty":"{}"}},"panes":[{}]}}"#,
+                    self.pid, self.terminal_pid, self.tty,
+                    self.pid, self.terminal_pid, self.tty,
+                    list.join(",")
+                )
             }
             "split-pane" => {
                 let axis = if parts.get(1) == Some(&"-v") {
@@ -4107,5 +4158,45 @@ mod tests {
         // Simulate shell emitting OSC 7 for /tmp
         session.tabs[0].panes.get_mut(&p1).unwrap().grid.cwd = Some(std::path::PathBuf::from("/tmp"));
         assert_eq!(session.active_pane_cwd(), Some(std::path::PathBuf::from("/tmp")));
+    }
+
+    #[test]
+    fn test_session_metadata_in_ipc_and_osc2_title() {
+        let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
+        let (stdout_r, stdout_w) = pipe().unwrap();
+        let mut session = Session::new(event_loop.handle(), stdout_w, 120, 40, String::new());
+
+        let (_r1, w1) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+        let _p1 = session.add_pane(101, w1, Viewport::new(0, 1, 120, 39)).unwrap();
+
+        assert_eq!(session.pid, std::process::id());
+        assert!(session.terminal_pid > 0);
+
+        let expected_pid = format!(r#""pid":{}"#, session.pid);
+        let expected_ppid = format!(r#""terminal_pid":{}"#, session.terminal_pid);
+
+        let tree_res = session.dispatch_control_command("list-tree");
+        assert!(tree_res.contains(&expected_pid));
+        assert!(tree_res.contains(&expected_ppid));
+        assert!(tree_res.contains(r#""tty":"#));
+        assert!(tree_res.contains(r#""session":{"#));
+
+        let panes_res = session.dispatch_control_command("list-panes");
+        assert!(panes_res.contains(&expected_pid));
+        assert!(panes_res.contains(&expected_ppid));
+        assert!(panes_res.contains(r#""tty":"#));
+        assert!(panes_res.contains(r#""session":{"#));
+
+        let session_res = session.dispatch_control_command("get-session");
+        assert!(session_res.contains(&expected_pid));
+        assert!(session_res.contains(&expected_ppid));
+        assert!(session_res.contains(r#""tty":"#));
+        assert!(session_res.contains(r#""session":{"#));
+
+        session.update_host_window_title();
+        let mut buf = [0u8; 256];
+        let n = rustix::io::read(&stdout_r, &mut buf).unwrap();
+        let emitted = String::from_utf8_lossy(&buf[..n]);
+        assert!(emitted.contains("\x1b]2;smux"), "Expected OSC 2 title sequence, got {:?}", emitted);
     }
 }

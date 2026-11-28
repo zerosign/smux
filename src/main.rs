@@ -335,6 +335,7 @@ fn main() -> io::Result<()> {
                         let new_title = session.tab_renaming.take().unwrap_or_default();
                         if !new_title.is_empty() {
                             session.tabs[session.active_tab_idx].title = new_title;
+                            session.update_host_window_title();
                         }
                         session.needs_render = true;
                         return Ok(PostAction::Continue);
@@ -864,6 +865,7 @@ fn main() -> io::Result<()> {
 
     // Initial Render
     session.render_frame()?;
+    session.update_host_window_title();
 
     // Run Event Loop
     loop {
