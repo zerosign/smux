@@ -4,6 +4,17 @@ Comprehensive research notes, codebase analyses, and architectural blueprints fo
 
 ---
 
+## Host Terminal Pairing: `foot` vs GPU Terminals (`rio`)
+
+For Linux/Wayland coding workflows (Neovim + LSP + `Niri` / `srun`), **`foot` is technically the stronger pairing with `smux`**:
+
+- **Damage-Driven Synergy**: `smux` already performs differential double-buffering (`std::simd`), `JUMP_COST_THRESHOLD` coalescing, and `ECH` blank compression, sending only changed cells to the host terminal. `foot` uses Wayland damage-rect tracking (`pixman`/`fcft`) to rasterize only changed glyph rectangles, avoiding GPU command-encoder / Vulkan swapchain overhead on small LSP popup and single-line updates.
+- **Latency & Footprint**: `foot` (~15–30 MB RSS, minimal input-to-`wl_surface.commit` latency) pairs with `smux`'s ~878 KB binary and hybrid `epoll_wait(None)` zero-idle CPU profile, whereas `rio` (`wgpu`) maintains a larger GPU swapchain context (~80–150+ MB RSS).
+- **Native Integration**: `smux` auto-detects `foot.ini` (`initial-color-theme=light`), preserves native ANSI palette indices, uses `foot`'s `OSC 52` → `wl_data_device` clipboard, and exposes `terminal_pid` + `OSC 2` titles for deterministic `srun`/Niri window targeting. (Kitty Graphics `APC G` payloads are dropped in `smux`, so GPU media features aren't passed through.)
+- **When `rio` has an edge**: Full-screen HiDPI/4K thrash where 100% of cells change every frame (though `smux`'s 125 Hz `BatchDebounced` governor already absorbs most floods before host emission).
+
+---
+
 ## Documentation Index
 
 1. **[Codebase Analysis: tmux, GNU Screen, dvtm, and Zellij](file:///home/zerosign/Repositories/devtool/console/docs/01_codebase_analysis.md)**
@@ -299,3 +310,6 @@ Comprehensive research notes, codebase analyses, and architectural blueprints fo
 
 57. **[Comprehensive Protocols Reference](file:///home/zerosign/Repositories/devtool/console/smux/docs/57_comprehensive_protocols_reference.md)**
     - Authoritative specification of all protocols in `smux`: Control Plane Unix socket IPC (including `session`/`terminal_pid`/`tty` metadata and all 19 commands), VTE/ANSI/CSI/DECSET/DECRQM/XTSAVE/ITU-T T.416 escape handling, host terminal integration (OSC 2 window titles, OSC 52 clipboard, DEC 2004 bracketed paste, SGR 1006 mouse), and OSC 7501 structured program status reporting.
+
+58. **[3-Way Benchmarks (`smux` vs `tmux` vs `zellij`) & Day-to-Day Metrics Guide](file:///home/zerosign/Repositories/devtool/console/smux/docs/58_3way_benchmarks_and_metrics_guide.md)**
+    - Explains what each benchmark metric (`Bytes Rendered`, `task-clock`, `cycles`, `instructions`, `min/P50/P90/P99` typing latency, `Ctrl+C` reaction) means in everyday terminal and Neovim workflows, and records all observed 3-way and checkpoint benchmark numbers.
