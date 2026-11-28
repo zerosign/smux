@@ -324,6 +324,13 @@ pub struct Session {
     pub terminal_pid: u32,
     /// Controlling TTY path of the host terminal (e.g. "/dev/pts/0").
     pub tty: String,
+    /// Reusable 64 KB read buffer for PTY master reads (avoids per-call stack zeroing).
+    pub pty_read_buf: Vec<u8>,
+    /// Set when `handle_pty_read` yields after hitting `MAX_PTY_READS_PER_TICK`.
+    pub pty_yielded: bool,
+    /// Dirty latch for the tab bar so unchanged frames skip `layout_tabs` & row redraws.
+    pub tab_bar_dirty: bool,
+    tab_bar_had_overlay: bool,
 }
 
 impl Session {
@@ -380,6 +387,10 @@ impl Session {
             pid,
             terminal_pid,
             tty,
+            pty_read_buf: vec![0u8; 65536],
+            pty_yielded: false,
+            tab_bar_dirty: true,
+            tab_bar_had_overlay: false,
         }
     }
 
@@ -488,6 +499,7 @@ impl Session {
             }
         }
         self.compositor.damage.mark_all(self.screen_rows as usize);
+        self.tab_bar_dirty = true;
         self.needs_render = true;
     }
 
@@ -1274,6 +1286,7 @@ impl Session {
         active_tab.apply_layout_and_notify_children();
         self.invalidate_all_panes();
         self.compositor.damage.mark_all(self.screen_rows as usize);
+        self.tab_bar_dirty = true;
         self.needs_render = true;
         log::info!("Toggled split axis of pane #{} to {:?}", target_pane_id, new_axis);
         Ok(new_axis)
@@ -1295,51 +1308,30 @@ impl Session {
         active_tab.apply_layout_and_notify_children();
         self.invalidate_all_panes();
         self.compositor.damage.mark_all(self.screen_rows as usize);
+        self.tab_bar_dirty = true;
         self.needs_render = true;
         log::info!("Swapped sibling panes for active pane #{}", target_pane_id);
         Ok(())
     }
 
     pub fn handle_pty_read(&mut self, pane_id: u32) {
-        let mut read_buf = [0u8; 65536];
+        const MAX_PTY_READS_PER_TICK: usize = 8;
         let mut closed = false;
         let mut found_in_tab = false;
 
         for (tab_idx, tab) in self.tabs.iter_mut().enumerate() {
             if let Some(pane) = tab.panes.get_mut(&pane_id) {
                 found_in_tab = true;
-                let mut any_read = false;
-                loop {
-                    match rustix::io::read(&pane.pty_master, &mut read_buf) {
-                        Ok(n) if n > 0 => {
-                            any_read = true;
-                            self.bytes_ingested += n;
-                            self.governor.on_pty_read(n);
-                            let slice = &read_buf[..n];
-
-                            let mut dispatcher = VteDispatcher {
-                                grid: &mut pane.grid,
-                                scrollback: &mut pane.buffer,
-                                viewport: &mut pane.viewport,
-                                status_store: &mut pane.program_status,
-                            };
-
-                            pane.parser.advance(&mut dispatcher, slice);
-                        }
-                        Ok(_) => {
-                            closed = true;
-                            break;
-                        }
-                        Err(rustix::io::Errno::AGAIN) => break,
-                        Err(rustix::io::Errno::IO) => {
-                            closed = true;
-                            break;
-                        }
-                        Err(_) => {
-                            closed = true;
-                            break;
-                        }
-                    }
+                let (any_read, pane_closed, yielded) = drain_pty_into_pane(
+                    pane,
+                    &mut self.pty_read_buf,
+                    &mut self.bytes_ingested,
+                    &mut self.governor,
+                    MAX_PTY_READS_PER_TICK,
+                );
+                closed = pane_closed;
+                if yielded {
+                    self.pty_yielded = true;
                 }
                 if any_read && tab_idx == self.active_tab_idx {
                     self.needs_render = true;
@@ -1351,33 +1343,16 @@ impl Session {
         // If not found in active tabs, check if it's a stashed background pane!
         if !found_in_tab {
             if let Some(stashed) = self.stashed_panes.get_mut(&pane_id) {
-                let pane = &mut stashed.pane;
-                loop {
-                    match rustix::io::read(&pane.pty_master, &mut read_buf) {
-                        Ok(n) if n > 0 => {
-                            self.bytes_ingested += n;
-                            self.governor.on_pty_read(n);
-                            let slice = &read_buf[..n];
-
-                            let mut dispatcher = VteDispatcher {
-                                grid: &mut pane.grid,
-                                scrollback: &mut pane.buffer,
-                                viewport: &mut pane.viewport,
-                                status_store: &mut pane.program_status,
-                            };
-
-                            pane.parser.advance(&mut dispatcher, slice);
-                        }
-                        Ok(_) => {
-                            closed = true;
-                            break;
-                        }
-                        Err(rustix::io::Errno::AGAIN) => break,
-                        Err(_) => {
-                            closed = true;
-                            break;
-                        }
-                    }
+                let (_any_read, pane_closed, yielded) = drain_pty_into_pane(
+                    &mut stashed.pane,
+                    &mut self.pty_read_buf,
+                    &mut self.bytes_ingested,
+                    &mut self.governor,
+                    MAX_PTY_READS_PER_TICK,
+                );
+                closed = pane_closed;
+                if yielded {
+                    self.pty_yielded = true;
                 }
                 if closed {
                     log::debug!("PTY closed for stashed pane_id {}", pane_id);
@@ -1511,6 +1486,7 @@ impl Session {
 
         self.choose_tree = Some(ChooseTreeState::new(entries, selected_idx));
         self.compositor.damage.mark_all(self.screen_rows as usize);
+        self.tab_bar_dirty = true;
         self.needs_render = true;
     }
 
@@ -1849,76 +1825,77 @@ impl Session {
 
         let active_tab = &self.tabs[self.active_tab_idx];
 
-        // 1. Render Tab Bar (minimalist centered style)
-        let tabs_meta: Vec<(u32, &str)> = self.tabs.iter().map(|t| (t.id, t.title.as_str())).collect();
-        self.tab_bar.layout_tabs(&tabs_meta, self.active_tab_idx, self.screen_cols);
-
-        let tab_row = self.tab_bar.row(self.screen_rows) as usize;
-        let front_bar = self.compositor.front_row_mut(tab_row);
-        for cell in front_bar.iter_mut() {
-            *cell = TerminalCell::new(' ', 0xFFFFFFFF, self.theme.tab_bar_bg);
-        }
-
-        // Draw search prompt if active in copy mode
+        // 1. Render Tab Bar (minimalist centered style, guarded by dirty latch)
         let search_prompt = active_tab
             .panes
             .get(&active_tab.active_pane_id)
             .and_then(|p| p.copy_mode.as_ref())
             .and_then(|cm| cm.search_input.as_ref().map(|s| format!("/{}", s)));
+        let has_overlay = self.tab_renaming.is_some() || search_prompt.is_some();
 
-        if let Some(prompt) = search_prompt {
-            for (i, ch) in prompt.chars().enumerate() {
-                if i < self.screen_cols as usize {
-                    front_bar[i] = TerminalCell::new(ch, 0xFFFF00FF, 0x00000000);
-                }
+        if self.tab_bar_dirty || has_overlay || self.tab_bar_had_overlay {
+            let tabs_meta: Vec<(u32, &str)> = self.tabs.iter().map(|t| (t.id, t.title.as_str())).collect();
+            self.tab_bar.layout_tabs(&tabs_meta, self.active_tab_idx, self.screen_cols);
+
+            let tab_row = self.tab_bar.row(self.screen_rows) as usize;
+            let front_bar = self.compositor.front_row_mut(tab_row);
+            for cell in front_bar.iter_mut() {
+                *cell = TerminalCell::new(' ', 0xFFFFFFFF, self.theme.tab_bar_bg);
             }
-        }
 
-        // Draw tab rename prompt if active
-        if let Some(ref input) = self.tab_renaming {
-            let prompt = format!("(rename-tab) {}_", input);
-            for (i, ch) in prompt.chars().enumerate() {
-                if i < self.screen_cols as usize {
-                    front_bar[i] = TerminalCell::new(ch, 0x50FA7BFF, 0x00000000);
-                }
-            }
-        }
-
-        // Blit tab items
-        for item in &self.tab_bar.items {
-            let is_active = item.tab_idx == self.active_tab_idx;
-            let mut curr = item.start_col as usize;
-
-            if is_active {
-                // Active bullet: "● "
-                if curr < self.screen_cols as usize {
-                    let mut bullet = TerminalCell::new('●', self.theme.tab_bullet, self.theme.tab_bar_bg);
-                    bullet.attr = 1; // bold
-                    front_bar[curr] = bullet;
-                    curr += 1;
-                }
-                if curr < self.screen_cols as usize {
-                    front_bar[curr] = TerminalCell::new(' ', 0xFFFFFFFF, self.theme.tab_bar_bg);
-                    curr += 1;
-                }
-                for ch in item.title.chars() {
-                    if curr < self.screen_cols as usize {
-                        let mut c = TerminalCell::new(ch, self.theme.tab_active_fg, self.theme.tab_bar_bg);
-                        c.attr = 1; // bold
-                        front_bar[curr] = c;
-                        curr += 1;
-                    }
-                }
-            } else {
-                for ch in item.title.chars() {
-                    if curr < self.screen_cols as usize {
-                        front_bar[curr] = TerminalCell::new(ch, self.theme.tab_inactive_fg, self.theme.tab_bar_bg);
-                        curr += 1;
+            if let Some(prompt) = search_prompt {
+                for (i, ch) in prompt.chars().enumerate() {
+                    if i < self.screen_cols as usize {
+                        front_bar[i] = TerminalCell::new(ch, 0xFFFF00FF, 0x00000000);
                     }
                 }
             }
+
+            if let Some(ref input) = self.tab_renaming {
+                let prompt = format!("(rename-tab) {}_", input);
+                for (i, ch) in prompt.chars().enumerate() {
+                    if i < self.screen_cols as usize {
+                        front_bar[i] = TerminalCell::new(ch, 0x50FA7BFF, 0x00000000);
+                    }
+                }
+            }
+
+            for item in &self.tab_bar.items {
+                let is_active = item.tab_idx == self.active_tab_idx;
+                let mut curr = item.start_col as usize;
+
+                if is_active {
+                    if curr < self.screen_cols as usize {
+                        let mut bullet = TerminalCell::new('●', self.theme.tab_bullet, self.theme.tab_bar_bg);
+                        bullet.attr = 1; // bold
+                        front_bar[curr] = bullet;
+                        curr += 1;
+                    }
+                    if curr < self.screen_cols as usize {
+                        front_bar[curr] = TerminalCell::new(' ', 0xFFFFFFFF, self.theme.tab_bar_bg);
+                        curr += 1;
+                    }
+                    for ch in item.title.chars() {
+                        if curr < self.screen_cols as usize {
+                            let mut c = TerminalCell::new(ch, self.theme.tab_active_fg, self.theme.tab_bar_bg);
+                            c.attr = 1; // bold
+                            front_bar[curr] = c;
+                            curr += 1;
+                        }
+                    }
+                } else {
+                    for ch in item.title.chars() {
+                        if curr < self.screen_cols as usize {
+                            front_bar[curr] = TerminalCell::new(ch, self.theme.tab_inactive_fg, self.theme.tab_bar_bg);
+                            curr += 1;
+                        }
+                    }
+                }
+            }
+            self.compositor.damage.mark_row(tab_row);
+            self.tab_bar_dirty = false;
+            self.tab_bar_had_overlay = has_overlay;
         }
-        self.compositor.damage.mark_row(tab_row);
 
         // 2. Composition for active panes
         let active_tab = &mut self.tabs[self.active_tab_idx];
@@ -2126,6 +2103,7 @@ impl Session {
                 }
                 let new_title = parts[1..].join(" ");
                 self.tabs[self.active_tab_idx].title = new_title.clone();
+                self.tab_bar_dirty = true;
                 self.needs_render = true;
                 self.update_host_window_title();
                 format!(r#"{{"status":"ok","title":"{}"}}"#, new_title)
@@ -2434,6 +2412,57 @@ impl Session {
             _ => format!(r#"{{"status":"error","message":"unknown command: {}"}}"#, parts[0]),
         }
     }
+}
+
+/// Drains up to `max_reads` chunks from `pane.pty_master` using a reusable buffer.
+/// Returns `(any_read, closed, yielded)` so callers can yield fairly to stdin and sibling panes.
+fn drain_pty_into_pane(
+    pane: &mut Pane,
+    read_buf: &mut [u8],
+    bytes_ingested: &mut usize,
+    governor: &mut RenderGovernor,
+    max_reads: usize,
+) -> (bool, bool, bool) {
+    let mut any_read = false;
+    let mut closed = false;
+    let mut reads = 0;
+
+    while reads < max_reads {
+        match rustix::io::read(&pane.pty_master, &mut *read_buf) {
+            Ok(n) if n > 0 => {
+                any_read = true;
+                reads += 1;
+                *bytes_ingested += n;
+                governor.on_pty_read(n);
+                let slice = &read_buf[..n];
+
+                let mut dispatcher = VteDispatcher {
+                    grid: &mut pane.grid,
+                    scrollback: &mut pane.buffer,
+                    viewport: &mut pane.viewport,
+                    status_store: &mut pane.program_status,
+                };
+
+                pane.parser.advance(&mut dispatcher, slice);
+            }
+            Ok(_) => {
+                closed = true;
+                break;
+            }
+            Err(rustix::io::Errno::AGAIN) => break,
+            Err(rustix::io::Errno::IO) => {
+                closed = true;
+                break;
+            }
+            Err(_) => {
+                closed = true;
+                break;
+            }
+        }
+    }
+
+    let yielded = !closed && reads == max_reads;
+    (any_read, closed, yielded)
 }
 
 // ---------------------------------------------------------------------------
@@ -4185,5 +4214,69 @@ mod tests {
         let n = rustix::io::read(&stdout_r, &mut buf).unwrap();
         let emitted = String::from_utf8_lossy(&buf[..n]);
         assert!(emitted.contains("\x1b]2;smux"), "Expected OSC 2 title sequence, got {:?}", emitted);
+    }
+
+    #[test]
+    fn test_drain_pty_fair_quantum_yields_and_resumes() {
+        let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
+        let (_stdout_r, stdout_w) = pipe().unwrap();
+        let mut session = Session::new(event_loop.handle(), stdout_w, 80, 24, String::new());
+
+        let (r1, w1) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+        let p1 = session.add_pane(101, r1, Viewport::new(0, 0, 80, 23)).unwrap();
+
+        let payload = vec![b'A'; 12 * 1024];
+        rustix::io::write(&w1, &payload).unwrap();
+
+        let mut small_buf = [0u8; 4096];
+        let pane = session.tabs[0].panes.get_mut(&p1).unwrap();
+        let (any_read, closed, yielded) = drain_pty_into_pane(
+            pane,
+            &mut small_buf,
+            &mut session.bytes_ingested,
+            &mut session.governor,
+            2,
+        );
+        assert!(any_read);
+        assert!(!closed);
+        assert!(yielded, "Expected quantum yield after 2 full reads");
+        assert_eq!(session.bytes_ingested, 8192);
+
+        let (any_read2, closed2, yielded2) = drain_pty_into_pane(
+            pane,
+            &mut small_buf,
+            &mut session.bytes_ingested,
+            &mut session.governor,
+            2,
+        );
+        assert!(any_read2);
+        assert!(!closed2);
+        assert!(!yielded2, "Remaining 4096 bytes should drain and hit EAGAIN without yielding");
+        assert_eq!(session.bytes_ingested, 12 * 1024);
+    }
+
+    #[test]
+    fn test_tab_bar_dirty_latch_skips_redundant_redraw() {
+        let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
+        let (_stdout_r, stdout_w) = pipe().unwrap();
+        let mut session = Session::new(event_loop.handle(), stdout_w, 80, 24, String::new());
+
+        let (_r1, w1) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+        let _p1 = session.add_pane(101, w1, Viewport::new(0, 0, 80, 23)).unwrap();
+
+        assert!(session.tab_bar_dirty);
+        session.render_frame().unwrap();
+        assert!(!session.tab_bar_dirty);
+
+        // Pane-only render should keep tab_bar_dirty == false
+        session.needs_render = true;
+        session.render_frame().unwrap();
+        assert!(!session.tab_bar_dirty);
+
+        // Renaming tab marks tab_bar_dirty == true again
+        let _ = session.dispatch_control_command("rename-tab dev");
+        assert!(session.tab_bar_dirty);
+        session.render_frame().unwrap();
+        assert!(!session.tab_bar_dirty);
     }
 }

@@ -337,6 +337,7 @@ fn main() -> io::Result<()> {
                         let new_title = session.tab_renaming.take().unwrap_or_default();
                         if !new_title.is_empty() {
                             session.tabs[session.active_tab_idx].title = new_title;
+                            session.tab_bar_dirty = true;
                             session.update_host_window_title();
                         }
                         session.needs_render = true;
@@ -871,8 +872,17 @@ fn main() -> io::Result<()> {
 
     // Run Event Loop
     loop {
+        let timeout = if session.pty_yielded {
+            Some(std::time::Duration::ZERO)
+        } else if session.needs_render {
+            Some(std::time::Duration::from_millis(8))
+        } else {
+            None
+        };
+        session.pty_yielded = false;
+
         event_loop
-            .dispatch(Some(std::time::Duration::from_millis(8)), &mut session)
+            .dispatch(timeout, &mut session)
             .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
 
         if session.should_exit {
