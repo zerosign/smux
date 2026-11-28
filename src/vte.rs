@@ -130,7 +130,7 @@ pub struct PaneGrid {
     pub saved_primary: Option<SavedPrimaryGrid>,
     pub saved_cursor_pos: (usize, usize),
     pub saved_pen: Pen,
-    pub row_offset: usize,
+    pub row_map: Vec<usize>,
     pub sync_output: bool,
     pub is_ascii_active: bool,
     pub fast_ascii_eligible: bool,
@@ -169,7 +169,7 @@ impl PaneGrid {
             saved_primary: None,
             saved_cursor_pos: (0, 0),
             saved_pen: Pen::DEFAULT,
-            row_offset: 0,
+            row_map: (0..height).collect(),
             sync_output: false,
             is_ascii_active: true,
             fast_ascii_eligible: true,
@@ -225,8 +225,13 @@ impl PaneGrid {
 
     #[inline(always)]
     pub fn row_start(&self, r: usize) -> usize {
-        let phys_r = (self.row_offset + r) % self.height;
-        phys_r * self.width
+        self.row_map[r] * self.width
+    }
+
+    #[inline(always)]
+    pub fn reset_row_map(&mut self) {
+        self.row_map.clear();
+        self.row_map.extend(0..self.height);
     }
 
     #[inline(always)]
@@ -248,12 +253,17 @@ impl PaneGrid {
     }
 
     pub fn normalize_rows(&mut self) {
-        if self.row_offset == 0 || self.height == 0 {
+        if self.height == 0 || self.row_map.iter().enumerate().all(|(i, &p)| i == p) {
             return;
         }
-        let split = self.row_offset * self.width;
-        self.cells.rotate_left(split);
-        self.row_offset = 0;
+        let mut sorted = vec![TerminalCell::default(); self.cells.len()];
+        for (vis_r, &phys_r) in self.row_map.iter().enumerate() {
+            let src = phys_r * self.width;
+            let dst = vis_r * self.width;
+            sorted[dst..dst + self.width].copy_from_slice(&self.cells[src..src + self.width]);
+        }
+        self.cells = sorted;
+        self.reset_row_map();
     }
 
     #[inline(always)]
@@ -280,7 +290,7 @@ impl PaneGrid {
         self.scroll_bottom = new_h.saturating_sub(1);
         self.cursor_col = self.cursor_col.min(new_w.saturating_sub(1));
         self.cursor_row = self.cursor_row.min(new_h.saturating_sub(1));
-        self.row_offset = 0;
+        self.reset_row_map();
         self.clear_all_wide();
 
         // Also resize saved primary buffer if currently in alternate screen
@@ -315,7 +325,7 @@ impl PaneGrid {
         self.saved_pen = Pen::DEFAULT;
         self.alternate_screen = false;
         self.saved_primary = None;
-        self.row_offset = 0;
+        self.reset_row_map();
         self.sync_output = false;
         for c in &mut self.cells {
             *c = TerminalCell::default();
@@ -364,47 +374,25 @@ impl PaneGrid {
         }
         let n = n.min(bottom - top + 1);
 
-        // O(1) Fast path: Fullscreen scrolling advances row_offset circular ring!
-        if top == 0 && bottom == self.height.saturating_sub(1) {
-            if !self.alternate_screen {
-                for i in 0..n {
-                    let r_start = self.row_start(i);
-                    let row_cells = &self.cells[r_start..r_start + self.width];
-                    scrollback.append_line(row_cells);
-                }
+        if top == 0 && bottom == self.height.saturating_sub(1) && !self.alternate_screen {
+            for i in 0..n {
+                let r_start = self.row_start(i);
+                let row_cells = &self.cells[r_start..r_start + self.width];
+                scrollback.append_line(row_cells);
             }
-            self.row_offset = (self.row_offset + n) % self.height;
-            // Clear newly exposed bottom rows
-            let empty = self.erase_cell();
-            for i in (self.height - n)..self.height {
-                let start = self.row_start(i);
-                for c in &mut self.cells[start..start + self.width] {
-                    *c = empty;
-                }
-            }
-            for r in 0..self.height {
-                viewport.damage.mark_row(r);
-            }
-            return;
         }
 
-        self.normalize_rows();
-        viewport.damage.mark_all(self.height);
-
-        let src_start = (top + n) * self.width;
-        let dst_start = top * self.width;
-        let count = (bottom - top + 1 - n) * self.width;
-        if count > 0 {
-            self.cells.copy_within(src_start..src_start + count, dst_start);
-        }
-
+        // O(height) row-index rotation for ANY DECSTBM scroll region (no cell memmove!)
+        self.row_map[top..=bottom].rotate_left(n);
         let empty = self.erase_cell();
-        let clear_start = (bottom + 1 - n) * self.width;
-        let clear_end = (bottom + 1) * self.width;
-        for c in &mut self.cells[clear_start..clear_end] {
-            *c = empty;
+        for r in (bottom + 1 - n)..=bottom {
+            self.row_cells_mut(r).fill(empty);
         }
-
+        if self.has_wide_chars {
+            for r in top..=bottom {
+                self.mark_row_wide(r);
+            }
+        }
         for r in top..=bottom {
             viewport.damage.mark_row(r);
         }
@@ -423,23 +411,16 @@ impl PaneGrid {
         }
         let n = n.min(bottom - top + 1);
 
-        self.normalize_rows();
-        viewport.damage.mark_all(self.height);
-
-        let src_start = (top + n) * self.width;
-        let dst_start = top * self.width;
-        let count = (bottom - top + 1 - n) * self.width;
-        if count > 0 {
-            self.cells.copy_within(src_start..src_start + count, dst_start);
-        }
-
+        self.row_map[top..=bottom].rotate_left(n);
         let empty = self.erase_cell();
-        let clear_start = (bottom + 1 - n) * self.width;
-        let clear_end = (bottom + 1) * self.width;
-        for c in &mut self.cells[clear_start..clear_end] {
-            *c = empty;
+        for r in (bottom + 1 - n)..=bottom {
+            self.row_cells_mut(r).fill(empty);
         }
-
+        if self.has_wide_chars {
+            for r in top..=bottom {
+                self.mark_row_wide(r);
+            }
+        }
         for r in top..=bottom {
             viewport.damage.mark_row(r);
         }
@@ -458,39 +439,16 @@ impl PaneGrid {
         }
         let n = n.min(bottom - top + 1);
 
-        // O(1) Fast path: Fullscreen reverse scrolling rotates circular ring back!
-        if top == 0 && bottom == self.height.saturating_sub(1) {
-            self.row_offset = (self.row_offset + self.height - (n % self.height)) % self.height;
-            let empty = self.erase_cell();
-            for i in 0..n {
-                let start = self.row_start(i);
-                for c in &mut self.cells[start..start + self.width] {
-                    *c = empty;
-                }
-            }
-            for r in 0..self.height {
-                viewport.damage.mark_row(r);
-            }
-            return;
-        }
-
-        self.normalize_rows();
-        viewport.damage.mark_all(self.height);
-
-        let src_start = top * self.width;
-        let dst_start = (top + n) * self.width;
-        let count = (bottom - top + 1 - n) * self.width;
-        if count > 0 {
-            self.cells.copy_within(src_start..src_start + count, dst_start);
-        }
-
+        self.row_map[top..=bottom].rotate_right(n);
         let empty = self.erase_cell();
-        let clear_start = top * self.width;
-        let clear_end = (top + n) * self.width;
-        for c in &mut self.cells[clear_start..clear_end] {
-            *c = empty;
+        for r in top..(top + n) {
+            self.row_cells_mut(r).fill(empty);
         }
-
+        if self.has_wide_chars {
+            for r in top..=bottom {
+                self.mark_row_wide(r);
+            }
+        }
         for r in top..=bottom {
             viewport.damage.mark_row(r);
         }
@@ -607,7 +565,7 @@ impl<'a> VteDispatcher<'a> {
                         }
                         self.grid.cursor_col = 0;
                         self.grid.cursor_row = 0;
-                        self.grid.row_offset = 0;
+                        self.grid.reset_row_map();
                         self.grid.alternate_screen = true;
                         self.grid.clear_all_wide();
                         self.viewport.damage.mark_all(self.grid.height);
@@ -617,7 +575,7 @@ impl<'a> VteDispatcher<'a> {
                         }
                         self.grid.cursor_col = 0;
                         self.grid.cursor_row = 0;
-                        self.grid.row_offset = 0;
+                        self.grid.reset_row_map();
                         self.grid.clear_all_wide();
                         self.viewport.damage.mark_all(self.grid.height);
                     }
@@ -640,7 +598,7 @@ impl<'a> VteDispatcher<'a> {
                         self.grid.cursor_row = primary.cursor_row.min(target_h.saturating_sub(1));
                         self.sync_cursor();
                     }
-                    self.grid.row_offset = 0;
+                    self.grid.reset_row_map();
                     self.grid.alternate_screen = false;
                     self.grid.clear_all_wide();
                     self.viewport.damage.mark_all(self.grid.height);
@@ -1075,7 +1033,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                         self.grid.clear_row_wide(cur_row);
                     }
                     2 => {
-                        self.grid.row_offset = 0;
+                        self.grid.reset_row_map();
                         for c in &mut self.grid.cells {
                             *c = empty;
                         }
@@ -1148,10 +1106,6 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                 } else {
                     self.grid.scroll_top = 0;
                     self.grid.scroll_bottom = self.grid.height.saturating_sub(1);
-                }
-                if self.grid.row_offset != 0 {
-                    self.grid.normalize_rows();
-                    self.viewport.damage.mark_all(self.grid.height);
                 }
                 self.grid.cursor_row = 0;
                 self.grid.cursor_col = 0;
@@ -1695,7 +1649,7 @@ mod tests {
         dispatcher.grid.cursor_row = 1;
         parser.advance(&mut dispatcher, b"\x1bM");
         // Row 1 should now be cleared
-        let cell = dispatcher.grid.cells[1 * 20];
+        let cell = *dispatcher.grid.cell(1, 0);
         assert_eq!(cell.codepoint, 0);
 
         // Reset scroll region (\x1b[r)
