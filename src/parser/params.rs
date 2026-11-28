@@ -15,7 +15,9 @@ pub struct CsiParams {
     pub sub_mask: u32,
     pub count: u8,
     pub has_prefix_question: bool, // '?' (DEC private mode)
-    pub has_prefix_greater: bool,  // '>' (Secondary DA)
+    pub has_prefix_greater: bool,  // '>' (Secondary DA / Kitty push)
+    pub has_prefix_less: bool,     // '<' (SGR mouse / Kitty pop)
+    pub has_prefix_equals: bool,   // '=' (Kitty set)
     pub has_prefix_bang: bool,     // '!' (DECSTR soft reset)
 }
 
@@ -34,6 +36,8 @@ impl CsiParams {
             count: 0,
             has_prefix_question: false,
             has_prefix_greater: false,
+            has_prefix_less: false,
+            has_prefix_equals: false,
             has_prefix_bang: false,
         }
     }
@@ -46,6 +50,8 @@ impl CsiParams {
         self.count = 0;
         self.has_prefix_question = false;
         self.has_prefix_greater = false;
+        self.has_prefix_less = false;
+        self.has_prefix_equals = false;
         self.has_prefix_bang = false;
     }
 

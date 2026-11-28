@@ -155,3 +155,28 @@ Implemented in `src/osc_7501.rs` and dispatched by `VteDispatcher::osc_dispatch`
   - `app`: application name (e.g. `terraform`, `cargo`)
   - `title`: short status title
   - `msg`: detailed message (used in `choose-tree` and IPC `focus` process fallback)
+
+---
+
+## 5. Complete OSC Protocol Reference (Standard & Modern Extensions)
+
+General framing: `ESC ] <Ps> ; <Pt> ST` where `ESC ]` = `\x1b]` (`0x1B 0x5D`) and `ST` = `\x1b\\` (`0x1B 0x5C`, preferred) or `\x07` (`BEL`, `0x07`).
+
+| OSC | Name | Wire Format & Parameters | `smux` Status |
+| :--- | :--- | :--- | :--- |
+| **`0`** | Icon Name + Window Title | `\x1b]0;<title>\x1b\\` | **Supported** (sets pane `grid.title`; `smux` also emits `OSC 2` to host) |
+| **`1`** | Icon Name | `\x1b]1;<name>\x1b\\` | Ignored |
+| **`2`** | Window Title | `\x1b]2;<title>\x1b\\` | **Supported** (sets pane `grid.title`; `smux` emits host title `\x1b]2;smux...\x07`) |
+| **`4` / `104`** | Palette Color Set/Query/Reset | `\x1b]4;<idx>;<spec\|?>\x1b\\` / `\x1b]104[;<idx>]\x1b\\` | Not implemented |
+| **`7`** | Current Working Directory | `\x1b]7;file://<host><percent-encoded-path>\x1b\\` | **Supported** (updates `grid.cwd` for `active_pane_cwd()`) |
+| **`8`** | Hyperlinks | Open: `\x1b]8;<params>;<uri>\x1b\\` (`params` = colon-separated `id=...`)<br>Close: `\x1b]8;;\x1b\\` | Planned (Batch A) |
+| **`9`** | iTerm2 Notification | `\x1b]9;<message>\x1b\\` | Not implemented |
+| **`9;4`** | ConEmu / WT Progress Bar | `\x1b]9;4;<state>;<progress>\x1b\\`<br>`state`: `0`=hide, `1`=normal, `2`=error, `3`=indeterminate, `4`=warning; `progress`: `0..=100` | Planned (Batch A) |
+| **`10` / `110`** | Default Foreground Color | `\x1b]10;?\x1b\\` → `\x1b]10;rgb:rrrr/gggg/bbbb\x1b\\`; `110` resets | **Supported** (`?` query replies `rgb:ffff/ffff/ffff`) |
+| **`11` / `111`** | Default Background Color | `\x1b]11;?\x1b\\` → `\x1b]11;rgb:rrrr/gggg/bbbb\x1b\\`; `111` resets | **Supported** (`?` query replies active `pen.bg` RGB or `0000/0000/0000`) |
+| **`12` / `112`** | Cursor Color | `\x1b]12;<spec\|?>\x1b\\`; `112` resets | Not implemented |
+| **`22`** | Mouse Pointer Shape | `\x1b]22;<cursor-name>\x1b\\` | Not implemented |
+| **`52`** | Clipboard Set / Query | Set: `\x1b]52;<sel>;<base64>\x1b\\`<br>Query: `\x1b]52;<sel>;?\x1b\\` (`sel` = `c`, `p`, `s`, `0..7`) | **Supported** (queries return `\x1b]52;<sel>;\x1b\\`; `smux` emits `OSC 52` to host on copy) |
+| **`133`** | Semantic Prompts (FinalTerm) | `A` = prompt start, `B` = command/input start, `C` = output start, `D[;<code>]` = command end + exit status, `L` = fresh line | Planned (Batch A) |
+| **`777`** | Desktop Notification (`urxvt`) | `\x1b]777;notify;<title>;<message>\x1b\\` | Planned (Batch A) |
+| **`7501`** | Structured Program Status | `\x1b]7501;?\x07`, `clear[;id=...]`, `report;state=...;app=...;title=...;msg=...` | **Supported** (`src/osc_7501.rs`) |

@@ -82,8 +82,14 @@ impl Pen {
                 self.attr |= 1;
             }
             if (attr & 2) != 0 {
-                out.write_str("\x1b[4m");
-                self.attr |= 2;
+                match (attr >> 8) & 0x7 {
+                    2 => out.write_str("\x1b[4:2m"),
+                    3 => out.write_str("\x1b[4:3m"),
+                    4 => out.write_str("\x1b[4:4m"),
+                    5 => out.write_str("\x1b[4:5m"),
+                    _ => out.write_str("\x1b[4m"),
+                }
+                self.attr |= attr & (2 | 0x0700);
             }
             if (attr & 4) != 0 {
                 out.write_str("\x1b[7m");

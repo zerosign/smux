@@ -267,6 +267,14 @@ impl SmuxParser {
                             self.params.has_prefix_greater = true;
                             self.state = ParserState::CsiParam;
                         }
+                        b'<' => {
+                            self.params.has_prefix_less = true;
+                            self.state = ParserState::CsiParam;
+                        }
+                        b'=' => {
+                            self.params.has_prefix_equals = true;
+                            self.state = ParserState::CsiParam;
+                        }
                         b'!' => {
                             self.params.has_prefix_bang = true;
                             self.state = ParserState::CsiParam;

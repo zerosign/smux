@@ -2066,6 +2066,25 @@ impl Session {
         };
 
         scope.finish(cursor_col, cursor_row, cursor_style);
+
+        // Forward active-pane host OSC notifications, progress, and Kitty Graphics APCs
+        let active_tab = &mut self.tabs[self.active_tab_idx];
+        if let Some(pane) = active_tab.panes.get_mut(&active_tab.active_pane_id) {
+            for (title, msg) in pane.grid.pending_notifications.drain(..) {
+                let seq = format!("\x1b]777;notify;{};{}\x07", title, msg);
+                self.frame_buffer.write_str(&seq);
+            }
+            if let Some((state, progress)) = pane.grid.osc9_progress {
+                let seq = format!("\x1b]9;4;{};{}\x07", state, progress);
+                self.frame_buffer.write_str(&seq);
+            }
+            for apc in pane.grid.pending_apc_forwards.drain(..) {
+                self.frame_buffer.extend_from_slice(b"\x1b_");
+                self.frame_buffer.extend_from_slice(&apc);
+                self.frame_buffer.extend_from_slice(b"\x1b\\");
+            }
+        }
+
         let _ = self.host_stdout.flush(&self.frame_buffer)?;
 
         self.compositor.damage.clear();

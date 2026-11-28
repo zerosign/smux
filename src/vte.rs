@@ -139,6 +139,17 @@ pub struct PaneGrid {
     pub wide_row_mask: [u64; 4],
     /// XTSAVE (`CSI ? P s s`): last saved value per DEC private mode.
     pub xtsaved_dec: Vec<(u16, bool)>,
+    pub last_graphic_char: Option<char>,
+    pub ul_color: u32,
+    pub ul_colors: std::collections::HashMap<(usize, usize), u32>,
+    pub hyperlinks: Vec<String>,
+    pub active_hyperlink: Option<u16>,
+    pub hyperlink_cells: std::collections::HashMap<(usize, usize), u16>,
+    pub semantic_prompts: Vec<(usize, u8, Option<i32>)>,
+    pub osc9_progress: Option<(u8, u8)>,
+    pub pending_notifications: Vec<(String, String)>,
+    pub kitty_kbd_stack: Vec<u8>,
+    pub pending_apc_forwards: Vec<Vec<u8>>,
 }
 
 impl PaneGrid {
@@ -178,6 +189,17 @@ impl PaneGrid {
             has_wide_chars: false,
             wide_row_mask: [0; 4],
             xtsaved_dec: Vec::new(),
+            last_graphic_char: None,
+            ul_color: 0,
+            ul_colors: std::collections::HashMap::new(),
+            hyperlinks: Vec::new(),
+            active_hyperlink: None,
+            hyperlink_cells: std::collections::HashMap::new(),
+            semantic_prompts: Vec::new(),
+            osc9_progress: None,
+            pending_notifications: Vec::new(),
+            kitty_kbd_stack: Vec::new(),
+            pending_apc_forwards: Vec::new(),
         }
     }
 
@@ -346,6 +368,17 @@ impl PaneGrid {
         self.origin_mode = false;
         self.cwd = None;
         self.xtsaved_dec.clear();
+        self.last_graphic_char = None;
+        self.ul_color = 0;
+        self.ul_colors.clear();
+        self.hyperlinks.clear();
+        self.active_hyperlink = None;
+        self.hyperlink_cells.clear();
+        self.semantic_prompts.clear();
+        self.osc9_progress = None;
+        self.pending_notifications.clear();
+        self.kitty_kbd_stack.clear();
+        self.pending_apc_forwards.clear();
         self.update_fast_ascii_flag();
         self.clear_all_wide();
         viewport.damage.mark_all(self.height);
@@ -738,6 +771,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
 
                 self.viewport.damage.mark_row(cur_row);
                 self.grid.cursor_col += to_write;
+                self.grid.last_graphic_char = Some(chunk[to_write - 1] as char);
                 self.viewport.cursor_col = self.grid.cursor_col as u16;
                 self.viewport.cursor_row = cur_row as u16;
             }
@@ -764,6 +798,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                     self.grid.cells[idx] = cell;
                     self.viewport.damage.mark_row(self.grid.cursor_row);
                     self.grid.cursor_col += 1;
+                    self.grid.last_graphic_char = Some(c);
                     self.viewport.cursor_col = self.grid.cursor_col as u16;
                     self.viewport.cursor_row = self.grid.cursor_row as u16;
                     return;
@@ -781,6 +816,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
         } else {
             c
         };
+        self.grid.last_graphic_char = Some(c);
 
         let char_w = fast_char_width(c);
         if char_w == 0 {
@@ -907,6 +943,68 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                     }
                 }
             }
+            8 => {
+                // OSC 8: Hyperlinks (\x1b]8;<params>;<uri>\x1b\)
+                if let Ok(s) = std::str::from_utf8(payload) {
+                    if let Some((_params, uri)) = s.split_once(';') {
+                        if uri.is_empty() {
+                            self.grid.active_hyperlink = None;
+                        } else if let Some(idx) = self.grid.hyperlinks.iter().position(|u| u == uri) {
+                            self.grid.active_hyperlink = Some(idx as u16);
+                        } else if self.grid.hyperlinks.len() < u16::MAX as usize {
+                            let idx = self.grid.hyperlinks.len() as u16;
+                            self.grid.hyperlinks.push(uri.to_string());
+                            self.grid.active_hyperlink = Some(idx);
+                        }
+                    }
+                }
+            }
+            9 => {
+                // OSC 9;4;<state>[;<progress>] — ConEmu/WT Progress Bar
+                if let Ok(s) = std::str::from_utf8(payload) {
+                    let mut parts = s.split(';');
+                    if parts.next() == Some("4") {
+                        if let Some(state) = parts.next().and_then(|v| v.parse::<u8>().ok()) {
+                            let progress = parts.next().and_then(|v| v.parse::<u8>().ok()).unwrap_or(0).min(100);
+                            self.grid.osc9_progress = if state == 0 { None } else { Some((state, progress)) };
+                        }
+                    }
+                }
+            }
+            133 => {
+                // OSC 133: Semantic Prompts (A, B, C, D[;code], L)
+                if let Ok(s) = std::str::from_utf8(payload) {
+                    let mut parts = s.split(';');
+                    if let Some(kind_str) = parts.next() {
+                        if let Some(&kind) = kind_str.as_bytes().first() {
+                            let exit_code = if kind == b'D' {
+                                parts.next().and_then(|c| c.parse::<i32>().ok())
+                            } else {
+                                None
+                            };
+                            if self.grid.semantic_prompts.len() >= 256 {
+                                self.grid.semantic_prompts.remove(0);
+                            }
+                            let abs_row = self.scrollback.head() + self.grid.cursor_row;
+                            self.grid.semantic_prompts.push((abs_row, kind, exit_code));
+                        }
+                    }
+                }
+            }
+            777 => {
+                // OSC 777;notify;<title>;<message>
+                if let Ok(s) = std::str::from_utf8(payload) {
+                    let mut parts = s.splitn(3, ';');
+                    if parts.next() == Some("notify") {
+                        let title = parts.next().unwrap_or("").to_string();
+                        let msg = parts.next().unwrap_or("").to_string();
+                        if self.grid.pending_notifications.len() >= 16 {
+                            self.grid.pending_notifications.remove(0);
+                        }
+                        self.grid.pending_notifications.push((title, msg));
+                    }
+                }
+            }
             52 => {
                 // OSC 52: Clipboard Manipulation (\x1b]52;c;<base64>\x1b\ or query \x1b]52;c;?\x1b\)
                 if let Ok(s) = std::str::from_utf8(payload) {
@@ -956,7 +1054,31 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
 
     fn apc_dispatch(&mut self, payload: &[u8]) {
         if payload.first() == Some(&b'G') {
-            log::debug!("Intercepted Kitty Graphics APC: {} bytes", payload.len());
+            let header = payload[1..].split(|&b| b == b';').next().unwrap_or(b"");
+            let mut action = b't';
+            let mut id: u32 = 0;
+            let mut quiet: u8 = 0;
+            if let Ok(hdr_str) = std::str::from_utf8(header) {
+                for kv in hdr_str.split(',') {
+                    if let Some((k, v)) = kv.split_once('=') {
+                        match k {
+                            "a" => action = v.as_bytes().first().copied().unwrap_or(b't'),
+                            "i" => id = v.parse::<u32>().unwrap_or(0),
+                            "q" => quiet = v.parse::<u8>().unwrap_or(0),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            if action == b'q' {
+                if quiet < 2 {
+                    let resp = format!("\x1b_Gi={};OK\x1b\\", id);
+                    self.write_pty_response(resp.as_bytes());
+                }
+            } else if self.grid.pending_apc_forwards.len() < 64 {
+                self.grid.pending_apc_forwards.push(payload.to_vec());
+            }
+            log::trace!("Kitty Graphics APC action={} id={} ({} bytes)", action as char, id, payload.len());
         }
     }
 
@@ -975,7 +1097,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                 let val: Option<&[u8]> = match cap_bytes.as_slice() {
                     b"TN" | b"name" => Some(b"smux"),
                     b"RGB" => Some(b"8/8/8"),
-                    b"Tc" | b"Sync" => Some(b""),
+                    b"Tc" | b"Sync" | b"Smulx" => Some(b""),
                     _ => None,
                 };
                 let resp = match val {
@@ -1322,13 +1444,36 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                     match code {
                         0 => {
                             self.grid.pen = Pen::DEFAULT;
+                            self.grid.ul_color = 0;
                         }
                         1 => self.grid.pen.attr |= 1, // Bold
-                        4 => self.grid.pen.attr |= 2, // Underline
+                        4 => {
+                            if i + 1 < params.len() && params.is_subparam(i + 1) {
+                                let style = params.values[i + 1];
+                                match style {
+                                    0 => self.grid.pen.attr &= !(2 | 0x0700),
+                                    1 => self.grid.pen.attr = (self.grid.pen.attr & !0x0700) | 2,
+                                    2..=5 => {
+                                        self.grid.pen.attr = (self.grid.pen.attr & !0x0700) | 2 | ((style & 0x7) << 8);
+                                    }
+                                    _ => self.grid.pen.attr = (self.grid.pen.attr & !0x0700) | 2,
+                                }
+                                i += 1;
+                            } else {
+                                self.grid.pen.attr = (self.grid.pen.attr & !0x0700) | 2;
+                            }
+                        }
                         7 => self.grid.pen.attr |= 4, // Reverse video
                         22 => self.grid.pen.attr &= !1, // Normal intensity
-                        24 => self.grid.pen.attr &= !2, // Not underlined
+                        24 => self.grid.pen.attr &= !(2 | 0x0700), // Not underlined
                         27 => self.grid.pen.attr &= !4, // Positive image (Reverse off)
+                        58 => {
+                            if let Some((color, consumed)) = parse_sgr_color(params, i) {
+                                self.grid.ul_color = color;
+                                i += consumed;
+                            }
+                        }
+                        59 => self.grid.ul_color = 0,
                         // Standard FG
                         30..=37 => self.grid.pen.fg = crate::pen::color::ansi((code - 30) as u8),
                         39 => self.grid.pen.fg = crate::pen::color::DEFAULT_FG,
@@ -1361,6 +1506,15 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                     self.grid.pen = Pen::DEFAULT;
                 }
                 self.grid.pen.update_template();
+            }
+            // Repeat Preceding Graphic Character (REP: \x1b[Ps b)
+            b'b' => {
+                if let Some(ch) = self.grid.last_graphic_char {
+                    let count = (params.get(0, 1).max(1) as usize).min(self.grid.width * self.grid.height);
+                    for _ in 0..count {
+                        self.print_char(ch);
+                    }
+                }
             }
             // Primary / Secondary Device Attributes (DA1 / DA2)
             b'c' => {
@@ -1408,7 +1562,11 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                 }
             }
             // Restore Cursor (ANSI.SYS / SCO: \x1b[u)
-            b'u' if !is_private && intermediates.is_empty() => {
+            b'u' if !is_private
+                && !params.has_prefix_greater
+                && !params.has_prefix_less
+                && !params.has_prefix_equals
+                && intermediates.is_empty() => {
                 self.grid.cursor_col = self.grid.saved_cursor_pos.0.min(self.grid.width.saturating_sub(1));
                 self.grid.cursor_row = self.grid.saved_cursor_pos.1.min(self.grid.height.saturating_sub(1));
                 self.viewport.cursor_col = self.grid.cursor_col as u16;
@@ -1416,9 +1574,10 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             }
             // Kitty keyboard protocol query (\x1b[?u — no parameters)
             b'u' if is_private && params.len() == 0 => {
-                let response = b"\x1b[?0u";
-                self.write_pty_response(response);
-                log::trace!("Replied to Kitty keyboard query from PTY fd {}", self.grid.pty_master_fd);
+                let flags = self.grid.kitty_kbd_stack.last().copied().unwrap_or(0);
+                let response = format!("\x1b[?{}u", flags);
+                self.write_pty_response(response.as_bytes());
+                log::trace!("Replied to Kitty keyboard query from PTY fd {}: {}", self.grid.pty_master_fd, response);
             }
             // XTRESTORE (\x1b[? Ps u): restore saved DEC private mode values
             b'u' if is_private => {
@@ -1436,8 +1595,34 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                     }
                 }
             }
-            // Kitty keyboard protocol flags
-            b'u' if intermediates.first() == Some(&b'=') || intermediates.first() == Some(&b'>') || intermediates.first() == Some(&b'<') => {}
+            // Kitty keyboard protocol stack push/pop/set (CSI > flags u | CSI < n u | CSI = flags ; mode u)
+            b'u' if params.has_prefix_greater || intermediates.first() == Some(&b'>') => {
+                let flags = params.get(0, 0) as u8;
+                if self.grid.kitty_kbd_stack.len() >= 8 {
+                    self.grid.kitty_kbd_stack.remove(0);
+                }
+                self.grid.kitty_kbd_stack.push(flags);
+            }
+            b'u' if params.has_prefix_less || intermediates.first() == Some(&b'<') => {
+                let count = params.get(0, 1).max(1) as usize;
+                let keep = self.grid.kitty_kbd_stack.len().saturating_sub(count);
+                self.grid.kitty_kbd_stack.truncate(keep);
+            }
+            b'u' if params.has_prefix_equals || intermediates.first() == Some(&b'=') => {
+                let flags = params.get(0, 0) as u8;
+                let mode = params.get(1, 1);
+                let top = self.grid.kitty_kbd_stack.last().copied().unwrap_or(0);
+                let new_flags = match mode {
+                    2 => top | flags,
+                    3 => top & !flags,
+                    _ => flags,
+                };
+                if let Some(last) = self.grid.kitty_kbd_stack.last_mut() {
+                    *last = new_flags;
+                } else {
+                    self.grid.kitty_kbd_stack.push(new_flags);
+                }
+            }
             // Mode Set/Reset (DECSET / DECRST)
             b'h' if is_private => {
                 for idx in 0..params.len() {
@@ -2327,5 +2512,84 @@ mod tests {
         let mut buf = [0u8; 64];
         let n = rustix::io::read(&pipe_r, &mut buf).unwrap();
         assert_eq!(&buf[..n], b"\x1b[1;5R");
+    }
+
+    #[test]
+    fn test_vte_rep_sgr_undercurl_and_osc_8_9_133_777() {
+        let mut grid = PaneGrid::new(40, 10, -1);
+        let mut scrollback = Buffer::new(100, 40).unwrap();
+        let mut viewport = Viewport::new(0, 0, 40, 10);
+        let mut status = PaneRecordStore::new();
+
+        let mut parser = SmuxParser::new();
+        let mut dispatcher = VteDispatcher {
+            grid: &mut grid,
+            scrollback: &mut scrollback,
+            viewport: &mut viewport,
+            status_store: &mut status,
+        };
+
+        // REP: 'A' followed by CSI 4 b -> "AAAAA"
+        parser.advance(&mut dispatcher, b"A\x1b[4b");
+        for col in 0..5 {
+            assert_eq!(dispatcher.grid.cell(0, col).codepoint, 'A' as u32);
+        }
+
+        // SGR 4:3 (curly underline) + SGR 58;2;255;0;0 (red underline color)
+        parser.advance(&mut dispatcher, b"\x1b[4:3;58;2;255;0;0mX\x1b[59;24m");
+        let c = dispatcher.grid.cell(0, 5);
+        assert_eq!((c.attr >> 8) & 0x7, 3);
+        assert_ne!(c.attr & 2, 0);
+        assert_eq!(dispatcher.grid.ul_color, 0);
+
+        // OSC 8, OSC 9;4, OSC 133, OSC 777
+        parser.advance(&mut dispatcher, b"\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\");
+        assert_eq!(dispatcher.grid.hyperlinks, vec!["https://example.com".to_string()]);
+        assert_eq!(dispatcher.grid.active_hyperlink, None);
+
+        parser.advance(&mut dispatcher, b"\x1b]9;4;1;42\x07");
+        assert_eq!(dispatcher.grid.osc9_progress, Some((1, 42)));
+        parser.advance(&mut dispatcher, b"\x1b]9;4;0\x07");
+        assert_eq!(dispatcher.grid.osc9_progress, None);
+
+        parser.advance(&mut dispatcher, b"\x1b]133;A\x07\x1b]133;D;0\x07");
+        assert_eq!(dispatcher.grid.semantic_prompts.len(), 2);
+        assert_eq!(dispatcher.grid.semantic_prompts[1].1, b'D');
+        assert_eq!(dispatcher.grid.semantic_prompts[1].2, Some(0));
+
+        parser.advance(&mut dispatcher, b"\x1b]777;notify;Build;Done\x07");
+        assert_eq!(dispatcher.grid.pending_notifications, vec![("Build".into(), "Done".into())]);
+    }
+
+    #[test]
+    fn test_vte_kitty_kbd_stack_and_apc_graphics_query() {
+        let (pipe_r, pipe_w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+        let mut grid = PaneGrid::new(40, 20, pipe_w.as_raw_fd());
+        let mut scrollback = Buffer::new(100, 40).unwrap();
+        let mut viewport = Viewport::new(0, 0, 40, 20);
+        let mut status = PaneRecordStore::new();
+
+        let mut parser = SmuxParser::new();
+        let mut dispatcher = VteDispatcher {
+            grid: &mut grid,
+            scrollback: &mut scrollback,
+            viewport: &mut viewport,
+            status_store: &mut status,
+        };
+
+        // Push Kitty keyboard flags 1, OR 2 (=3), query (?u), pop (<1), query (?u)
+        parser.advance(&mut dispatcher, b"\x1b[>1u\x1b[=2;2u\x1b[?u");
+        let mut buf = [0u8; 128];
+        let n = rustix::io::read(&pipe_r, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"\x1b[?3u");
+
+        parser.advance(&mut dispatcher, b"\x1b[<1u\x1b[?u");
+        let n2 = rustix::io::read(&pipe_r, &mut buf).unwrap();
+        assert_eq!(&buf[..n2], b"\x1b[?0u");
+
+        // Kitty Graphics query (a=q, i=31)
+        parser.advance(&mut dispatcher, b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\");
+        let n3 = rustix::io::read(&pipe_r, &mut buf).unwrap();
+        assert_eq!(&buf[..n3], b"\x1b_Gi=31;OK\x1b\\");
     }
 }
