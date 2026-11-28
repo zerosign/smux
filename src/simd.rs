@@ -133,6 +133,7 @@ pub fn diff_and_render_rows(
                 break;
             }
 
+            frame.ensure_sync_started();
             frame.cursor.move_to(col as u16, row as u16, frame.buf);
 
             let run_start = col;
@@ -142,9 +143,9 @@ pub fn diff_and_render_rows(
                 {
                     break;
                 }
-                back_row[col] = front_row[col];
                 if front_row[col].width == 0 && front_row[col].flags == 1 {
                     // Wide character spacer: do not emit anything to host terminal
+                    back_row[col] = front_row[col];
                     col += 1;
                     continue;
                 }
@@ -155,6 +156,30 @@ pub fn diff_and_render_rows(
                     frame.pen.sync(cell_fg, cell_bg, cell_attr, frame.buf);
                 }
                 let cp = front_row[col].codepoint;
+                // Space run-length coalescing via ECH + CUF (\x1b[nX\x1b[nC) for >= 10 blanks
+                if cp == 0 || cp == 32 {
+                    let mut blank_end = col + 1;
+                    while blank_end < cols {
+                        let c = &front_row[blank_end];
+                        if (c.codepoint != 0 && c.codepoint != 32)
+                            || c.flags == 1
+                            || c.bg_color != cell_bg
+                            || c.attr != cell_attr
+                            || *c == back_row[blank_end]
+                        {
+                            break;
+                        }
+                        blank_end += 1;
+                    }
+                    let blank_len = blank_end - col;
+                    if blank_len >= 10 {
+                        frame.buf.write_ech_cuf(blank_len as u16);
+                        back_row[col..blank_end].copy_from_slice(&front_row[col..blank_end]);
+                        col = blank_end;
+                        continue;
+                    }
+                }
+                back_row[col] = front_row[col];
                 // Direct ASCII fast-path: bypass char validation and utf8 encoding for standard 7-bit characters
                 if cp.wrapping_sub(32) <= (126 - 32) {
                     frame.buf.push(cp as u8);
@@ -219,5 +244,37 @@ mod tests {
         let out = String::from_utf8_lossy(scope.buf.as_bytes());
         assert!(out.contains("A  B"), "Expected bridged output 'A  B', got {:?}", out);
         assert_eq!(front, back);
+    }
+
+    #[test]
+    fn test_ech_cuf_coalescing_and_lazy_sync_framing() {
+        let cols = 25;
+        let front = vec![TerminalCell::SPACE; cols];
+        let mut back = vec![TerminalCell::new('Z', 0xFFFFFFFF, 0x00000000); cols];
+
+        let mut damage = DamageTracker::new();
+        damage.mark_row(0);
+
+        let mut buf = FrameBuffer::new();
+        let mut cursor = PhysicalCursor::UNKNOWN;
+        let mut pen = Pen::DEFAULT;
+        let scope = FrameScope::begin(&mut buf, &mut cursor, &mut pen);
+        let mut scope = scope;
+        diff_and_render_rows(&front, &mut back, &damage, cols, &mut scope);
+        scope.finish(0, 0, crate::cursor::CursorStyle::DEFAULT);
+
+        let out = String::from_utf8_lossy(buf.as_bytes());
+        assert!(out.contains("\x1b[?2026h"), "Expected sync start when cells changed");
+        assert!(out.contains("\x1b[25X\x1b[25C"), "Expected ECH+CUF, got {:?}", out);
+        assert!(out.contains("\x1b[?2026l"), "Expected sync end when cells changed");
+
+        // Second pass with zero cell changes: lazy sync must omit 2026h/2026l
+        let mut buf2 = FrameBuffer::new();
+        let mut scope2 = FrameScope::begin(&mut buf2, &mut cursor, &mut pen);
+        diff_and_render_rows(&front, &mut back, &damage, cols, &mut scope2);
+        scope2.finish(0, 0, crate::cursor::CursorStyle::DEFAULT);
+        let out2 = String::from_utf8_lossy(buf2.as_bytes());
+        assert!(!out2.contains("\x1b[?2026h"), "Did not expect 2026h on no-op frame: {:?}", out2);
+        assert!(!out2.contains("\x1b[?2026l"), "Did not expect 2026l on no-op frame: {:?}", out2);
     }
 }

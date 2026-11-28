@@ -100,6 +100,15 @@ impl FrameBuffer {
     }
 
     #[inline(always)]
+    pub fn write_ech_cuf(&mut self, count: u16) {
+        self.buf.extend_from_slice(b"\x1b[");
+        push_u16_ascii(&mut self.buf, count);
+        self.buf.extend_from_slice(b"X\x1b[");
+        push_u16_ascii(&mut self.buf, count);
+        self.buf.push(b'C');
+    }
+
+    #[inline(always)]
     pub fn extend_from_slice(&mut self, data: &[u8]) {
         self.buf.extend_from_slice(data);
     }
@@ -124,6 +133,7 @@ pub struct FrameScope<'a> {
     pub buf: &'a mut FrameBuffer,
     pub cursor: &'a mut PhysicalCursor,
     pub pen: &'a mut Pen,
+    sync_started: bool,
     finished: bool,
 }
 
@@ -134,14 +144,23 @@ impl<'a> FrameScope<'a> {
         pen: &'a mut Pen,
     ) -> Self {
         buf.clear();
-        buf.write_str("\x1b[?2026h\x1b[?25l"); // Begin Mode 2026 Synchronous Update & Hide cursor during frame redraw
-        cursor.visible = false;
 
         Self {
             buf,
             cursor,
             pen,
+            sync_started: false,
             finished: false,
+        }
+    }
+
+    #[inline(always)]
+    pub fn ensure_sync_started(&mut self) {
+        if !self.sync_started {
+            self.sync_started = true;
+            // Begin Mode 2026 Synchronous Update & Hide cursor during frame redraw
+            self.buf.write_str("\x1b[?2026h\x1b[?25l");
+            self.cursor.visible = false;
         }
     }
 
@@ -166,7 +185,9 @@ impl<'a> FrameScope<'a> {
 
         self.cursor.move_to(target_cursor_col, target_cursor_row, self.buf);
         self.cursor.sync_style(target_style, self.buf);
-        self.buf.write_str("\x1b[?2026l"); // End Mode 2026 Synchronous Update
+        if self.sync_started {
+            self.buf.write_str("\x1b[?2026l"); // End Mode 2026 Synchronous Update
+        }
 
         self.finished = true;
     }

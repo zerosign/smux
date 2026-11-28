@@ -1,3 +1,5 @@
+use std::simd::prelude::SimdUint;
+
 use crate::parser::{CsiParams, TerminalHandler};
 
 use crate::cell::TerminalCell;
@@ -701,11 +703,30 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                 };
 
                 if !has_wide {
-                    // Vectorized fast-path: template pre-computed ahead-of-time in Pen
+                    // Explicit std::simd 4-lane u8 -> u32 widening into pre-computed Pen template
                     let mut cell = self.grid.pen.ascii_template;
-                    for (offset, &b) in chunk.iter().enumerate() {
-                        cell.codepoint = b as u32;
-                        self.grid.cells[start_idx + offset] = cell;
+                    let mut offset = 0;
+                    let dst = &mut self.grid.cells[start_idx..end_idx];
+                    while offset + 4 <= to_write {
+                        let cps = std::simd::Simd::<u8, 4>::from_slice(&chunk[offset..offset + 4]).cast::<u32>();
+                        let mut c0 = cell;
+                        let mut c1 = cell;
+                        let mut c2 = cell;
+                        let mut c3 = cell;
+                        c0.codepoint = cps[0];
+                        c1.codepoint = cps[1];
+                        c2.codepoint = cps[2];
+                        c3.codepoint = cps[3];
+                        dst[offset] = c0;
+                        dst[offset + 1] = c1;
+                        dst[offset + 2] = c2;
+                        dst[offset + 3] = c3;
+                        offset += 4;
+                    }
+                    while offset < to_write {
+                        cell.codepoint = chunk[offset] as u32;
+                        dst[offset] = cell;
+                        offset += 1;
                     }
                 } else {
                     // Safe fallback for wide-character overwrites

@@ -1956,20 +1956,13 @@ impl Session {
                     let copy_len = row.len().min(inner_w);
                     let src_cells = &row[..copy_len];
                     let front_row = self.compositor.front_row_mut(screen_r);
-                    if is_single_pane {
-                        front_row[..copy_len].copy_from_slice(src_cells);
-                        if copy_len < inner_w {
-                            front_row[copy_len..inner_w].fill(TerminalCell::default());
-                        }
-                    } else {
-                        for (c, &cell) in src_cells.iter().enumerate() {
-                            if inner_x + c < self.screen_cols as usize {
-                                front_row[inner_x + c] = cell;
-                            }
-                        }
-                        // Clear remaining columns on this row to prevent ghost characters
-                        for c in (inner_x + copy_len)..(inner_x + inner_w).min(self.screen_cols as usize) {
-                            front_row[c] = TerminalCell::default();
+                    let dst_end = (inner_x + inner_w).min(self.screen_cols as usize);
+                    if inner_x < dst_end {
+                        let avail = dst_end - inner_x;
+                        let n = copy_len.min(avail);
+                        front_row[inner_x..inner_x + n].copy_from_slice(&src_cells[..n]);
+                        if n < avail {
+                            front_row[inner_x + n..dst_end].fill(TerminalCell::default());
                         }
                     }
                     self.compositor.damage.mark_row(screen_r);
@@ -1988,19 +1981,13 @@ impl Session {
                     let line_cells = pane.get_abs_line_cells(line_idx);
                     let front_row = self.compositor.front_row_mut(screen_r);
                     let copy_len = line_cells.len().min(inner_w);
-                    if is_single_pane {
-                        front_row[..copy_len].copy_from_slice(&line_cells[..copy_len]);
-                        if copy_len < inner_w {
-                            front_row[copy_len..inner_w].fill(TerminalCell::default());
-                        }
-                    } else {
-                        for c in 0..copy_len {
-                            if inner_x + c < self.screen_cols as usize {
-                                front_row[inner_x + c] = line_cells[c];
-                            }
-                        }
-                        for c in (inner_x + copy_len)..(inner_x + inner_w).min(self.screen_cols as usize) {
-                            front_row[c] = TerminalCell::default();
+                    let dst_end = (inner_x + inner_w).min(self.screen_cols as usize);
+                    if inner_x < dst_end {
+                        let avail = dst_end - inner_x;
+                        let n = copy_len.min(avail);
+                        front_row[inner_x..inner_x + n].copy_from_slice(&line_cells[..n]);
+                        if n < avail {
+                            front_row[inner_x + n..dst_end].fill(TerminalCell::default());
                         }
                     }
                     self.compositor.damage.mark_row(screen_r);
