@@ -848,10 +848,11 @@ fn main() -> io::Result<()> {
         .insert_source(signals, move |event, _metadata, session| {
             match event.signal() {
                 Signal::SIGWINCH => {
-                    if let Ok(new_ws) = rustix::termios::tcgetwinsize(rustix::stdio::stdout()) {
-                        if new_ws.ws_col > 0 && new_ws.ws_row > 0 {
-                            session.handle_resize(new_ws.ws_col, new_ws.ws_row);
-                        }
+                    if let Ok(new_ws) = rustix::termios::tcgetwinsize(rustix::stdio::stdout())
+                        && new_ws.ws_col > 0
+                        && new_ws.ws_row > 0
+                    {
+                        session.handle_resize(new_ws.ws_col, new_ws.ws_row);
                     }
                 }
                 Signal::SIGCHLD => {
@@ -859,11 +860,10 @@ fn main() -> io::Result<()> {
                     // does not report EOF/EIO (slave held open by background job).
                     session.reap_children();
                 }
-                Signal::SIGINT | Signal::SIGTERM => {}
                 _ => {}
             }
         })
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+        .map_err(|e| io::Error::other(e.to_string()))?;
 
     // Enter Host Terminal Raw Mode (RAII Exit Guard)
     let _guard = TerminalGuard::enter_raw_mode()?;
@@ -888,7 +888,7 @@ fn main() -> io::Result<()> {
 
         event_loop
             .dispatch(timeout, &mut session)
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+            .map_err(|e| io::Error::other(e.to_string()))?;
 
         if session.should_exit {
             log::info!("Session should_exit is true, exiting event loop");
@@ -899,7 +899,7 @@ fn main() -> io::Result<()> {
             .tabs
             .get(session.active_tab_idx)
             .and_then(|t| t.panes.get(&t.active_pane_id))
-            .map_or(false, |p| p.grid.modes().sync_output());
+            .is_some_and(|p| p.grid.modes().sync_output());
 
         if session.needs_render {
             let now = std::time::Instant::now();

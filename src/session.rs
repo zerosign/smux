@@ -69,6 +69,14 @@ impl Pane {
     }
 
     #[inline(always)]
+    pub fn notify_focus(&self, focused: bool) {
+        if self.grid.modes().focus_reporting() {
+            let seq: &[u8] = if focused { b"\x1b[I" } else { b"\x1b[O" };
+            let _ = rustix::io::write(&self.pty_master, seq);
+        }
+    }
+
+    #[inline(always)]
     pub fn content_rect(&self) -> Rect {
         Rect::new(
             self.viewport.x,
@@ -422,41 +430,8 @@ impl Session {
             )?;
             let viewport = Viewport::new(0, base_y, cols, rows);
             let rect = Rect::new(0, base_y, cols, rows);
-            let raw_fd = pty_pair.master.as_raw_fd();
             let mut pane = Pane::new(pane_id, child_pid, pty_pair.master, viewport, 2000)?;
-
-            let source = Generic::new(
-                unsafe { BorrowedFd::borrow_raw(raw_fd) },
-                Interest::READ,
-                Mode::Level,
-            );
-
-            let token = self
-                .loop_handle
-                .insert_source(source, move |_readiness, _fd, session| {
-                    session.handle_pty_read(pane_id);
-                    Ok(PostAction::Continue)
-                })
-                .map_err(|_e| io::Error::new(io::ErrorKind::Other, "Failed to register PTY with calloop"))?;
-
-            pane.token = Some(token);
-
-            if child_pid > 0 {
-                if let Some(pid) = Pid::from_raw(child_pid as i32) {
-                    if let Ok(pfd) = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::NONBLOCK) {
-                        let pidfd_source = Generic::new(pfd, Interest::READ, Mode::Level);
-                        let ptoken = self
-                            .loop_handle
-                            .insert_source(pidfd_source, move |_readiness, _fd, session| {
-                                log::info!("pidfd signaled exit for child_pid {} in pane_id {}", child_pid, pane_id);
-                                session.handle_child_exit(pane_id);
-                                Ok(PostAction::Remove)
-                            })
-                            .ok();
-                        pane.pidfd_token = ptoken;
-                    }
-                }
-            }
+            self.register_pane_sources(&mut pane)?;
 
             tab.bsp_arena = BspArena::new(pane_id, rect);
             tab.panes.insert(pane_id, pane);
@@ -556,11 +531,11 @@ impl Session {
     }
 
     pub fn resize_active_pane(&mut self, dir: ResizeDirection, delta: u16) {
-        if let Some(tab) = self.tabs.get_mut(self.active_tab_idx) {
-            if tab.resize_active_pane(dir, delta) {
-                self.invalidate_all_panes();
-                self.needs_render = true;
-            }
+        if let Some(tab) = self.tabs.get_mut(self.active_tab_idx)
+            && tab.resize_active_pane(dir, delta)
+        {
+            self.invalidate_all_panes();
+            self.needs_render = true;
         }
     }
 
@@ -623,68 +598,36 @@ impl Session {
         let pane = active_tab.panes.get(&active_tab.active_pane_id)?;
 
         // Priority 1: OSC 7 reported working directory
-        if let Some(cwd) = pane.grid.host().cwd() {
-            if cwd.is_dir() {
-                return Some(cwd.clone());
-            }
+        if let Some(cwd) = pane.grid.host().cwd()
+            && cwd.is_dir()
+        {
+            return Some(cwd.clone());
         }
 
         // Priority 2: Fallback to reading /proc/<child_pid>/cwd via kernel procfs
-        if pane.child_pid > 0 {
-            if let Ok(link) = std::fs::read_link(format!("/proc/{}/cwd", pane.child_pid)) {
-                if link.is_dir() {
-                    return Some(link);
-                }
-            }
+        if pane.child_pid > 0
+            && let Ok(link) = std::fs::read_link(format!("/proc/{}/cwd", pane.child_pid))
+            && link.is_dir()
+        {
+            return Some(link);
         }
 
         None
     }
 
-    /// Emits FocusOut (\x1b[O) to previous pane and FocusIn (\x1b[I) to newly focused pane
-    /// if DEC Mode 1004 (Focus Reporting) was requested by child applications (e.g. Neovim, fish).
-    pub fn update_pane_focus(&mut self, prev_pane_id: u32, next_pane_id: u32) {
-        if prev_pane_id == next_pane_id {
-            return;
+    #[inline(always)]
+    fn pane(&self, pane_id: u32) -> Option<&Pane> {
+        if pane_id == 0 {
+            return None;
         }
-
-        // 1. Emit FocusOut (\x1b[O) to previous pane
-        if prev_pane_id > 0 {
-            if let Some(tab_idx) = self.locate_pane(prev_pane_id) {
-                if let Some(pane) = self.tabs[tab_idx].panes.get(&prev_pane_id) {
-                    if pane.grid.modes().focus_reporting() {
-                        let _ = rustix::io::write(&pane.pty_master, b"\x1b[O");
-                        log::trace!("Emitted FocusOut (\\x1b[O) to pane #{}", prev_pane_id);
-                    }
-                }
-            }
-        }
-
-        // 2. Emit FocusIn (\x1b[I) to newly focused pane
-        if next_pane_id > 0 {
-            if let Some(tab_idx) = self.locate_pane(next_pane_id) {
-                if let Some(pane) = self.tabs[tab_idx].panes.get(&next_pane_id) {
-                    if pane.grid.modes().focus_reporting() {
-                        let _ = rustix::io::write(&pane.pty_master, b"\x1b[I");
-                        log::trace!("Emitted FocusIn (\\x1b[I) to pane #{}", next_pane_id);
-                    }
-                }
-            }
-        }
+        let tab_idx = self.locate_pane(pane_id)?;
+        self.tabs[tab_idx].panes.get(&pane_id)
     }
 
-    pub fn add_pane(
-        &mut self,
-        child_pid: u32,
-        pty_master: OwnedFd,
-        viewport: Viewport,
-    ) -> io::Result<u32> {
-        let pane_id = self.next_pane_id;
-        self.next_pane_id += 1;
-
-        let rect = Rect::new(viewport.x, viewport.y, viewport.width, viewport.height);
-        let raw_fd = pty_master.as_raw_fd();
-        let mut pane = Pane::new(pane_id, child_pid, pty_master, viewport, 2000)?;
+    fn register_pane_sources(&self, pane: &mut Pane) -> io::Result<()> {
+        let pane_id = pane.id;
+        let child_pid = pane.child_pid;
+        let raw_fd = pane.pty_master.as_raw_fd();
 
         let source = Generic::new(
             unsafe { BorrowedFd::borrow_raw(raw_fd) },
@@ -698,26 +641,53 @@ impl Session {
                 session.handle_pty_read(pane_id);
                 Ok(PostAction::Continue)
             })
-            .map_err(|_e| io::Error::new(io::ErrorKind::Other, "Failed to register PTY with calloop"))?;
+            .map_err(|_e| io::Error::other("Failed to register PTY with calloop"))?;
 
         pane.token = Some(token);
 
-        if child_pid > 0 {
-            if let Some(pid) = Pid::from_raw(child_pid as i32) {
-                if let Ok(pfd) = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::NONBLOCK) {
-                    let pidfd_source = Generic::new(pfd, Interest::READ, Mode::Level);
-                    let ptoken = self
-                        .loop_handle
-                        .insert_source(pidfd_source, move |_readiness, _fd, session| {
-                            log::info!("pidfd signaled exit for child_pid {} in pane_id {}", child_pid, pane_id);
-                            session.handle_child_exit(pane_id);
-                            Ok(PostAction::Remove)
-                        })
-                        .ok();
-                    pane.pidfd_token = ptoken;
-                }
-            }
+        if child_pid > 0
+            && let Some(pid) = Pid::from_raw(child_pid as i32)
+            && let Ok(pfd) = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::NONBLOCK)
+        {
+            let pidfd_source = Generic::new(pfd, Interest::READ, Mode::Level);
+            pane.pidfd_token = self
+                .loop_handle
+                .insert_source(pidfd_source, move |_readiness, _fd, session| {
+                    log::info!("pidfd signaled exit for child_pid {} in pane_id {}", child_pid, pane_id);
+                    session.handle_child_exit(pane_id);
+                    Ok(PostAction::Remove)
+                })
+                .ok();
         }
+        Ok(())
+    }
+
+    /// Emits FocusOut (\x1b[O) to previous pane and FocusIn (\x1b[I) to newly focused pane
+    /// if DEC Mode 1004 (Focus Reporting) was requested by child applications (e.g. Neovim, fish).
+    pub fn update_pane_focus(&mut self, prev_pane_id: u32, next_pane_id: u32) {
+        if prev_pane_id == next_pane_id {
+            return;
+        }
+        if let Some(prev) = self.pane(prev_pane_id) {
+            prev.notify_focus(false);
+        }
+        if let Some(next) = self.pane(next_pane_id) {
+            next.notify_focus(true);
+        }
+    }
+
+    pub fn add_pane(
+        &mut self,
+        child_pid: u32,
+        pty_master: OwnedFd,
+        viewport: Viewport,
+    ) -> io::Result<u32> {
+        let pane_id = self.next_pane_id;
+        self.next_pane_id += 1;
+
+        let rect = Rect::new(viewport.x, viewport.y, viewport.width, viewport.height);
+        let mut pane = Pane::new(pane_id, child_pid, pty_master, viewport, 2000)?;
+        self.register_pane_sources(&mut pane)?;
 
         let active_tab = &mut self.tabs[self.active_tab_idx];
         if active_tab.bsp_arena.is_empty() {
@@ -772,44 +742,11 @@ impl Session {
         let (_r1, r2) = active_tab
             .bsp_arena
             .split_pane(target_pane_id, new_pane_id, axis, 0.5)
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+            .map_err(io::Error::other)?;
 
-        let raw_fd = pty_master.as_raw_fd();
         let viewport = Viewport::new(r2.x, r2.y, r2.width, r2.height);
         let mut new_pane = Pane::new(new_pane_id, child_pid, pty_master, viewport, 2000)?;
-
-        let source = Generic::new(
-            unsafe { BorrowedFd::borrow_raw(raw_fd) },
-            Interest::READ,
-            Mode::Level,
-        );
-
-        let token = self
-            .loop_handle
-            .insert_source(source, move |_readiness, _fd, session| {
-                session.handle_pty_read(new_pane_id);
-                Ok(PostAction::Continue)
-            })
-            .map_err(|_e| io::Error::new(io::ErrorKind::Other, "Failed to register PTY with calloop"))?;
-
-        new_pane.token = Some(token);
-
-        if child_pid > 0 {
-            if let Some(pid) = Pid::from_raw(child_pid as i32) {
-                if let Ok(pfd) = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::NONBLOCK) {
-                    let pidfd_source = Generic::new(pfd, Interest::READ, Mode::Level);
-                    let ptoken = self
-                        .loop_handle
-                        .insert_source(pidfd_source, move |_readiness, _fd, session| {
-                            log::info!("pidfd signaled exit for child_pid {} in pane_id {}", child_pid, new_pane_id);
-                            session.handle_child_exit(new_pane_id);
-                            Ok(PostAction::Remove)
-                        })
-                        .ok();
-                    new_pane.pidfd_token = ptoken;
-                }
-            }
-        }
+        self.register_pane_sources(&mut new_pane)?;
 
         let active_tab = &mut self.tabs[self.active_tab_idx];
         active_tab.panes.insert(new_pane_id, new_pane);
@@ -1681,22 +1618,18 @@ impl Session {
             }
         };
 
-        if let MouseEventKind::Press(MouseButton::Left) = event.kind {
-            if active_tab.active_pane_id != pane_id {
-                let prev_id = active_tab.active_pane_id;
-                active_tab.active_pane_id = pane_id;
-                if let Some(prev) = active_tab.panes.get(&prev_id) {
-                    if prev.grid.modes().focus_reporting() {
-                        let _ = rustix::io::write(&prev.pty_master, b"\x1b[O");
-                    }
-                }
-                if let Some(next) = active_tab.panes.get(&pane_id) {
-                    if next.grid.modes().focus_reporting() {
-                        let _ = rustix::io::write(&next.pty_master, b"\x1b[I");
-                    }
-                }
-                self.needs_render = true;
+        if let MouseEventKind::Press(MouseButton::Left) = event.kind
+            && active_tab.active_pane_id != pane_id
+        {
+            let prev_id = active_tab.active_pane_id;
+            active_tab.active_pane_id = pane_id;
+            if let Some(prev) = active_tab.panes.get(&prev_id) {
+                prev.notify_focus(false);
             }
+            if let Some(next) = active_tab.panes.get(&pane_id) {
+                next.notify_focus(true);
+            }
+            self.needs_render = true;
         }
 
         let pane = match active_tab.panes.get_mut(&pane_id) {

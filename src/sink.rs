@@ -262,7 +262,7 @@ impl HostStdout {
             match writev(&self.fd, &slices) {
                 Ok(0) => break,
                 Ok(n) => bytes = &bytes[n..],
-                Err(Errno::AGAIN) | Err(Errno::INTR) => {
+                Err(Errno::AGAIN | Errno::INTR) => {
                     let mut pollfd = [PollFd::new(&self.fd, PollFlags::OUT)];
                     let timeout = rustix::time::Timespec {
                         tv_sec: 0,
@@ -286,7 +286,7 @@ impl HostStdout {
             match write(&self.fd, slice) {
                 Ok(0) => break,
                 Ok(n) => slice = &slice[n..],
-                Err(Errno::AGAIN) | Err(Errno::INTR) => continue,
+                Err(Errno::AGAIN | Errno::INTR) => continue,
                 Err(e) => return Err(e.into()),
             }
         }
