@@ -1851,7 +1851,7 @@ impl Session {
                 if is_active {
                     if curr < self.screen_cols as usize {
                         let mut bullet = TerminalCell::new('●', self.theme.tab_bullet, self.theme.tab_bar_bg);
-                        bullet.attr = 1; // bold
+                        bullet.attr = crate::pen::attr::BOLD;
                         front_bar[curr] = bullet;
                         curr += 1;
                     }
@@ -1862,7 +1862,7 @@ impl Session {
                     for ch in item.title.chars() {
                         if curr < self.screen_cols as usize {
                             let mut c = TerminalCell::new(ch, self.theme.tab_active_fg, self.theme.tab_bar_bg);
-                            c.attr = 1; // bold
+                            c.attr = crate::pen::attr::BOLD;
                             front_bar[curr] = c;
                             curr += 1;
                         }
@@ -1964,7 +1964,7 @@ impl Session {
                 let screen_r = clipped.y as usize + r;
                 let front_row = self.compositor.front_row_mut(screen_r);
                 for cell in &mut front_row[x0 + c_start..x0 + c_end] {
-                    cell.attr |= 4; // reverse video
+                    cell.attr |= crate::pen::attr::REVERSE;
                     cell.bg_color = self.theme.selection_bg;
                     cell.fg_color = self.theme.selection_fg;
                 }

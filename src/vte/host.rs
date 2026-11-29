@@ -172,15 +172,7 @@ impl<'a, R: ReplySink> OscHandler<'a, R> {
             }
             11 => {
                 if payload == b"?" {
-                    let (r, g, b) = match self.cursor.pen.bg {
-                        c if (c & 0xFF_00_00_00) == crate::pen::color::TAG_RGB => {
-                            let r = ((c >> 16) & 0xFF) as u8;
-                            let g = ((c >> 8) & 0xFF) as u8;
-                            let b = (c & 0xFF) as u8;
-                            (r, g, b)
-                        }
-                        _ => (0, 0, 0),
-                    };
+                    let (r, g, b) = crate::pen::color::unpack_rgb(self.cursor.pen.bg).unwrap_or((0, 0, 0));
                     let response = format!(
                         "\x1b]11;rgb:{:02x}{:02x}/{:02x}{:02x}/{:02x}{:02x}\x1b\\",
                         r, r, g, g, b, b

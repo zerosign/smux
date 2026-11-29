@@ -446,7 +446,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             if end_idx <= self.grid.screen.cells.len() {
                 // Ahead-of-time check: does this row contain any wide characters?
                 let has_wide = self.grid.is_row_wide(cur_row) && {
-                    if (start_idx > 0 && self.grid.screen.cells[start_idx].flags == 1)
+                    if (start_idx > 0 && self.grid.screen.cells[start_idx].flags == FLAG_WIDE_SPACER)
                         || (end_idx < self.grid.screen.cells.len() && self.grid.screen.cells[end_idx - 1].width == 2)
                     {
                         true
@@ -486,7 +486,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                     let template = self.grid.cursor.pen.ascii_template;
                     for (offset, &b) in chunk.iter().enumerate() {
                         let cell_idx = start_idx + offset;
-                        if self.grid.screen.cells[cell_idx].flags == 1 && (self.grid.cursor.col + offset) > 0 {
+                        if self.grid.screen.cells[cell_idx].flags == FLAG_WIDE_SPACER && (self.grid.cursor.col + offset) > 0 {
                             self.grid.screen.cells[cell_idx - 1] = TerminalCell::default();
                         }
                         let was_wide = self.grid.screen.cells[cell_idx].width == 2;
@@ -632,7 +632,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                     let mut spacer = TerminalCell::new(' ', self.grid.cursor.pen.fg, self.grid.cursor.pen.bg);
                     spacer.attr = self.grid.cursor.pen.attr;
                     spacer.width = 0;
-                    spacer.flags = 1; // Wide character continuation spacer
+                    spacer.flags = FLAG_WIDE_SPACER;
                     self.grid.screen.cells[idx + 1] = spacer;
                 }
             } else if was_wide && idx + 1 < self.grid.screen.cells.len() {

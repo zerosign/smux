@@ -123,16 +123,13 @@ pub fn diff_and_render_rows(
 
 #[inline(always)]
 fn emit_ul_color(ul: u32, buf: &mut crate::sink::FrameBuffer) {
-    if (ul & 0xFF_00_00_00) == crate::pen::color::TAG_RGB {
-        let r = ((ul >> 16) & 0xFF) as u8;
-        let g = ((ul >> 8) & 0xFF) as u8;
-        let b = (ul & 0xFF) as u8;
+    if let Some((r, g, b)) = crate::pen::color::unpack_rgb(ul) {
         buf.write_str(&format!("\x1b[58;2;{};{};{}m", r, g, b));
-    } else if (ul & 0xFF_00_00_00) == crate::pen::color::TAG_256 {
-        let idx = (ul & 0xFF) as u8;
-        buf.write_str(&format!("\x1b[58;5;{}m", idx));
-    } else if (ul & 0xFF_00_00_00) == crate::pen::color::TAG_ANSI {
-        let idx = (ul & 0xFF) as u8;
+    } else if matches!(
+        crate::pen::color::tag(ul),
+        crate::pen::color::TAG_256 | crate::pen::color::TAG_ANSI
+    ) {
+        let idx = crate::pen::color::index(ul);
         buf.write_str(&format!("\x1b[58;5;{}m", idx));
     }
 }
@@ -389,7 +386,7 @@ mod tests {
         let mut back = vec![TerminalCell::SPACE; cols];
 
         let mut c0 = TerminalCell::new('A', 0xFFFFFFFF, 0x00000000);
-        c0.attr = 2 | (3 << 8); // curly underline
+        c0.attr = crate::pen::attr::underline_with_style(3); // curly underline
         c0.flags = FLAG_UL_COLOR | FLAG_HYPERLINK;
         front[0] = c0;
 

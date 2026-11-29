@@ -175,7 +175,7 @@ impl ChooseTreeState {
         for ch in title_prefix.chars() {
             if curr_col < box_x + box_w - 1 && curr_col < screen_cols {
                 let mut cell = TerminalCell::new(ch, theme.overlay_title, border_bg);
-                cell.attr = 1; // bold
+                cell.attr = crate::pen::attr::BOLD; // bold
                 top_row[curr_col] = cell;
                 curr_col += 1;
             }
@@ -228,7 +228,7 @@ impl ChooseTreeState {
                         };
                         let mut cell = TerminalCell::new(ch, fg, bg);
                         if is_selected {
-                            cell.attr = 1;
+                            cell.attr = crate::pen::attr::BOLD;
                         }
                         row_cells[c_idx] = cell;
                         c_idx += 1;
@@ -250,7 +250,7 @@ impl ChooseTreeState {
                     if c_idx < box_x + box_w - 1 && c_idx < screen_cols {
                         let mut cell = TerminalCell::new(ch, title_fg, bg);
                         if is_selected || entry.depth == 0 || entry.is_stashed {
-                            cell.attr = 1;
+                            cell.attr = crate::pen::attr::BOLD;
                         }
                         row_cells[c_idx] = cell;
                         c_idx += 1;
@@ -283,7 +283,7 @@ impl ChooseTreeState {
                     for ch in active_str.chars() {
                         if c_idx < box_x + box_w - 1 && c_idx < screen_cols {
                             let mut cell = TerminalCell::new(ch, theme.overlay_active_badge, bg);
-                            cell.attr = 1;
+                            cell.attr = crate::pen::attr::BOLD;
                             row_cells[c_idx] = cell;
                             c_idx += 1;
                         }
@@ -293,7 +293,7 @@ impl ChooseTreeState {
                     for ch in stashed_str.chars() {
                         if c_idx < box_x + box_w - 1 && c_idx < screen_cols {
                             let mut cell = TerminalCell::new(ch, theme.overlay_stashed_badge, bg);
-                            cell.attr = 1;
+                            cell.attr = crate::pen::attr::BOLD;
                             row_cells[c_idx] = cell;
                             c_idx += 1;
                         }

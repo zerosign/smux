@@ -453,7 +453,7 @@ use super::sgr::xterm_256_to_rgb;
 
         // 1. Set TrueColor BG (e.g. #27272E) and reverse video
         parser.advance(&mut dispatcher, b"\x1b[7;48;2;39;39;46m");
-        assert_eq!(dispatcher.grid.cursor.pen.attr & 4, 4);
+        assert_eq!(dispatcher.grid.cursor.pen.attr & crate::pen::attr::REVERSE, crate::pen::attr::REVERSE);
         assert_eq!(dispatcher.grid.cursor.pen.bg, crate::pen::color::rgb(39, 39, 46));
 
         // 2. Erase line (EL 0) should erase with active pen bg (BCE)
@@ -675,8 +675,8 @@ use super::sgr::xterm_256_to_rgb;
         // SGR 4:3 (curly underline) + SGR 58;2;255;0;0 (red underline color)
         parser.advance(&mut dispatcher, b"\x1b[4:3;58;2;255;0;0mX\x1b[59;24m");
         let c = dispatcher.grid.cell(0, 5);
-        assert_eq!((c.attr >> 8) & 0x7, 3);
-        assert_ne!(c.attr & 2, 0);
+        assert_eq!(crate::pen::attr::underline_style(c.attr), 3);
+        assert_ne!(c.attr & crate::pen::attr::UNDERLINE, 0);
         assert_eq!(dispatcher.grid.extras.ul_color(), 0);
 
         // OSC 8, OSC 9;4, OSC 133, OSC 777

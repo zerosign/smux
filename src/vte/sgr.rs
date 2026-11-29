@@ -83,27 +83,20 @@ impl<'a> SgrHandler<'a> {
                     *self.pen = Pen::DEFAULT;
                     self.extras.set_ul_color(0);
                 }
-                1 => self.pen.attr |= 1,
+                1 => self.pen.set_bold(true),
                 4 => {
-                    if i + 1 < params.len() && params.is_subparam(i + 1) {
-                        let style = params.values[i + 1];
-                        match style {
-                            0 => self.pen.attr &= !(2 | 0x0700),
-                            1 => self.pen.attr = (self.pen.attr & !0x0700) | 2,
-                            2..=5 => {
-                                self.pen.attr = (self.pen.attr & !0x0700) | 2 | ((style & 0x7) << 8);
-                            }
-                            _ => self.pen.attr = (self.pen.attr & !0x0700) | 2,
-                        }
+                    let style = if i + 1 < params.len() && params.is_subparam(i + 1) {
                         i += 1;
+                        params.values[i]
                     } else {
-                        self.pen.attr = (self.pen.attr & !0x0700) | 2;
-                    }
+                        1
+                    };
+                    self.pen.set_underline_style(style);
                 }
-                7 => self.pen.attr |= 4,
-                22 => self.pen.attr &= !1,
-                24 => self.pen.attr &= !(2 | 0x0700),
-                27 => self.pen.attr &= !4,
+                7 => self.pen.set_reverse(true),
+                22 => self.pen.set_bold(false),
+                24 => self.pen.clear_underline(),
+                27 => self.pen.set_reverse(false),
                 58 => {
                     if let Some((color, consumed)) = parse_sgr_color(params, i) {
                         self.extras.set_ul_color(color);

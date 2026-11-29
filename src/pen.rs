@@ -5,6 +5,7 @@ pub mod color {
     pub const DEFAULT_FG: u32 = 0x00_00_00_00;
     pub const DEFAULT_BG: u32 = 0x00_00_00_00;
 
+    pub const TAG_MASK: u32 = 0xFF_00_00_00;
     pub const TAG_ANSI: u32 = 0x01_00_00_00;
     pub const TAG_256: u32 = 0x02_00_00_00;
     pub const TAG_RGB: u32 = 0x03_00_00_00;
@@ -22,6 +23,44 @@ pub mod color {
     #[inline(always)]
     pub const fn rgb(r: u8, g: u8, b: u8) -> u32 {
         TAG_RGB | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
+    }
+
+    #[inline(always)]
+    pub const fn tag(c: u32) -> u32 {
+        c & TAG_MASK
+    }
+
+    #[inline(always)]
+    pub const fn index(c: u32) -> u8 {
+        (c & 0xFF) as u8
+    }
+
+    #[inline(always)]
+    pub const fn unpack_rgb(c: u32) -> Option<(u8, u8, u8)> {
+        if (c & TAG_MASK) == TAG_RGB {
+            Some((((c >> 16) & 0xFF) as u8, ((c >> 8) & 0xFF) as u8, (c & 0xFF) as u8))
+        } else {
+            None
+        }
+    }
+}
+
+pub mod attr {
+    pub const BOLD: u16 = 1 << 0;
+    pub const UNDERLINE: u16 = 1 << 1;
+    pub const REVERSE: u16 = 1 << 2;
+    pub const UNDERLINE_STYLE_SHIFT: u16 = 8;
+    pub const UNDERLINE_STYLE_MASK: u16 = 0x07 << UNDERLINE_STYLE_SHIFT;
+    pub const UNDERLINE_ALL: u16 = UNDERLINE | UNDERLINE_STYLE_MASK;
+
+    #[inline(always)]
+    pub const fn underline_with_style(style: u16) -> u16 {
+        UNDERLINE | ((style & 0x7) << UNDERLINE_STYLE_SHIFT)
+    }
+
+    #[inline(always)]
+    pub const fn underline_style(attr: u16) -> u16 {
+        (attr & UNDERLINE_STYLE_MASK) >> UNDERLINE_STYLE_SHIFT
     }
 }
 
@@ -47,6 +86,39 @@ impl Pen {
             bg_color: color::DEFAULT_BG,
         },
     };
+
+    #[inline(always)]
+    pub fn set_bold(&mut self, enable: bool) {
+        if enable {
+            self.attr |= attr::BOLD;
+        } else {
+            self.attr &= !attr::BOLD;
+        }
+    }
+
+    #[inline(always)]
+    pub fn set_reverse(&mut self, enable: bool) {
+        if enable {
+            self.attr |= attr::REVERSE;
+        } else {
+            self.attr &= !attr::REVERSE;
+        }
+    }
+
+    #[inline(always)]
+    pub fn clear_underline(&mut self) {
+        self.attr &= !attr::UNDERLINE_ALL;
+    }
+
+    #[inline(always)]
+    pub fn set_underline_style(&mut self, style: u16) {
+        self.attr &= !attr::UNDERLINE_STYLE_MASK;
+        match style {
+            0 => self.attr &= !attr::UNDERLINE,
+            2..=5 => self.attr |= attr::underline_with_style(style),
+            _ => self.attr |= attr::UNDERLINE,
+        }
+    }
 
     #[inline(always)]
     pub fn update_template(&mut self) {
@@ -77,31 +149,31 @@ impl Pen {
             self.attr = 0;
             self.fg = color::DEFAULT_FG;
             self.bg = color::DEFAULT_BG;
-            if (attr & 1) != 0 {
+            if (attr & attr::BOLD) != 0 {
                 out.write_str("\x1b[1m");
-                self.attr |= 1;
+                self.attr |= attr::BOLD;
             }
-            if (attr & 2) != 0 {
-                match (attr >> 8) & 0x7 {
+            if (attr & attr::UNDERLINE) != 0 {
+                match attr::underline_style(attr) {
                     2 => out.write_str("\x1b[4:2m"),
                     3 => out.write_str("\x1b[4:3m"),
                     4 => out.write_str("\x1b[4:4m"),
                     5 => out.write_str("\x1b[4:5m"),
                     _ => out.write_str("\x1b[4m"),
                 }
-                self.attr |= attr & (2 | 0x0700);
+                self.attr |= attr & attr::UNDERLINE_ALL;
             }
-            if (attr & 4) != 0 {
+            if (attr & attr::REVERSE) != 0 {
                 out.write_str("\x1b[7m");
-                self.attr |= 4;
+                self.attr |= attr::REVERSE;
             }
         }
 
         if self.fg != fg {
             if fg == color::DEFAULT_FG || fg == 0xFFFFFFFF {
                 out.write_str("\x1b[39m");
-            } else if (fg & 0xFF_00_00_00) == color::TAG_ANSI {
-                let idx = (fg & 0xFF) as u8;
+            } else if color::tag(fg) == color::TAG_ANSI {
+                let idx = color::index(fg);
                 if idx < 8 {
                     out.extend_from_slice(b"\x1b[3");
                     out.push(b'0' + idx);
@@ -111,8 +183,8 @@ impl Pen {
                     out.push(b'0' + (idx - 8));
                     out.push(b'm');
                 }
-            } else if (fg & 0xFF_00_00_00) == color::TAG_256 {
-                let idx = (fg & 0xFF) as u8;
+            } else if color::tag(fg) == color::TAG_256 {
+                let idx = color::index(fg);
                 out.write_256_fg(idx);
             } else if (fg & 0xFF_00_00_00) == color::TAG_RGB {
                 let r = ((fg >> 16) & 0xFF) as u32;
