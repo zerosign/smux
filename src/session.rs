@@ -795,18 +795,53 @@ impl Session {
     }
 
     pub fn focus_pane_direction(&mut self, dir_x: i32, dir_y: i32) {
+        #[inline]
+        fn axis_focus_cost(
+            cur_main: (u16, u16),
+            cur_cross: (u16, u16),
+            cand_main: (u16, u16),
+            cand_cross: (u16, u16),
+            forward: bool,
+        ) -> Option<i64> {
+            let cur_center = cur_main.0 as i32 + cur_main.1 as i32 / 2;
+            let cand_center = cand_main.0 as i32 + cand_main.1 as i32 / 2;
+            let in_dir = if forward {
+                cand_main.0 >= cur_main.0 + 1 && cand_center > cur_center
+            } else {
+                cand_main.0 + cand_main.1 <= cur_main.0 + cur_main.1 && cand_center < cur_center
+            };
+            if !in_dir {
+                return None;
+            }
+            let edge_dist = if forward {
+                cand_main.0.saturating_sub(cur_main.0 + cur_main.1)
+            } else {
+                cur_main.0.saturating_sub(cand_main.0 + cand_main.1)
+            } as i64;
+
+            let cur_end = cur_cross.0 + cur_cross.1;
+            let cand_end = cand_cross.0 + cand_cross.1;
+            let overlap = cur_end.min(cand_end).saturating_sub(cur_cross.0.max(cand_cross.0));
+            if overlap > 0 {
+                Some(edge_dist * 10 - overlap as i64)
+            } else {
+                let gap = if cand_cross.0 >= cur_end {
+                    cand_cross.0 - cur_end
+                } else {
+                    cur_cross.0 - cand_end
+                } as i64;
+                Some(100_000 + edge_dist * 10 + gap * 100)
+            }
+        }
+
         let active_tab = &mut self.tabs[self.active_tab_idx];
         if active_tab.panes.len() <= 1 {
             return;
         }
         let cur_id = active_tab.active_pane_id;
-        let cur_vp = match active_tab.panes.get(&cur_id) {
-            Some(p) => &p.viewport,
-            None => return,
+        let Some(cur_vp) = active_tab.panes.get(&cur_id).map(|p| &p.viewport) else {
+            return;
         };
-
-        let cur_cx = cur_vp.x as i32 + cur_vp.width as i32 / 2;
-        let cur_cy = cur_vp.y as i32 + cur_vp.height as i32 / 2;
 
         let mut best_id = None;
         let mut min_cost = i64::MAX;
@@ -816,107 +851,27 @@ impl Session {
                 continue;
             }
             let p_vp = &pane.viewport;
-            let pcx = p_vp.x as i32 + p_vp.width as i32 / 2;
-            let pcy = p_vp.y as i32 + p_vp.height as i32 / 2;
-
-            let (matches, cost) = match (dir_x, dir_y) {
-                // Moving Left
-                (-1, 0) => {
-                    let is_left = (p_vp.x + p_vp.width <= cur_vp.x + cur_vp.width) && (pcx < cur_cx);
-                    if !is_left {
-                        (false, 0)
-                    } else {
-                        let y_overlap = (cur_vp.y + cur_vp.height)
-                            .min(p_vp.y + p_vp.height)
-                            .saturating_sub(cur_vp.y.max(p_vp.y));
-                        let edge_dist = cur_vp.x.saturating_sub(p_vp.x + p_vp.width);
-                        let cost = if y_overlap > 0 {
-                            (edge_dist as i64) * 10 - (y_overlap as i64)
-                        } else {
-                            let y_gap = if p_vp.y >= cur_vp.y + cur_vp.height {
-                                p_vp.y - (cur_vp.y + cur_vp.height)
-                            } else {
-                                cur_vp.y - (p_vp.y + p_vp.height)
-                            };
-                            100_000 + (edge_dist as i64) * 10 + (y_gap as i64) * 100
-                        };
-                        (true, cost)
-                    }
-                }
-                // Moving Right
-                (1, 0) => {
-                    let is_right = (p_vp.x >= cur_vp.x + 1) && (pcx > cur_cx);
-                    if !is_right {
-                        (false, 0)
-                    } else {
-                        let y_overlap = (cur_vp.y + cur_vp.height)
-                            .min(p_vp.y + p_vp.height)
-                            .saturating_sub(cur_vp.y.max(p_vp.y));
-                        let edge_dist = p_vp.x.saturating_sub(cur_vp.x + cur_vp.width);
-                        let cost = if y_overlap > 0 {
-                            (edge_dist as i64) * 10 - (y_overlap as i64)
-                        } else {
-                            let y_gap = if p_vp.y >= cur_vp.y + cur_vp.height {
-                                p_vp.y - (cur_vp.y + cur_vp.height)
-                            } else {
-                                cur_vp.y - (p_vp.y + p_vp.height)
-                            };
-                            100_000 + (edge_dist as i64) * 10 + (y_gap as i64) * 100
-                        };
-                        (true, cost)
-                    }
-                }
-                // Moving Up
-                (0, -1) => {
-                    let is_up = (p_vp.y + p_vp.height <= cur_vp.y + cur_vp.height) && (pcy < cur_cy);
-                    if !is_up {
-                        (false, 0)
-                    } else {
-                        let x_overlap = (cur_vp.x + cur_vp.width)
-                            .min(p_vp.x + p_vp.width)
-                            .saturating_sub(cur_vp.x.max(p_vp.x));
-                        let edge_dist = cur_vp.y.saturating_sub(p_vp.y + p_vp.height);
-                        let cost = if x_overlap > 0 {
-                            (edge_dist as i64) * 10 - (x_overlap as i64)
-                        } else {
-                            let x_gap = if p_vp.x >= cur_vp.x + cur_vp.width {
-                                p_vp.x - (cur_vp.x + cur_vp.width)
-                            } else {
-                                cur_vp.x - (p_vp.x + p_vp.width)
-                            };
-                            100_000 + (edge_dist as i64) * 10 + (x_gap as i64) * 100
-                        };
-                        (true, cost)
-                    }
-                }
-                // Moving Down
-                (0, 1) => {
-                    let is_down = (p_vp.y >= cur_vp.y + 1) && (pcy > cur_cy);
-                    if !is_down {
-                        (false, 0)
-                    } else {
-                        let x_overlap = (cur_vp.x + cur_vp.width)
-                            .min(p_vp.x + p_vp.width)
-                            .saturating_sub(cur_vp.x.max(p_vp.x));
-                        let edge_dist = p_vp.y.saturating_sub(cur_vp.y + cur_vp.height);
-                        let cost = if x_overlap > 0 {
-                            (edge_dist as i64) * 10 - (x_overlap as i64)
-                        } else {
-                            let x_gap = if p_vp.x >= cur_vp.x + cur_vp.width {
-                                p_vp.x - (cur_vp.x + cur_vp.width)
-                            } else {
-                                cur_vp.x - (p_vp.x + p_vp.width)
-                            };
-                            100_000 + (edge_dist as i64) * 10 + (x_gap as i64) * 100
-                        };
-                        (true, cost)
-                    }
-                }
-                _ => (false, 0),
+            let cost = match (dir_x, dir_y) {
+                (-1, 0) | (1, 0) => axis_focus_cost(
+                    (cur_vp.x, cur_vp.width),
+                    (cur_vp.y, cur_vp.height),
+                    (p_vp.x, p_vp.width),
+                    (p_vp.y, p_vp.height),
+                    dir_x > 0,
+                ),
+                (0, -1) | (0, 1) => axis_focus_cost(
+                    (cur_vp.y, cur_vp.height),
+                    (cur_vp.x, cur_vp.width),
+                    (p_vp.y, p_vp.height),
+                    (p_vp.x, p_vp.width),
+                    dir_y > 0,
+                ),
+                _ => None,
             };
-
-            if matches && cost < min_cost {
-                min_cost = cost;
+            if let Some(c) = cost
+                && c < min_cost
+            {
+                min_cost = c;
                 best_id = Some(pane_id);
             }
         }
