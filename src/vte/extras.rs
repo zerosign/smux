@@ -186,6 +186,26 @@ impl CellExtras {
         }
     }
 
+    pub(super) fn shift_rows_up(&mut self, delta: usize) {
+        if delta == 0 {
+            return;
+        }
+        if !self.ul_colors.is_empty() {
+            self.ul_colors = self
+                .ul_colors
+                .drain()
+                .filter_map(|((r, c), v)| r.checked_sub(delta).map(|nr| ((nr, c), v)))
+                .collect();
+        }
+        if !self.hyperlink_cells.is_empty() {
+            self.hyperlink_cells = self
+                .hyperlink_cells
+                .drain()
+                .filter_map(|((r, c), v)| r.checked_sub(delta).map(|nr| ((nr, c), v)))
+                .collect();
+        }
+    }
+
     pub fn clear_screen_cells(&mut self) {
         self.ul_colors.clear();
         self.hyperlink_cells.clear();

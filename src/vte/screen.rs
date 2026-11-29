@@ -176,15 +176,25 @@ impl ScreenBuffer {
         self.reset_row_map();
     }
 
+    pub fn last_non_empty_row(&self) -> Option<usize> {
+        for r in (0..self.height).rev() {
+            if self.row_cells(r).iter().any(|c| c.codepoint != 0) {
+                return Some(r);
+            }
+        }
+        None
+    }
+
     #[inline(always)]
-    pub fn resize(&mut self, new_w: usize, new_h: usize) {
+    pub fn resize_with_offset(&mut self, new_w: usize, new_h: usize, scroll_off: usize) {
         self.normalize_rows();
         let mut new_cells = vec![TerminalCell::default(); new_w * new_h];
         let copy_w = self.width.min(new_w);
-        let copy_h = self.height.min(new_h);
+        let avail_h = self.height.saturating_sub(scroll_off);
+        let copy_h = avail_h.min(new_h);
 
         for r in 0..copy_h {
-            let src_start = r * self.width;
+            let src_start = (r + scroll_off) * self.width;
             let dst_start = r * new_w;
             new_cells[dst_start..dst_start + copy_w]
                 .copy_from_slice(&self.cells[src_start..src_start + copy_w]);

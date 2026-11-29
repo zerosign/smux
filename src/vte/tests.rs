@@ -805,3 +805,40 @@ use super::sgr::xterm_256_to_rgb;
         assert_eq!(dispatcher.grid.extras.grapheme_pool()[c.codepoint as usize], "👨\u{200D}💻");
         assert_eq!(dispatcher.grid.cursor.col, 2); // Wide emoji = 2 cols, NOT 4
     }
+
+    #[test]
+    fn test_vertical_shrink_preserves_bottom_content_and_pushes_to_scrollback() {
+        let mut grid = PaneGrid::new(40, 10, -1);
+        let mut scrollback = Buffer::new(100, 40).unwrap();
+        let mut viewport = Viewport::new(0, 0, 40, 10);
+        let mut status = PaneRecordStore::new();
+        let mut parser = SmuxParser::new();
+
+        {
+            let mut dispatcher = VteDispatcher {
+                grid: &mut grid,
+                scrollback: &mut scrollback,
+                viewport: &mut viewport,
+                status_store: &mut status,
+            };
+            for i in 0..8 {
+                let s = format!("row-{i}\r\n");
+                parser.advance(&mut dispatcher, s.as_bytes());
+            }
+            parser.advance(&mut dispatcher, b"row-8");
+        }
+        assert_eq!(scrollback.head(), 0);
+        assert_eq!(grid.cursor.row, 8);
+
+        // Shrink height from 10 to 5: cursor is on row 8, so 4 rows (row-0..row-3) must scroll into scrollback
+        grid.resize_with_scrollback(40, 5, Some(&mut scrollback));
+        assert_eq!(scrollback.head(), 4);
+        assert_eq!(grid.cursor.row, 4);
+
+        let sb0: String = scrollback.get_line(0).iter().take(5).filter_map(|c| char::from_u32(c.codepoint)).collect();
+        assert_eq!(sb0, "row-0");
+        let live0: String = grid.row_cells(0).iter().take(5).filter_map(|c| char::from_u32(c.codepoint)).collect();
+        assert_eq!(live0, "row-4");
+        let live4: String = grid.row_cells(4).iter().take(5).filter_map(|c| char::from_u32(c.codepoint)).collect();
+        assert_eq!(live4, "row-8");
+    }

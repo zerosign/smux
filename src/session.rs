@@ -81,6 +81,22 @@ impl Pane {
         self.viewport.rect()
     }
 
+    pub fn apply_rect(&mut self, rect: Rect) {
+        self.viewport.set_rect(rect);
+        self.grid.resize_with_scrollback(
+            rect.width as usize,
+            rect.height as usize,
+            Some(&mut self.buffer),
+        );
+        let child_ws = rustix::termios::Winsize {
+            ws_row: rect.height,
+            ws_col: rect.width,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        let _ = rustix::termios::tcsetwinsize(&self.pty_master, child_ws);
+    }
+
     pub fn scroll_up(&mut self, lines: usize) {
         if self.copy_mode.is_none() {
             self.copy_mode = Some(CopyModeState::new(
@@ -241,15 +257,7 @@ impl Tab {
         self.sync_viewports();
         for pane in self.panes.values_mut() {
             let rect = pane.content_rect();
-            pane.grid.resize(rect.width as usize, rect.height as usize);
-            pane.viewport.damage.mark_all(rect.height as usize);
-            let child_ws = rustix::termios::Winsize {
-                ws_row: rect.height,
-                ws_col: rect.width,
-                ws_xpixel: 0,
-                ws_ypixel: 0,
-            };
-            let _ = rustix::termios::tcsetwinsize(&pane.pty_master, child_ws);
+            pane.apply_rect(rect);
         }
     }
 
@@ -562,19 +570,7 @@ impl Session {
             tab.bsp_arena.compute_layout(new_bounds);
             if let Some(active_id) = tab.zoomed_pane {
                 if let Some(pane) = tab.panes.get_mut(&active_id) {
-                    pane.viewport.x = 0;
-                    pane.viewport.y = base_y;
-                    pane.viewport.width = new_cols;
-                    pane.viewport.height = available_h;
-                    pane.grid.resize(new_cols as usize, available_h as usize);
-                    pane.viewport.damage.mark_all(available_h as usize);
-                    let child_ws = rustix::termios::Winsize {
-                        ws_row: available_h,
-                        ws_col: new_cols,
-                        ws_xpixel: 0,
-                        ws_ypixel: 0,
-                    };
-                    let _ = rustix::termios::tcsetwinsize(&pane.pty_master, child_ws);
+                    pane.apply_rect(new_bounds);
                 }
             } else {
                 tab.apply_layout_and_notify_children();
@@ -778,19 +774,7 @@ impl Session {
             let active_id = active_tab.active_pane_id;
             active_tab.zoomed_pane = Some(active_id);
             if let Some(pane) = active_tab.panes.get_mut(&active_id) {
-                pane.viewport.x = 0;
-                pane.viewport.y = base_y;
-                pane.viewport.width = active_cols;
-                pane.viewport.height = available_h;
-                pane.grid.resize(active_cols as usize, available_h as usize);
-                pane.viewport.damage.mark_all(available_h as usize);
-                let child_ws = rustix::termios::Winsize {
-                    ws_row: available_h,
-                    ws_col: active_cols,
-                    ws_xpixel: 0,
-                    ws_ypixel: 0,
-                };
-                let _ = rustix::termios::tcsetwinsize(&pane.pty_master, child_ws);
+                pane.apply_rect(Rect::new(0, base_y, active_cols, available_h));
             }
         }
         self.invalidate_all_panes();
@@ -1071,18 +1055,7 @@ impl Session {
             let new_tab_id = self.create_new_tab(None).map_err(|e| e.to_string())?;
             let tab = self.tabs.iter_mut().find(|t| t.id == new_tab_id).unwrap();
             let base_y = 1;
-            let viewport = Viewport::new(0, base_y, screen_w, screen_h);
-            pane.viewport = viewport;
-            pane.grid.resize(screen_w as usize, screen_h as usize);
-            let _ = rustix::termios::tcsetwinsize(
-                &pane.pty_master,
-                rustix::termios::Winsize {
-                    ws_row: screen_h,
-                    ws_col: screen_w,
-                    ws_xpixel: 0,
-                    ws_ypixel: 0,
-                },
-            );
+            pane.apply_rect(Rect::new(0, base_y, screen_w, screen_h));
             tab.bsp_arena = BspArena::new(pane_id, Rect::new(0, base_y, screen_w, screen_h));
             tab.active_pane_id = pane_id;
             tab.panes.insert(pane_id, pane);
@@ -1094,18 +1067,7 @@ impl Session {
         let active_tab = &mut self.tabs[self.active_tab_idx];
         if active_tab.panes.is_empty() {
             let base_y = 1;
-            let viewport = Viewport::new(0, base_y, screen_w, screen_h);
-            pane.viewport = viewport;
-            pane.grid.resize(screen_w as usize, screen_h as usize);
-            let _ = rustix::termios::tcsetwinsize(
-                &pane.pty_master,
-                rustix::termios::Winsize {
-                    ws_row: screen_h,
-                    ws_col: screen_w,
-                    ws_xpixel: 0,
-                    ws_ypixel: 0,
-                },
-            );
+            pane.apply_rect(Rect::new(0, base_y, screen_w, screen_h));
             active_tab.bsp_arena = BspArena::new(pane_id, Rect::new(0, base_y, screen_w, screen_h));
             active_tab.active_pane_id = pane_id;
             active_tab.panes.insert(pane_id, pane);
@@ -1144,18 +1106,7 @@ impl Session {
                 let new_tab_id = self.create_new_tab(None).map_err(|e| e.to_string())?;
                 let tab = self.tabs.iter_mut().find(|t| t.id == new_tab_id).unwrap();
                 let base_y = 1;
-                let viewport = Viewport::new(0, base_y, screen_w, screen_h);
-                pane.viewport = viewport;
-                pane.grid.resize(screen_w as usize, screen_h as usize);
-                let _ = rustix::termios::tcsetwinsize(
-                    &pane.pty_master,
-                    rustix::termios::Winsize {
-                        ws_row: screen_h,
-                        ws_col: screen_w,
-                        ws_xpixel: 0,
-                        ws_ypixel: 0,
-                    },
-                );
+                pane.apply_rect(Rect::new(0, base_y, screen_w, screen_h));
                 tab.bsp_arena = BspArena::new(pane_id, Rect::new(0, base_y, screen_w, screen_h));
                 tab.active_pane_id = pane_id;
                 tab.panes.insert(pane_id, pane);
@@ -4213,5 +4164,59 @@ mod tests {
         assert!(session.tab_bar_dirty);
         session.render_frame().unwrap();
         assert!(!session.tab_bar_dirty);
+    }
+
+    #[test]
+    fn test_horizontal_split_preserves_top_pane_scrollback() {
+        let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
+        let (_stdout_r, stdout_w) = pipe().unwrap();
+        let mut session = Session::new(event_loop.handle(), stdout_w, 80, 25, String::new());
+
+        let (_r1, w1) = pipe().unwrap();
+        let p1 = session.add_pane(0, w1, Viewport::new(0, 0, 80, 24)).unwrap();
+
+        // Populate 20 lines in pane 1 (rows 0..20)
+        {
+            use crate::parser::TerminalHandler;
+            let mut status = crate::osc_7501::PaneRecordStore::new();
+            let pane1 = session.tabs[0].panes.get_mut(&p1).unwrap();
+            let mut dispatcher = VteDispatcher {
+                grid: &mut pane1.grid,
+                scrollback: &mut pane1.buffer,
+                viewport: &mut pane1.viewport,
+                status_store: &mut status,
+            };
+            for i in 0..20 {
+                let line = format!("line-{i:02}");
+                for ch in line.chars() {
+                    dispatcher.print(ch);
+                }
+                if i < 19 {
+                    dispatcher.execute(b'\r');
+                    dispatcher.execute(b'\n');
+                }
+            }
+            assert_eq!(pane1.buffer.head(), 0);
+            assert_eq!(pane1.grid.cursor_row(), 19);
+        }
+
+        // Split horizontally: top pane shrinks from 24 rows down to ~12 rows
+        let (_r2, w2) = pipe().unwrap();
+        let _p2 = session.split_active_pane(0, SplitAxis::Horizontal, w2).unwrap();
+
+        let pane1 = session.tabs[0].panes.get(&p1).unwrap();
+        let new_h = pane1.grid.height();
+        assert!(new_h < 20, "top pane should have shrunk below 20 rows, got {new_h}");
+
+        // Overflow top lines must have been pushed into scrollback (none lost)
+        let expected_scrolled = 20 - new_h;
+        assert_eq!(pane1.buffer.head(), expected_scrolled);
+        assert_eq!(pane1.grid.cursor_row(), new_h - 1);
+
+        // Verify line-00 is preserved at the start of scrollback and line-19 is at the bottom of the live grid
+        let first_sb: String = pane1.buffer.get_line(0).iter().take(7).filter_map(|c| char::from_u32(c.codepoint)).collect();
+        assert_eq!(first_sb, "line-00");
+        let last_live: String = pane1.grid.row_cells(new_h - 1).iter().take(7).filter_map(|c| char::from_u32(c.codepoint)).collect();
+        assert_eq!(last_live, "line-19");
     }
 }
