@@ -1,6 +1,7 @@
 use crate::cell::TerminalCell;
 use crate::cursor::CursorStyle;
 use crate::pen::Pen;
+use crate::ring::Buffer;
 
 #[inline(always)]
 pub fn fast_char_width(c: char) -> usize {
@@ -176,37 +177,84 @@ impl ScreenBuffer {
         self.reset_row_map();
     }
 
-    pub fn last_non_empty_row(&self) -> Option<usize> {
-        for r in (0..self.height).rev() {
-            if self.row_cells(r).iter().any(|c| c.codepoint != 0) {
-                return Some(r);
+    /// Resizes a normalized cell matrix, flushing top overflow rows to `scrollback`
+    /// (when provided) and blanking any 2-column wide character sliced at the right edge.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn resize_matrix(
+        cells: &mut Vec<TerminalCell>,
+        width: &mut usize,
+        height: &mut usize,
+        cursor_col: &mut usize,
+        cursor_row: &mut usize,
+        new_w: usize,
+        new_h: usize,
+        scrollback: Option<&mut Buffer>,
+    ) -> usize {
+        let old_w = *width;
+        let old_h = *height;
+        let copy_w = old_w.min(new_w);
+
+        let scroll_off = if let Some(sb) = scrollback
+            && new_h < old_h
+        {
+            let last_non_empty = (0..old_h)
+                .rev()
+                .find(|&r| cells[r * old_w..(r + 1) * old_w].iter().any(|c| c.codepoint != 0))
+                .unwrap_or(0);
+            let active_bottom = (*cursor_row).max(last_non_empty).min(old_h.saturating_sub(1));
+            let off = (active_bottom + 1).saturating_sub(new_h).min(old_h - new_h);
+            for r in 0..off {
+                sb.append_line(&cells[r * old_w..(r + 1) * old_w]);
             }
-        }
-        None
-    }
+            off
+        } else {
+            0
+        };
 
-    #[inline(always)]
-    pub fn resize_with_offset(&mut self, new_w: usize, new_h: usize, scroll_off: usize) {
-        self.normalize_rows();
         let mut new_cells = vec![TerminalCell::default(); new_w * new_h];
-        let copy_w = self.width.min(new_w);
-        let avail_h = self.height.saturating_sub(scroll_off);
-        let copy_h = avail_h.min(new_h);
-
+        let copy_h = old_h.saturating_sub(scroll_off).min(new_h);
         for r in 0..copy_h {
-            let src_start = (r + scroll_off) * self.width;
+            let src_start = (r + scroll_off) * old_w;
             let dst_start = r * new_w;
             new_cells[dst_start..dst_start + copy_w]
-                .copy_from_slice(&self.cells[src_start..src_start + copy_w]);
+                .copy_from_slice(&cells[src_start..src_start + copy_w]);
+            if new_w < old_w && copy_w > 0 && new_cells[dst_start + copy_w - 1].width == 2 {
+                new_cells[dst_start + copy_w - 1] = TerminalCell::default();
+            }
         }
 
-        self.cells = new_cells;
-        self.width = new_w;
-        self.height = new_h;
+        *cells = new_cells;
+        *width = new_w;
+        *height = new_h;
+        *cursor_col = (*cursor_col).min(new_w.saturating_sub(1));
+        *cursor_row = (*cursor_row).saturating_sub(scroll_off).min(new_h.saturating_sub(1));
+        scroll_off
+    }
+
+    pub fn resize(
+        &mut self,
+        new_w: usize,
+        new_h: usize,
+        cursor_col: &mut usize,
+        cursor_row: &mut usize,
+        scrollback: Option<&mut Buffer>,
+    ) -> usize {
+        self.normalize_rows();
+        let scroll_off = Self::resize_matrix(
+            &mut self.cells,
+            &mut self.width,
+            &mut self.height,
+            cursor_col,
+            cursor_row,
+            new_w,
+            new_h,
+            scrollback,
+        );
         self.scroll_top = 0;
         self.scroll_bottom = new_h.saturating_sub(1);
         self.reset_row_map();
         self.clear_all_wide();
+        scroll_off
     }
 }
 
@@ -287,25 +335,19 @@ impl ScreenMode {
         matches!(self, Self::Alternate(_))
     }
 
-    pub fn resize_saved(&mut self, new_w: usize, new_h: usize) {
+    pub fn resize_saved(&mut self, new_w: usize, new_h: usize, scrollback: &mut Buffer) {
         let Self::Alternate(primary) = self else {
             return;
         };
-        let mut new_primary = vec![TerminalCell::default(); new_w * new_h];
-        let p_copy_w = primary.width.min(new_w);
-        let p_copy_h = primary.height.min(new_h);
-
-        for r in 0..p_copy_h {
-            let src_start = r * primary.width;
-            let dst_start = r * new_w;
-            new_primary[dst_start..dst_start + p_copy_w]
-                .copy_from_slice(&primary.cells[src_start..src_start + p_copy_w]);
-        }
-
-        primary.cells = new_primary;
-        primary.width = new_w;
-        primary.height = new_h;
-        primary.cursor_col = primary.cursor_col.min(new_w.saturating_sub(1));
-        primary.cursor_row = primary.cursor_row.min(new_h.saturating_sub(1));
+        ScreenBuffer::resize_matrix(
+            &mut primary.cells,
+            &mut primary.width,
+            &mut primary.height,
+            &mut primary.cursor_col,
+            &mut primary.cursor_row,
+            new_w,
+            new_h,
+            Some(scrollback),
+        );
     }
 }

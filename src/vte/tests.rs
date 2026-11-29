@@ -382,7 +382,7 @@ use super::sgr::xterm_256_to_rgb;
         assert_eq!(dispatcher.grid.screen.cells[0].codepoint, 'N' as u32);
 
         // 4. Resize while in alternate screen from 40x20 to 60x30
-        dispatcher.grid.resize(60, 30);
+        dispatcher.grid.resize(60, 30, dispatcher.scrollback);
         assert_eq!(dispatcher.grid.screen.width, 60);
         assert_eq!(dispatcher.grid.screen.height, 30);
 
@@ -755,7 +755,7 @@ use super::sgr::xterm_256_to_rgb;
         let n = rustix::io::read(&pipe_r, &mut buf).unwrap();
         assert_eq!(&buf[..n], b"\x1b[48;24;80;0;0t");
 
-        dispatcher.grid.resize(100, 30);
+        dispatcher.grid.resize(100, 30, dispatcher.scrollback);
         let n2 = rustix::io::read(&pipe_r, &mut buf).unwrap();
         assert_eq!(&buf[..n2], b"\x1b[48;30;100;0;0t");
 
@@ -831,7 +831,7 @@ use super::sgr::xterm_256_to_rgb;
         assert_eq!(grid.cursor.row, 8);
 
         // Shrink height from 10 to 5: cursor is on row 8, so 4 rows (row-0..row-3) must scroll into scrollback
-        grid.resize_with_scrollback(40, 5, Some(&mut scrollback));
+        grid.resize(40, 5, &mut scrollback);
         assert_eq!(scrollback.head(), 4);
         assert_eq!(grid.cursor.row, 4);
 
@@ -841,4 +841,47 @@ use super::sgr::xterm_256_to_rgb;
         assert_eq!(live0, "row-4");
         let live4: String = grid.row_cells(4).iter().take(5).filter_map(|c| char::from_u32(c.codepoint)).collect();
         assert_eq!(live4, "row-8");
+    }
+
+    #[test]
+    fn test_alt_screen_shrink_preserves_saved_primary_scrollback_and_clips_wide_edge() {
+        let mut grid = PaneGrid::new(6, 6, -1);
+        let mut scrollback = Buffer::new(100, 6).unwrap();
+        let mut viewport = Viewport::new(0, 0, 6, 6);
+        let mut status = PaneRecordStore::new();
+        let mut parser = SmuxParser::new();
+
+        {
+            let mut dispatcher = VteDispatcher {
+                grid: &mut grid,
+                scrollback: &mut scrollback,
+                viewport: &mut viewport,
+                status_store: &mut status,
+            };
+            // Primary screen: rows 0..4, with a wide char at cols 4..6 on row 4
+            for i in 0..4 {
+                parser.advance(&mut dispatcher, format!("p-{i}\r\n").as_bytes());
+            }
+            parser.advance(&mut dispatcher, "abcd가".as_bytes());
+            // Enter alt screen and shrink while in alt screen (6x6 -> 5x3)
+            parser.advance(&mut dispatcher, b"\x1b[?1049h");
+        }
+        grid.resize(5, 3, &mut scrollback);
+
+        // Saved primary had 5 active rows -> 2 rows (p-0, p-1) must be flushed to scrollback
+        assert_eq!(scrollback.head(), 2);
+
+        {
+            let mut dispatcher = VteDispatcher {
+                grid: &mut grid,
+                scrollback: &mut scrollback,
+                viewport: &mut viewport,
+                status_store: &mut status,
+            };
+            parser.advance(&mut dispatcher, b"\x1b[?1049l");
+        }
+        // Bottom of restored primary must have 'abcd' and the sliced wide char at col 4 blanked (width != 2)
+        assert_eq!(grid.cell(2, 0).codepoint, 'a' as u32);
+        assert_eq!(grid.cell(2, 4).codepoint, 0);
+        assert_eq!(grid.cell(2, 4).width, 0);
     }

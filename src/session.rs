@@ -83,11 +83,7 @@ impl Pane {
 
     pub fn apply_rect(&mut self, rect: Rect) {
         self.viewport.set_rect(rect);
-        self.grid.resize_with_scrollback(
-            rect.width as usize,
-            rect.height as usize,
-            Some(&mut self.buffer),
-        );
+        self.grid.resize(rect.width as usize, rect.height as usize, &mut self.buffer);
         let child_ws = rustix::termios::Winsize {
             ws_row: rect.height,
             ws_col: rect.width,

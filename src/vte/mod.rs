@@ -203,60 +203,35 @@ impl PaneGrid {
         self.screen.normalize_rows();
     }
 
-    #[inline(always)]
-    pub fn resize(&mut self, new_w: usize, new_h: usize) {
-        self.resize_with_scrollback(new_w, new_h, None);
-    }
-
-    pub fn resize_with_scrollback(
-        &mut self,
-        new_w: usize,
-        new_h: usize,
-        mut scrollback: Option<&mut Buffer>,
-    ) {
+    pub fn resize(&mut self, new_w: usize, new_h: usize, scrollback: &mut Buffer) {
         if new_w == 0 || new_h == 0 {
             return;
         }
-        self.screen.normalize_rows();
-
-        let scroll_off = if !self.alt.is_alternate() && new_h < self.screen.height {
-            let active_bottom = self
-                .cursor
-                .row
-                .max(self.screen.last_non_empty_row().unwrap_or(0))
-                .min(self.screen.height.saturating_sub(1));
-            let off = (active_bottom + 1)
-                .saturating_sub(new_h)
-                .min(self.screen.height - new_h);
-            if off > 0 {
-                if let Some(ref mut sb) = scrollback {
-                    for r in 0..off {
-                        sb.append_line(self.screen.row_cells(r));
-                    }
-                }
-                self.extras.shift_rows_up(off);
-            }
-            off
+        if self.alt.is_alternate() {
+            self.screen.resize(
+                new_w,
+                new_h,
+                &mut self.cursor.col,
+                &mut self.cursor.row,
+                None,
+            );
+            self.alt.resize_saved(new_w, new_h, scrollback);
         } else {
-            0
-        };
+            let scroll_off = self.screen.resize(
+                new_w,
+                new_h,
+                &mut self.cursor.col,
+                &mut self.cursor.row,
+                Some(scrollback),
+            );
+            self.extras.shift_rows_up(scroll_off);
+        }
 
-        self.screen.resize_with_offset(new_w, new_h, scroll_off);
-        self.cursor.col = self.cursor.col.min(new_w.saturating_sub(1));
-        self.cursor.row = self
-            .cursor
-            .row
-            .saturating_sub(scroll_off)
-            .min(new_h.saturating_sub(1));
-
-        // Also resize saved primary buffer if currently in alternate screen
         if self.modes.in_band_resize() && self.pty_master_fd >= 0 {
             let seq = format!("\x1b[48;{};{};0;0t", new_h, new_w);
             let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(self.pty_master_fd) };
             let _ = rustix::io::write(fd, seq.as_bytes());
         }
-
-        self.alt.resize_saved(new_w, new_h);
     }
 
     pub fn reset_to_initial_state(&mut self, viewport: &mut Viewport) {
