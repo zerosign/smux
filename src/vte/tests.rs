@@ -1,7 +1,7 @@
     use super::*;
 use super::sgr::xterm_256_to_rgb;
     use std::os::fd::AsRawFd;
-    use crate::bsp::GridSize;
+    use crate::bsp::{GridPos, GridSize};
     use crate::parser::SmuxParser;
 
     #[test]
@@ -728,8 +728,24 @@ use super::sgr::xterm_256_to_rgb;
         let n2 = rustix::io::read(&pipe_r, &mut buf).unwrap();
         assert_eq!(&buf[..n2], b"\x1b[?0u");
 
-        // Kitty Graphics query (a=q, i=31)
-        parser.advance(&mut dispatcher, b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\");
+        // Kitty Graphics query (a=q, i=31) only replies OK when host supports Kitty graphics
+        let mut host = HostBridge::default();
+        DcsApcHandler {
+            host: &mut host,
+            reply: PtyReplyFd(pipe_w.as_raw_fd()),
+            cursor_pos: GridPos::ZERO,
+            kitty_graphics: false,
+        }
+        .dispatch_apc(b"Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA");
+        assert!(rustix::io::read(&pipe_r, &mut buf).is_err());
+
+        DcsApcHandler {
+            host: &mut host,
+            reply: PtyReplyFd(pipe_w.as_raw_fd()),
+            cursor_pos: GridPos::ZERO,
+            kitty_graphics: true,
+        }
+        .dispatch_apc(b"Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA");
         let n3 = rustix::io::read(&pipe_r, &mut buf).unwrap();
         assert_eq!(&buf[..n3], b"\x1b_Gi=31;OK\x1b\\");
     }
@@ -793,10 +809,14 @@ use super::sgr::xterm_256_to_rgb;
             status_store: &mut status,
         };
 
-        // Sixel DCS
-        parser.advance(&mut dispatcher, b"\x1bP0;1q\"1;1;10;10#0~-\x1b\\");
+        // Sixel DCS captures cursor position at dispatch time (even if cursor moves later)
+        parser.advance(&mut dispatcher, b"\x1b[3;6H\x1bP0;1q\"1;1;10;10#0~-\x1b\\\x1b[9;21H");
         assert_eq!(dispatcher.grid.host.pending_events().len(), 1);
-        assert!(matches!(&dispatcher.grid.host.pending_events()[0], HostEvent::Sixel(seq) if seq.starts_with(b"\x1bP0;1q")));
+        assert!(matches!(
+            &dispatcher.grid.host.pending_events()[0],
+            HostEvent::Sixel { pos, data } if *pos == GridPos::new(5, 2) && data.starts_with(b"\x1bP0;1q")
+        ));
+        parser.advance(&mut dispatcher, b"\x1b[1;1H");
 
         // Mode 2027 grapheme clustering: ZWJ family/coder emoji stays in 1 cell
         parser.advance(&mut dispatcher, "\x1b[?2027h👨\u{200D}💻".as_bytes());

@@ -1,7 +1,25 @@
+use std::sync::OnceLock;
+
+use crate::bsp::GridPos;
 use crate::parser::CsiParams;
 
 use super::host::{HostBridge, HostEvent};
 use super::ReplySink;
+
+pub(super) fn host_supports_kitty_graphics() -> bool {
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        if std::env::var_os("KITTY_WINDOW_ID").is_some() {
+            return true;
+        }
+        let term = std::env::var("TERM").unwrap_or_default();
+        if term.contains("kitty") || term.contains("ghostty") || term.contains("wezterm") {
+            return true;
+        }
+        let prog = std::env::var("TERM_PROGRAM").unwrap_or_default();
+        matches!(prog.as_str(), "kitty" | "ghostty" | "WezTerm")
+    })
+}
 
 fn decode_hex_bytes(hex: &[u8]) -> Option<Vec<u8>> {
     if hex.len() % 2 != 0 {
@@ -30,11 +48,16 @@ fn encode_hex_bytes(bytes: &[u8]) -> String {
 pub(super) struct DcsApcHandler<'a, R: ReplySink> {
     pub(super) host: &'a mut HostBridge,
     pub(super) reply: R,
+    pub(super) cursor_pos: GridPos,
+    pub(super) kitty_graphics: bool,
 }
 
 impl<'a, R: ReplySink> DcsApcHandler<'a, R> {
     pub(super) fn dispatch_apc(&mut self, payload: &[u8]) {
         if payload.first() == Some(&b'G') {
+            if !self.kitty_graphics {
+                return;
+            }
             let header = payload[1..].split(|&b| b == b';').next().unwrap_or(b"");
             let mut action = b't';
             let mut id: u32 = 0;
@@ -77,7 +100,10 @@ impl<'a, R: ReplySink> DcsApcHandler<'a, R> {
             seq.push(b'q');
             seq.extend_from_slice(payload);
             seq.extend_from_slice(b"\x1b\\");
-            self.host.push_event(HostEvent::Sixel(seq));
+            self.host.push_event(HostEvent::Sixel {
+                pos: self.cursor_pos,
+                data: seq,
+            });
             return;
         }
         // XTGETTCAP: DCS + q <hex-cap>[;<hex-cap>...] ST

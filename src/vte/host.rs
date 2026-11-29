@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use crate::bsp::GridPos;
 use crate::osc_7501::{parse_osc_7501, PaneRecordStore};
 
 use super::extras::CellExtras;
@@ -12,7 +13,7 @@ pub enum HostEvent {
     Notification { title: String, msg: String },
     ApcForward(Vec<u8>),
     PointerShape(String),
-    Sixel(Vec<u8>),
+    Sixel { pos: GridPos, data: Vec<u8> },
 }
 
 /// Host-terminal & UI metadata emitted/tracked per pane (OSC titles, CWD, progress, Sixel, APC).

@@ -712,6 +712,8 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
         DcsApcHandler {
             host: &mut self.grid.host,
             reply: PtyReplyFd(self.grid.pty_master_fd),
+            cursor_pos: self.grid.cursor.pos,
+            kitty_graphics: dcs_apc::host_supports_kitty_graphics(),
         }
         .dispatch_apc(payload);
     }
@@ -720,6 +722,8 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
         DcsApcHandler {
             host: &mut self.grid.host,
             reply: PtyReplyFd(self.grid.pty_master_fd),
+            cursor_pos: self.grid.cursor.pos,
+            kitty_graphics: dcs_apc::host_supports_kitty_graphics(),
         }
         .dispatch_dcs(params, intermediates, action, payload);
     }

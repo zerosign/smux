@@ -1853,7 +1853,7 @@ impl Session {
                 let seq = format!("\x1b]9;4;{};{}\x07", state, progress);
                 self.frame_buffer.write_str(&seq);
             }
-            let sixel_pos = pane.content_rect().clamp_local(pane.grid.cursor_pos(), screen_rect);
+            let pane_rect = pane.content_rect();
             for event in pane.grid.host_mut().drain_events() {
                 match event {
                     HostEvent::Notification { title, msg } => {
@@ -1869,9 +1869,10 @@ impl Session {
                         let seq = format!("\x1b]22;{}\x1b\\", shape);
                         self.frame_buffer.write_str(&seq);
                     }
-                    HostEvent::Sixel(sixel) => {
+                    HostEvent::Sixel { pos, data } => {
+                        let sixel_pos = pane_rect.clamp_local(pos, screen_rect);
                         self.frame_buffer.write_cursor_move(sixel_pos.row + 1, sixel_pos.col + 1);
-                        self.frame_buffer.extend_from_slice(&sixel);
+                        self.frame_buffer.extend_from_slice(&data);
                     }
                 }
             }
