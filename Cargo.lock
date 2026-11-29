@@ -46,7 +46,7 @@ dependencies = [
  "bitflags",
  "nix",
  "polling",
- "rustix 1.1.6 (registry+https://github.com/rust-lang/crates.io-index)",
+ "rustix",
  "tracing",
 ]
 
@@ -165,7 +165,7 @@ dependencies = [
  "concurrent-queue",
  "hermit-abi",
  "pin-project-lite",
- "rustix 1.1.6 (registry+https://github.com/rust-lang/crates.io-index)",
+ "rustix",
  "windows-sys",
 ]
 
@@ -219,17 +219,6 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 [[package]]
 name = "rustix"
 version = "1.1.6"
-dependencies = [
- "bitflags",
- "errno",
- "libc",
- "linux-raw-sys",
- "windows-sys",
-]
-
-[[package]]
-name = "rustix"
-version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
 dependencies = [
@@ -248,7 +237,7 @@ dependencies = [
  "calloop",
  "env_logger",
  "log",
- "rustix 1.1.6",
+ "rustix",
  "unicode-width",
 ]
 

@@ -9,7 +9,7 @@ calloop = { version = "0.14.5", features = ["signals"] }
 unicode-width = "0.2"
 log = "0.4"
 env_logger = { version = "0.11", default-features = false }
-rustix = { path = "../rustix", features = [
+rustix = { version = "1.1.6", features = [
     "fs",
     "pty",
     "termios",
