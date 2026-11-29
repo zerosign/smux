@@ -41,46 +41,47 @@ impl TabBar {
         }
     }
 
+    fn format_tab_label(id: u32, title: &str) -> String {
+        if title.is_empty() || title == id.to_string() {
+            format!("#{}", id)
+        } else if title.starts_with('#') {
+            title.to_string()
+        } else {
+            format!("#{}:{}", id, title)
+        }
+    }
+
     pub fn layout_tabs(&mut self, tabs: &[(u32, &str)], active_idx: usize, screen_cols: u16) {
+        const ACTIVE_PREFIX_COLS: usize = 2; // "● "
+        const TAB_GAP_COLS: u16 = 2;
+        const FALLBACK_START_COL: u16 = 2;
+
         self.items.clear();
         if tabs.is_empty() {
             return;
         }
 
-        // Format label for each tab: if title starts with '#', use it directly;
-        // if title is empty or matching id, use "#{id}"; otherwise "#{id}:{title}".
         let labels: Vec<String> = tabs
             .iter()
-            .map(|&(id, title)| {
-                if title.is_empty() || title == id.to_string() {
-                    format!("#{}", id)
-                } else if title.starts_with('#') {
-                    title.to_string()
-                } else {
-                    format!("#{}:{}", id, title)
-                }
+            .map(|&(id, title)| Self::format_tab_label(id, title))
+            .collect();
+
+        let lengths: Vec<u16> = labels
+            .iter()
+            .enumerate()
+            .map(|(idx, label)| {
+                let extra = if idx == active_idx { ACTIVE_PREFIX_COLS } else { 0 };
+                (label.len() + extra) as u16
             })
             .collect();
 
-        // Calculate total character width of centered tab list
-        let mut lengths: Vec<u16> = Vec::with_capacity(tabs.len());
-        for (idx, label) in labels.iter().enumerate() {
-            let len = if idx == active_idx {
-                // "● {label}" -> 2 chars ("● ") + label len
-                2 + label.len()
-            } else {
-                label.len()
-            };
-            lengths.push(len as u16);
-        }
-
-        let total_spacing = 2 * (tabs.len().saturating_sub(1)) as u16;
+        let total_spacing = TAB_GAP_COLS * (tabs.len().saturating_sub(1)) as u16;
         let total_text_len: u16 = lengths.iter().sum::<u16>() + total_spacing;
 
         let start_col = if screen_cols > total_text_len {
             (screen_cols - total_text_len) / 2
         } else {
-            2
+            FALLBACK_START_COL
         };
 
         let mut curr_col = start_col;
@@ -95,7 +96,7 @@ impl TabBar {
                 end_col,
             });
 
-            curr_col = end_col + 2; // 2 spaces between tabs
+            curr_col = end_col + TAB_GAP_COLS;
             if curr_col >= screen_cols {
                 break;
             }

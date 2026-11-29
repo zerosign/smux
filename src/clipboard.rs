@@ -1,31 +1,27 @@
 use std::io::Write;
 use std::process::{Command, Stdio};
 
+/// Encode raw bytes as standard Base64 with `=` padding (3 bytes -> 4 6-bit chars).
+fn encode_base64(bytes: &[u8]) -> String {
+    const B64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let packed = (b0 << 16) | (b1 << 8) | b2;
+        encoded.push(B64[((packed >> 18) & 0x3F) as usize] as char);
+        encoded.push(B64[((packed >> 12) & 0x3F) as usize] as char);
+        encoded.push(if chunk.len() > 1 { B64[((packed >> 6) & 0x3F) as usize] as char } else { '=' });
+        encoded.push(if chunk.len() > 2 { B64[(packed & 0x3F) as usize] as char } else { '=' });
+    }
+    encoded
+}
+
 /// Generate Wayland OSC 52 escape sequence.
 /// foot directly listens to OSC 52 and sets the Wayland compositor clipboard (wl_data_device).
 pub fn make_osc_52_wayland(text: &str) -> String {
-    let mut encoded = String::new();
-    let bytes = text.as_bytes();
-    const B64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    for chunk in bytes.chunks(3) {
-        let b0 = chunk[0];
-        let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
-        let n = ((b0 as u32) << 16) | ((b1 as u32) << 8) | (b2 as u32);
-        encoded.push(B64[((n >> 18) & 63) as usize] as char);
-        encoded.push(B64[((n >> 12) & 63) as usize] as char);
-        if chunk.len() > 1 {
-            encoded.push(B64[((n >> 6) & 63) as usize] as char);
-        } else {
-            encoded.push('=');
-        }
-        if chunk.len() > 2 {
-            encoded.push(B64[(n & 63) as usize] as char);
-        } else {
-            encoded.push('=');
-        }
-    }
-    format!("\x1b]52;c;{}\x1b\\", encoded)
+    format!("\x1b]52;c;{}\x1b\\", encode_base64(text.as_bytes()))
 }
 
 /// Optional fallback: Pipe text to `wl-copy` if available

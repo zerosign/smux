@@ -136,40 +136,39 @@ impl Compositor {
                 let screen_cols = self.cols;
                 let screen_rows = self.rows;
 
+                #[inline(always)]
+                fn put_divider_cell(
+                    row: &mut [TerminalCell],
+                    col: usize,
+                    glyph: char,
+                    cross_with: char,
+                    fg: u32,
+                    bg: u32,
+                ) {
+                    let ch = if row[col].codepoint == cross_with as u32 { '┼' } else { glyph };
+                    row[col] = TerminalCell::new(ch, fg, bg);
+                }
+
                 match split_axis {
                     SplitAxis::Vertical => {
-                        let col = (left_rect.x + left_rect.width) as usize;
+                        let col = left_rect.right() as usize;
                         let y_start = split_rect.y as usize;
-                        let y_end = (split_rect.y + split_rect.height) as usize;
+                        let y_end = (split_rect.bottom() as usize).min(screen_rows);
                         if col < screen_cols {
-                            for r in y_start..y_end.min(screen_rows) {
-                                let row = self.front_row_mut(r);
-                                let current_ch = row[col].codepoint;
-                                let ch = if current_ch == '─' as u32 {
-                                    '┼'
-                                } else {
-                                    '│'
-                                };
-                                row[col] = TerminalCell::new(ch, fg, bg);
+                            for r in y_start..y_end {
+                                put_divider_cell(self.front_row_mut(r), col, '│', '─', fg, bg);
                                 self.damage.mark_row(r);
                             }
                         }
                     }
                     SplitAxis::Horizontal => {
-                        let row_idx = (left_rect.y + left_rect.height) as usize;
+                        let row_idx = left_rect.bottom() as usize;
                         let x_start = split_rect.x as usize;
-                        let x_end = (split_rect.x + split_rect.width) as usize;
+                        let x_end = (split_rect.right() as usize).min(screen_cols);
                         if row_idx < screen_rows {
-                            let end_col = x_end.min(screen_cols);
                             let row = self.front_row_mut(row_idx);
-                            for c in x_start..end_col {
-                                let current_ch = row[c].codepoint;
-                                let ch = if current_ch == '│' as u32 {
-                                    '┼'
-                                } else {
-                                    '─'
-                                };
-                                row[c] = TerminalCell::new(ch, fg, bg);
+                            for c in x_start..x_end {
+                                put_divider_cell(row, c, '─', '│', fg, bg);
                             }
                             self.damage.mark_row(row_idx);
                         }

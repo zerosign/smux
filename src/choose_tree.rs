@@ -116,6 +116,148 @@ impl ChooseTreeState {
         }
         None
     }
+}
+
+/// Clipped horizontal cell cursor for writing styled spans inside a single row slice.
+struct RowCursor<'a> {
+    row: &'a mut [TerminalCell],
+    col: usize,
+    end_col: usize,
+}
+
+impl<'a> RowCursor<'a> {
+    #[inline(always)]
+    fn new(row: &'a mut [TerminalCell], start_col: usize, end_col: usize) -> Self {
+        let clamped_end = end_col.min(row.len());
+        Self {
+            row,
+            col: start_col.min(clamped_end),
+            end_col: clamped_end,
+        }
+    }
+
+    fn write_str(&mut self, text: &str, fg: u32, bg: u32, bold: bool) {
+        for ch in text.chars() {
+            if self.col >= self.end_col {
+                break;
+            }
+            let mut cell = TerminalCell::new(ch, fg, bg);
+            if bold {
+                cell.attr = crate::pen::attr::BOLD;
+            }
+            self.row[self.col] = cell;
+            self.col += 1;
+        }
+    }
+
+    fn fill(&mut self, bg: u32) {
+        let white = crate::pen::color::rgb(255, 255, 255);
+        while self.col < self.end_col {
+            self.row[self.col] = TerminalCell::new(' ', white, bg);
+            self.col += 1;
+        }
+    }
+}
+
+impl ChooseTreeState {
+    fn layout_box(&mut self, screen_cols: usize, screen_rows: usize, header_len: usize) -> usize {
+        let max_entry_len = self.entries.iter().map(|e| e.display_len()).max().unwrap_or(30);
+        let desired_w = (max_entry_len.max(header_len) + 4).min(screen_cols.saturating_sub(2));
+        let box_w = desired_w.max(header_len + 4);
+
+        let max_content_h = screen_rows.saturating_sub(4);
+        let content_h = self.entries.len().min(max_content_h).max(1);
+        let box_h = content_h + 2;
+
+        self.box_x = screen_cols.saturating_sub(box_w) / 2;
+        self.box_y = screen_rows.saturating_sub(box_h) / 2;
+        self.box_w = box_w;
+        self.box_h = box_h;
+
+        if self.selected_idx < self.scroll_offset {
+            self.scroll_offset = self.selected_idx;
+        }
+        if self.selected_idx >= self.scroll_offset + content_h {
+            self.scroll_offset = self.selected_idx.saturating_sub(content_h - 1);
+        }
+        content_h
+    }
+
+    fn draw_border_row(
+        &self,
+        compositor: &mut Compositor,
+        row_y: usize,
+        screen_cols: usize,
+        left_corner: char,
+        right_corner: char,
+        more_indicator: Option<&str>,
+        theme: &Theme,
+    ) -> usize {
+        let border_fg = theme.overlay_border;
+        let border_bg = theme.overlay_bg;
+        let row = compositor.front_row_mut(row_y);
+        let right_x = self.box_x + self.box_w - 1;
+        for c in self.box_x..(self.box_x + self.box_w).min(screen_cols) {
+            row[c] = TerminalCell::new('─', border_fg, border_bg);
+        }
+        row[self.box_x] = TerminalCell::new(left_corner, border_fg, border_bg);
+        if right_x < screen_cols {
+            row[right_x] = TerminalCell::new(right_corner, border_fg, border_bg);
+        }
+        if let Some(indicator) = more_indicator
+            && self.box_x + self.box_w >= 8
+            && self.box_x + self.box_w - 8 < screen_cols
+        {
+            let mut cursor = RowCursor::new(row, self.box_x + self.box_w - 9, right_x.min(screen_cols));
+            cursor.write_str(indicator, theme.overlay_more_indicator, border_bg, false);
+        }
+        right_x.min(screen_cols)
+    }
+
+    fn draw_entry_row(
+        row_cells: &mut [TerminalCell],
+        start_col: usize,
+        end_col: usize,
+        entry: Option<&ChooseTreeEntry>,
+        is_selected: bool,
+        theme: &Theme,
+    ) {
+        let mut cursor = RowCursor::new(row_cells, start_col, end_col);
+        let Some(entry) = entry else {
+            cursor.fill(theme.overlay_inner_bg);
+            return;
+        };
+
+        let bg = if is_selected { theme.overlay_selected_bg } else { theme.overlay_inner_bg };
+        let white = crate::pen::color::rgb(255, 255, 255);
+
+        let prefix = if is_selected { "▶ " } else { "  " };
+        let prefix_fg = if is_selected { white } else { theme.overlay_title };
+        cursor.write_str(prefix, prefix_fg, bg, is_selected);
+
+        let title_fg = if is_selected {
+            white
+        } else if entry.is_stashed {
+            theme.overlay_stashed_badge
+        } else if entry.depth == 0 {
+            theme.overlay_border
+        } else {
+            theme.overlay_title
+        };
+        let title_bold = is_selected || entry.depth == 0 || entry.is_stashed;
+        cursor.write_str(&entry.title, title_fg, bg, title_bold);
+        cursor.write_str(" ", white, bg, false);
+
+        let detail_fg = if is_selected { theme.overlay_detail_selected } else { theme.overlay_detail };
+        cursor.write_str(&entry.detail, detail_fg, bg, false);
+
+        if entry.is_active {
+            cursor.write_str(" ● active", theme.overlay_active_badge, bg, true);
+        } else if entry.is_stashed {
+            cursor.write_str(" ⚑ stashed", theme.overlay_stashed_badge, bg, true);
+        }
+        cursor.fill(bg);
+    }
 
     pub fn draw(
         &mut self,
@@ -131,217 +273,52 @@ impl ChooseTreeState {
         let title_prefix = " Windows, Panes & Stash ";
         let shortcuts = "[j/k: Move | Enter: Select/Restore | Esc: Exit]";
         let header_len = title_prefix.chars().count() + shortcuts.chars().count();
-        let max_entry_len = self.entries.iter().map(|e| e.display_len()).max().unwrap_or(30);
-        let desired_w = (max_entry_len.max(header_len) + 4).min(screen_cols.saturating_sub(2));
-        let box_w = desired_w.max(header_len + 4);
-
-        let max_content_h = screen_rows.saturating_sub(4);
-        let content_h = self.entries.len().min(max_content_h).max(1);
-        let box_h = content_h + 2;
-
-        let box_x = (screen_cols.saturating_sub(box_w)) / 2;
-        let box_y = (screen_rows.saturating_sub(box_h)) / 2;
-
-        self.box_x = box_x;
-        self.box_y = box_y;
-        self.box_w = box_w;
-        self.box_h = box_h;
-
-        // Keep selection inside visible scroll window
-        if self.selected_idx < self.scroll_offset {
-            self.scroll_offset = self.selected_idx;
-        }
-        if self.selected_idx >= self.scroll_offset + content_h {
-            self.scroll_offset = self.selected_idx.saturating_sub(content_h - 1);
-        }
+        let content_h = self.layout_box(screen_cols, screen_rows, header_len);
 
         let border_fg = theme.overlay_border;
         let border_bg = theme.overlay_bg;
-        let inner_bg = theme.overlay_inner_bg;
-        let select_bg = theme.overlay_selected_bg;
+        let right_x = self.box_x + self.box_w - 1;
+        let inner_end = right_x.min(screen_cols);
 
-        // 1. Draw Top Border: ┌─ Windows, Panes & Stash [j/k: Move | Enter: Select/Restore | Esc: Exit] ─...─┐
-        let top_row = compositor.front_row_mut(box_y);
-        for c in box_x..(box_x + box_w).min(screen_cols) {
-            top_row[c] = TerminalCell::new('─', border_fg, border_bg);
+        // 1. Top border + header + optional "[▲ more]"
+        let top_more = (self.scroll_offset > 0).then_some("[▲ more]");
+        self.draw_border_row(compositor, self.box_y, screen_cols, '┌', '┐', top_more, theme);
+        {
+            let top_row = compositor.front_row_mut(self.box_y);
+            let mut cursor = RowCursor::new(top_row, self.box_x + 2, inner_end);
+            cursor.write_str(title_prefix, theme.overlay_title, border_bg, true);
+            cursor.write_str(shortcuts, theme.overlay_shortcuts, border_bg, false);
         }
-        top_row[box_x] = TerminalCell::new('┌', border_fg, border_bg);
-        if box_x + box_w - 1 < screen_cols {
-            top_row[box_x + box_w - 1] = TerminalCell::new('┐', border_fg, border_bg);
-        }
+        compositor.damage.mark_row(self.box_y);
 
-        let mut curr_col = box_x + 2;
-
-        for ch in title_prefix.chars() {
-            if curr_col < box_x + box_w - 1 && curr_col < screen_cols {
-                let mut cell = TerminalCell::new(ch, theme.overlay_title, border_bg);
-                cell.attr = crate::pen::attr::BOLD; // bold
-                top_row[curr_col] = cell;
-                curr_col += 1;
-            }
-        }
-        for ch in shortcuts.chars() {
-            if curr_col < box_x + box_w - 1 && curr_col < screen_cols {
-                top_row[curr_col] = TerminalCell::new(ch, theme.overlay_shortcuts, border_bg);
-                curr_col += 1;
-            }
-        }
-
-        if self.scroll_offset > 0 && box_x + box_w >= 8 && box_x + box_w - 8 < screen_cols {
-            let indicator = "[▲ more]";
-            for (offset, ch) in indicator.chars().enumerate() {
-                let c_idx = box_x + box_w - 9 + offset;
-                if c_idx < box_x + box_w - 1 && c_idx < screen_cols {
-                    top_row[c_idx] = TerminalCell::new(ch, theme.overlay_more_indicator, border_bg);
-                }
-            }
-        }
-        compositor.damage.mark_row(box_y);
-
-        // 2. Draw Entry Rows
+        // 2. Entry rows
         for r in 0..content_h {
-            let row_idx = box_y + 1 + r;
+            let row_idx = self.box_y + 1 + r;
             if row_idx >= screen_rows {
                 break;
             }
             let entry_idx = self.scroll_offset + r;
             let row_cells = compositor.front_row_mut(row_idx);
-
-            // Left vertical border
-            row_cells[box_x] = TerminalCell::new('│', border_fg, border_bg);
-
-            if entry_idx < self.entries.len() {
-                let entry = &self.entries[entry_idx];
-                let is_selected = entry_idx == self.selected_idx;
-                let bg = if is_selected { select_bg } else { inner_bg };
-
-                let prefix = if is_selected { "▶ " } else { "  " };
-                let mut c_idx = box_x + 1;
-
-                // Selection indicator
-                for ch in prefix.chars() {
-                    if c_idx < box_x + box_w - 1 && c_idx < screen_cols {
-                        let fg = if is_selected {
-                            crate::pen::color::rgb(255, 255, 255)
-                        } else {
-                            theme.overlay_title
-                        };
-                        let mut cell = TerminalCell::new(ch, fg, bg);
-                        if is_selected {
-                            cell.attr = crate::pen::attr::BOLD;
-                        }
-                        row_cells[c_idx] = cell;
-                        c_idx += 1;
-                    }
-                }
-
-                // Title
-                let title_fg = if is_selected {
-                    crate::pen::color::rgb(255, 255, 255)
-                } else if entry.is_stashed {
-                    theme.overlay_stashed_badge
-                } else if entry.depth == 0 {
-                    theme.overlay_border
-                } else {
-                    theme.overlay_title
-                };
-
-                for ch in entry.title.chars() {
-                    if c_idx < box_x + box_w - 1 && c_idx < screen_cols {
-                        let mut cell = TerminalCell::new(ch, title_fg, bg);
-                        if is_selected || entry.depth == 0 || entry.is_stashed {
-                            cell.attr = crate::pen::attr::BOLD;
-                        }
-                        row_cells[c_idx] = cell;
-                        c_idx += 1;
-                    }
-                }
-
-                // Space separator
-                if c_idx < box_x + box_w - 1 && c_idx < screen_cols {
-                    row_cells[c_idx] = TerminalCell::new(' ', crate::pen::color::rgb(255, 255, 255), bg);
-                    c_idx += 1;
-                }
-
-                // Detail (dimensions or parked time)
-                let detail_fg = if is_selected {
-                    theme.overlay_detail_selected
-                } else {
-                    theme.overlay_detail
-                };
-
-                for ch in entry.detail.chars() {
-                    if c_idx < box_x + box_w - 1 && c_idx < screen_cols {
-                        row_cells[c_idx] = TerminalCell::new(ch, detail_fg, bg);
-                        c_idx += 1;
-                    }
-                }
-
-                // Status Badge (Active or Stashed)
-                if entry.is_active {
-                    let active_str = " ● active";
-                    for ch in active_str.chars() {
-                        if c_idx < box_x + box_w - 1 && c_idx < screen_cols {
-                            let mut cell = TerminalCell::new(ch, theme.overlay_active_badge, bg);
-                            cell.attr = crate::pen::attr::BOLD;
-                            row_cells[c_idx] = cell;
-                            c_idx += 1;
-                        }
-                    }
-                } else if entry.is_stashed {
-                    let stashed_str = " ⚑ stashed";
-                    for ch in stashed_str.chars() {
-                        if c_idx < box_x + box_w - 1 && c_idx < screen_cols {
-                            let mut cell = TerminalCell::new(ch, theme.overlay_stashed_badge, bg);
-                            cell.attr = crate::pen::attr::BOLD;
-                            row_cells[c_idx] = cell;
-                            c_idx += 1;
-                        }
-                    }
-                }
-
-                // Fill remainder of row with background color
-                while c_idx < box_x + box_w - 1 && c_idx < screen_cols {
-                    row_cells[c_idx] = TerminalCell::new(' ', crate::pen::color::rgb(255, 255, 255), bg);
-                    c_idx += 1;
-                }
-            } else {
-                for c_idx in (box_x + 1)..(box_x + box_w - 1).min(screen_cols) {
-                    row_cells[c_idx] = TerminalCell::new(' ', crate::pen::color::rgb(255, 255, 255), inner_bg);
-                }
-            }
-
-            // Right vertical border
-            if box_x + box_w - 1 < screen_cols {
-                row_cells[box_x + box_w - 1] = TerminalCell::new('│', border_fg, border_bg);
+            row_cells[self.box_x] = TerminalCell::new('│', border_fg, border_bg);
+            Self::draw_entry_row(
+                row_cells,
+                self.box_x + 1,
+                inner_end,
+                self.entries.get(entry_idx),
+                entry_idx == self.selected_idx,
+                theme,
+            );
+            if right_x < screen_cols {
+                row_cells[right_x] = TerminalCell::new('│', border_fg, border_bg);
             }
             compositor.damage.mark_row(row_idx);
         }
 
-        // 3. Draw Bottom Border: └─...─┘
-        let bot_y = box_y + box_h - 1;
+        // 3. Bottom border + optional "[▼ more]"
+        let bot_y = self.box_y + self.box_h - 1;
         if bot_y < screen_rows {
-            let bot_row = compositor.front_row_mut(bot_y);
-            for c in box_x..(box_x + box_w).min(screen_cols) {
-                bot_row[c] = TerminalCell::new('─', border_fg, border_bg);
-            }
-            bot_row[box_x] = TerminalCell::new('└', border_fg, border_bg);
-            if box_x + box_w - 1 < screen_cols {
-                bot_row[box_x + box_w - 1] = TerminalCell::new('┘', border_fg, border_bg);
-            }
-
-            if self.scroll_offset + content_h < self.entries.len()
-                && box_x + box_w >= 8
-                && box_x + box_w - 8 < screen_cols
-            {
-                let indicator = "[▼ more]";
-                for (offset, ch) in indicator.chars().enumerate() {
-                    let c_idx = box_x + box_w - 9 + offset;
-                    if c_idx < box_x + box_w - 1 && c_idx < screen_cols {
-                        bot_row[c_idx] = TerminalCell::new(ch, theme.overlay_more_indicator, border_bg);
-                    }
-                }
-            }
+            let bot_more = (self.scroll_offset + content_h < self.entries.len()).then_some("[▼ more]");
+            self.draw_border_row(compositor, bot_y, screen_cols, '└', '┘', bot_more, theme);
             compositor.damage.mark_row(bot_y);
         }
     }
