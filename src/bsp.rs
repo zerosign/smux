@@ -24,12 +24,32 @@ impl GridSize {
     }
 
     #[inline(always)]
-    pub const fn clamp_cursor(self, col: usize, row: usize) -> (usize, usize) {
+    pub const fn clamp_pos(self, pos: GridPos) -> GridPos {
         let max_col = self.width.saturating_sub(1);
         let max_row = self.height.saturating_sub(1);
-        let c = if col < max_col { col } else { max_col };
-        let r = if row < max_row { row } else { max_row };
-        (c, r)
+        let col = if pos.col < max_col { pos.col } else { max_col };
+        let row = if pos.row < max_row { pos.row } else { max_row };
+        GridPos::new(col, row)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct GridPos {
+    pub col: usize,
+    pub row: usize,
+}
+
+impl GridPos {
+    pub const ZERO: Self = Self { col: 0, row: 0 };
+
+    #[inline(always)]
+    pub const fn new(col: usize, row: usize) -> Self {
+        Self { col, row }
+    }
+
+    #[inline(always)]
+    pub const fn to_pos(self) -> Pos {
+        Pos::new(self.col as u16, self.row as u16)
     }
 }
 
@@ -86,24 +106,24 @@ impl Rect {
         Rect::new(x, y, r.saturating_sub(x), b.saturating_sub(y))
     }
 
-    /// Translates pane-local `(col, row)` into screen coordinates, clamped to both `self` and `bounds`.
+    /// Translates pane-local `pos` into screen coordinates, clamped to both `self` and `bounds`.
     #[inline(always)]
-    pub fn clamp_local(self, col: usize, row: usize, bounds: Rect) -> Pos {
+    pub fn clamp_local(self, pos: GridPos, bounds: Rect) -> Pos {
         let max_c = self.width.saturating_sub(1);
         let max_r = self.height.saturating_sub(1);
-        let sx = (self.x + (col as u16).min(max_c)).min(bounds.right().saturating_sub(1));
-        let sy = (self.y + (row as u16).min(max_r)).min(bounds.bottom().saturating_sub(1));
+        let sx = (self.x + (pos.col as u16).min(max_c)).min(bounds.right().saturating_sub(1));
+        let sy = (self.y + (pos.row as u16).min(max_r)).min(bounds.bottom().saturating_sub(1));
         Pos::new(sx, sy)
     }
 
-    /// Converts 1-based terminal mouse coordinates into clamped 0-based pane-local `(col, row)`.
+    /// Converts 1-based terminal mouse coordinates into clamped 0-based pane-local `GridPos`.
     #[inline(always)]
-    pub fn screen_1based_to_local(self, col: u16, row: u16) -> (usize, usize) {
+    pub fn screen_1based_to_local(self, col: u16, row: u16) -> GridPos {
         let max_col = self.width.saturating_sub(1) as usize;
         let max_row = self.height.saturating_sub(1) as usize;
         let local_col = ((col.saturating_sub(self.x)).saturating_sub(1) as usize).min(max_col);
         let local_row = ((row.saturating_sub(self.y)).saturating_sub(1) as usize).min(max_row);
-        (local_col, local_row)
+        GridPos::new(local_col, local_row)
     }
 
     /// If 1-based terminal `(col, row)` falls inside `self`, returns 1-based pane-local `Pos`.

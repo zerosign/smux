@@ -210,8 +210,8 @@ pub(super) struct ModeHandler<'a, R: ReplySink> {
 impl<'a, R: ReplySink> ModeHandler<'a, R> {
     fn clear_active_screen(&mut self) {
         self.screen.cells.fill(TerminalCell::default());
-        self.cursor.col = 0;
-        self.cursor.row = 0;
+        self.cursor.pos.col = 0;
+        self.cursor.pos.row = 0;
         self.screen.reset_row_map();
         self.screen.clear_all_wide();
         self.viewport.damage.mark_all(self.screen.height);
@@ -223,10 +223,8 @@ impl<'a, R: ReplySink> ModeHandler<'a, R> {
                 self.screen.normalize_rows();
                 *self.alt = ScreenMode::Alternate(Box::new(SavedPrimaryGrid {
                     cells: self.screen.cells.clone(),
-                    width: self.screen.width,
-                    height: self.screen.height,
-                    cursor_col: self.cursor.col,
-                    cursor_row: self.cursor.row,
+                    size: self.screen.size(),
+                    cursor: self.cursor.pos,
                 }));
                 self.clear_active_screen();
             }
@@ -244,18 +242,16 @@ impl<'a, R: ReplySink> ModeHandler<'a, R> {
         let target_w = self.screen.width;
         let target_h = self.screen.height;
         self.screen.cells.fill(TerminalCell::default());
-        let copy_w = primary.width.min(target_w);
-        let copy_h = primary.height.min(target_h);
+        let copy_w = primary.size.width.min(target_w);
+        let copy_h = primary.size.height.min(target_h);
         for r in 0..copy_h {
-            let src_start = r * primary.width;
+            let src_start = r * primary.size.width;
             let dst_start = r * target_w;
             self.screen.cells[dst_start..dst_start + copy_w]
                 .copy_from_slice(&primary.cells[src_start..src_start + copy_w]);
         }
-        self.cursor.col = primary.cursor_col.min(target_w.saturating_sub(1));
-        self.cursor.row = primary.cursor_row.min(target_h.saturating_sub(1));
-        self.viewport.cursor_col = self.cursor.col as u16;
-        self.viewport.cursor_row = self.cursor.row as u16;
+        self.cursor.pos = self.screen.size().clamp_pos(primary.cursor);
+        self.viewport.sync_cursor(self.cursor.pos);
         self.screen.reset_row_map();
         self.screen.clear_all_wide();
         self.viewport.damage.mark_all(self.screen.height);
@@ -286,8 +282,8 @@ impl<'a, R: ReplySink> ModeHandler<'a, R> {
         // Mode-specific side effects
         match mode {
             6 => {
-                self.cursor.col = 0;
-                self.cursor.row = if enable { self.screen.scroll_top } else { 0 };
+                self.cursor.pos.col = 0;
+                self.cursor.pos.row = if enable { self.screen.scroll_top } else { 0 };
             }
             2048 if enable => {
                 let seq = format!("\x1b[48;{};{};0;0t", self.screen.height, self.screen.width);

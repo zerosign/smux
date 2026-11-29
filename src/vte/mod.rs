@@ -77,9 +77,11 @@ impl PaneGrid {
     #[inline(always)]
     pub fn height(&self) -> usize { self.screen.height }
     #[inline(always)]
-    pub fn cursor_col(&self) -> usize { self.cursor.col }
+    pub fn cursor_pos(&self) -> crate::bsp::GridPos { self.cursor.pos }
     #[inline(always)]
-    pub fn cursor_row(&self) -> usize { self.cursor.row }
+    pub fn cursor_col(&self) -> usize { self.cursor.pos.col }
+    #[inline(always)]
+    pub fn cursor_row(&self) -> usize { self.cursor.pos.row }
     #[inline(always)]
     pub fn cursor_style(&self) -> CursorStyle { self.cursor.style }
     #[inline(always)]
@@ -204,16 +206,14 @@ impl PaneGrid {
         if self.alt.is_alternate() {
             self.screen.resize(
                 new_size,
-                &mut self.cursor.col,
-                &mut self.cursor.row,
+                &mut self.cursor.pos,
                 None,
             );
             self.alt.resize_saved(new_size, scrollback);
         } else {
             let scroll_off = self.screen.resize(
                 new_size,
-                &mut self.cursor.col,
-                &mut self.cursor.row,
+                &mut self.cursor.pos,
                 Some(scrollback),
             );
             self.extras.shift_rows_up(scroll_off);
@@ -381,8 +381,8 @@ impl<'a> VteDispatcher<'a> {
 
     #[inline(always)]
     pub fn sync_cursor(&mut self) {
-        self.viewport.cursor_col = self.grid.cursor.col as u16;
-        self.viewport.cursor_row = self.grid.cursor.row as u16;
+        self.viewport.cursor_col = self.grid.cursor.pos.col as u16;
+        self.viewport.cursor_row = self.grid.cursor.pos.row as u16;
     }
 
     #[inline(always)]
@@ -423,20 +423,20 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
         }
 
         while !text.is_empty() {
-            if self.grid.cursor.row >= self.grid.screen.height {
-                self.grid.cursor.row = self.grid.screen.height.saturating_sub(1);
+            if self.grid.cursor.pos.row >= self.grid.screen.height {
+                self.grid.cursor.pos.row = self.grid.screen.height.saturating_sub(1);
             }
 
-            if self.grid.cursor.col >= self.grid.screen.width {
-                self.grid.cursor.col = 0;
-                if self.grid.cursor.row == self.grid.screen.scroll_bottom {
+            if self.grid.cursor.pos.col >= self.grid.screen.width {
+                self.grid.cursor.pos.col = 0;
+                if self.grid.cursor.pos.row == self.grid.screen.scroll_bottom {
                     self.grid.scroll_up_one_line(self.scrollback, self.viewport);
-                } else if self.grid.cursor.row + 1 < self.grid.screen.height {
-                    self.grid.cursor.row += 1;
+                } else if self.grid.cursor.pos.row + 1 < self.grid.screen.height {
+                    self.grid.cursor.pos.row += 1;
                 }
             }
 
-            let avail = self.grid.screen.width.saturating_sub(self.grid.cursor.col);
+            let avail = self.grid.screen.width.saturating_sub(self.grid.cursor.pos.col);
             if avail == 0 {
                 break;
             }
@@ -445,9 +445,9 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             let chunk = &text[..to_write];
             text = &text[to_write..];
 
-            let cur_row = self.grid.cursor.row;
+            let cur_row = self.grid.cursor.pos.row;
             let r_start = self.grid.row_start(cur_row);
-            let start_idx = r_start + self.grid.cursor.col;
+            let start_idx = r_start + self.grid.cursor.pos.col;
             let end_idx = start_idx + to_write;
 
             if end_idx <= self.grid.screen.cells.len() {
@@ -493,7 +493,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                     let template = self.grid.cursor.pen.ascii_template;
                     for (offset, &b) in chunk.iter().enumerate() {
                         let cell_idx = start_idx + offset;
-                        if self.grid.screen.cells[cell_idx].flags == FLAG_WIDE_SPACER && (self.grid.cursor.col + offset) > 0 {
+                        if self.grid.screen.cells[cell_idx].flags == FLAG_WIDE_SPACER && (self.grid.cursor.pos.col + offset) > 0 {
                             self.grid.screen.cells[cell_idx - 1] = TerminalCell::default();
                         }
                         let was_wide = self.grid.screen.cells[cell_idx].width == 2;
@@ -509,18 +509,18 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                 self.viewport.damage.mark_row(cur_row);
                 if self.grid.cursor.pen.ascii_template.flags != 0 || self.grid.extras.has_cell_maps() {
                     let phys_r = self.grid.screen.row_map[cur_row];
-                    let base_col = self.grid.cursor.col;
+                    let base_col = self.grid.cursor.pos.col;
                     for offset in 0..to_write {
                         self.grid.record_cell_extras(phys_r, base_col + offset);
                     }
                 }
-                self.grid.cursor.col += to_write;
+                self.grid.cursor.pos.col += to_write;
                 self.grid.last_graphic_char = Some(chunk[to_write - 1] as char);
                 if self.grid.modes.grapheme_clustering() {
                     let phys_r = self.grid.screen.row_map[cur_row];
-                    self.grid.extras.note_grapheme_anchor(phys_r, self.grid.cursor.col.saturating_sub(1));
+                    self.grid.extras.note_grapheme_anchor(phys_r, self.grid.cursor.pos.col.saturating_sub(1));
                 }
-                self.viewport.cursor_col = self.grid.cursor.col as u16;
+                self.viewport.cursor_col = self.grid.cursor.pos.col as u16;
                 self.viewport.cursor_row = cur_row as u16;
             }
         }
@@ -532,11 +532,11 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
         // Fast-path: Standard 7-bit ASCII character in normal mode
         if self.grid.fast_ascii_eligible
             && (cp.wrapping_sub(0x20) <= (0x7E - 0x20))
-            && self.grid.cursor.row < self.grid.screen.height
-            && self.grid.cursor.col + 1 < self.grid.screen.width
+            && self.grid.cursor.pos.row < self.grid.screen.height
+            && self.grid.cursor.pos.col + 1 < self.grid.screen.width
         {
-            let r_start = self.grid.row_start(self.grid.cursor.row);
-            let idx = r_start + self.grid.cursor.col;
+            let r_start = self.grid.row_start(self.grid.cursor.pos.row);
+            let idx = r_start + self.grid.cursor.pos.col;
             if idx < self.grid.screen.cells.len() {
                 let prev_flags = self.grid.screen.cells[idx].flags;
                 let prev_width = self.grid.screen.cells[idx].width;
@@ -544,11 +544,11 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                     let mut cell = self.grid.cursor.pen.ascii_template;
                     cell.codepoint = cp;
                     self.grid.screen.cells[idx] = cell;
-                    self.viewport.damage.mark_row(self.grid.cursor.row);
-                    self.grid.cursor.col += 1;
+                    self.viewport.damage.mark_row(self.grid.cursor.pos.row);
+                    self.grid.cursor.pos.col += 1;
                     self.grid.last_graphic_char = Some(c);
-                    self.viewport.cursor_col = self.grid.cursor.col as u16;
-                    self.viewport.cursor_row = self.grid.cursor.row as u16;
+                    self.viewport.cursor_col = self.grid.cursor.pos.col as u16;
+                    self.viewport.cursor_row = self.grid.cursor.pos.row as u16;
                     return;
                 }
             }
@@ -573,7 +573,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
         let pending_zwj = self.grid.modes.grapheme_clustering() && self.grid.extras.has_pending_zwj();
         if self.grid.modes.grapheme_clustering() && (is_extender || pending_zwj) {
             if self.grid.extras.try_append_grapheme(&mut self.grid.screen.cells, self.grid.screen.width, c) {
-                self.viewport.damage.mark_row(self.grid.cursor.row.min(self.grid.screen.height.saturating_sub(1)));
+                self.viewport.damage.mark_row(self.grid.cursor.pos.row.min(self.grid.screen.height.saturating_sub(1)));
                 return;
             }
             if char_w == 0 {
@@ -584,39 +584,39 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
         }
         self.grid.extras.clear_pending_zwj();
 
-        if self.grid.cursor.row >= self.grid.screen.height {
-            self.grid.cursor.row = self.grid.screen.height.saturating_sub(1);
+        if self.grid.cursor.pos.row >= self.grid.screen.height {
+            self.grid.cursor.pos.row = self.grid.screen.height.saturating_sub(1);
         }
-        if self.grid.cursor.col >= self.grid.screen.width
-            || (char_w == 2 && self.grid.cursor.col + 1 >= self.grid.screen.width)
+        if self.grid.cursor.pos.col >= self.grid.screen.width
+            || (char_w == 2 && self.grid.cursor.pos.col + 1 >= self.grid.screen.width)
         {
-            if char_w == 2 && self.grid.cursor.col + 1 == self.grid.screen.width {
+            if char_w == 2 && self.grid.cursor.pos.col + 1 == self.grid.screen.width {
                 // Wide char cannot fit in the final column; blank it out before wrapping
-                let pad_idx = self.grid.row_start(self.grid.cursor.row) + self.grid.cursor.col;
+                let pad_idx = self.grid.row_start(self.grid.cursor.pos.row) + self.grid.cursor.pos.col;
                 if pad_idx < self.grid.screen.cells.len() {
                     self.grid.screen.cells[pad_idx] = TerminalCell::default();
-                    self.viewport.damage.mark_row(self.grid.cursor.row);
+                    self.viewport.damage.mark_row(self.grid.cursor.pos.row);
                 }
             }
             if self.grid.modes.auto_wrap() {
                 // Auto-wrap to next line
-                self.grid.cursor.col = 0;
-                if self.grid.cursor.row == self.grid.screen.scroll_bottom {
+                self.grid.cursor.pos.col = 0;
+                if self.grid.cursor.pos.row == self.grid.screen.scroll_bottom {
                     self.grid.scroll_up_one_line(self.scrollback, self.viewport);
-                } else if self.grid.cursor.row + 1 < self.grid.screen.height {
-                    self.grid.cursor.row += 1;
+                } else if self.grid.cursor.pos.row + 1 < self.grid.screen.height {
+                    self.grid.cursor.pos.row += 1;
                 }
             } else {
-                self.grid.cursor.col = self.grid.screen.width.saturating_sub(char_w);
+                self.grid.cursor.pos.col = self.grid.screen.width.saturating_sub(char_w);
             }
         }
 
-        let r_start = self.grid.row_start(self.grid.cursor.row);
-        let idx = r_start + self.grid.cursor.col;
+        let r_start = self.grid.row_start(self.grid.cursor.pos.row);
+        let idx = r_start + self.grid.cursor.pos.col;
         if idx < self.grid.screen.cells.len() {
             // If the cell being overwritten was a wide char spacer (flags == 1),
             // clear the preceding primary cell so it doesn't leave an orphaned wide char.
-            if self.grid.screen.cells[idx].flags == FLAG_WIDE_SPACER && self.grid.cursor.col > 0 {
+            if self.grid.screen.cells[idx].flags == FLAG_WIDE_SPACER && self.grid.cursor.pos.col > 0 {
                 self.grid.screen.cells[idx - 1] = TerminalCell::default();
             }
 
@@ -627,14 +627,14 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             cell.flags = self.grid.cursor.pen.ascii_template.flags;
             cell.width = char_w as u8;
             self.grid.screen.cells[idx] = cell;
-            let phys_r = self.grid.screen.row_map[self.grid.cursor.row];
-            self.grid.record_cell_extras(phys_r, self.grid.cursor.col);
+            let phys_r = self.grid.screen.row_map[self.grid.cursor.pos.row];
+            self.grid.record_cell_extras(phys_r, self.grid.cursor.pos.col);
             if self.grid.modes.grapheme_clustering() {
-                self.grid.extras.note_grapheme_anchor(phys_r, self.grid.cursor.col);
+                self.grid.extras.note_grapheme_anchor(phys_r, self.grid.cursor.pos.col);
             }
 
             if char_w == 2 {
-                self.grid.mark_row_wide(self.grid.cursor.row);
+                self.grid.mark_row_wide(self.grid.cursor.pos.row);
                 if idx + 1 < self.grid.screen.cells.len() {
                     let mut spacer = TerminalCell::new(' ', self.grid.cursor.pen.fg, self.grid.cursor.pen.bg);
                     spacer.attr = self.grid.cursor.pen.attr;
@@ -647,37 +647,37 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                 // Clear the following spacer cell!
                 self.grid.screen.cells[idx + 1] = TerminalCell::default();
             }
-            self.viewport.damage.mark_row(self.grid.cursor.row);
+            self.viewport.damage.mark_row(self.grid.cursor.pos.row);
         }
 
-        self.grid.cursor.col += char_w;
-        self.viewport.cursor_col = self.grid.cursor.col as u16;
-        self.viewport.cursor_row = self.grid.cursor.row as u16;
+        self.grid.cursor.pos.col += char_w;
+        self.viewport.cursor_col = self.grid.cursor.pos.col as u16;
+        self.viewport.cursor_row = self.grid.cursor.pos.row as u16;
     }
 
     #[inline(always)]
     fn execute(&mut self, byte: u8) {
         match byte {
             b'\n' => {
-                if self.grid.cursor.row == self.grid.screen.scroll_bottom {
+                if self.grid.cursor.pos.row == self.grid.screen.scroll_bottom {
                     self.grid.scroll_up_one_line(self.scrollback, self.viewport);
-                } else if self.grid.cursor.row + 1 < self.grid.screen.height {
-                    self.grid.cursor.row += 1;
+                } else if self.grid.cursor.pos.row + 1 < self.grid.screen.height {
+                    self.grid.cursor.pos.row += 1;
                 }
-                self.viewport.damage.mark_row(self.grid.cursor.row);
+                self.viewport.damage.mark_row(self.grid.cursor.pos.row);
             }
             b'\r' => {
-                self.grid.cursor.col = 0;
+                self.grid.cursor.pos.col = 0;
             }
             b'\x08' => {
-                if self.grid.cursor.col > 0 {
-                    self.grid.cursor.col -= 1;
+                if self.grid.cursor.pos.col > 0 {
+                    self.grid.cursor.pos.col -= 1;
                 }
             }
             b'\t' => {
-                self.grid.cursor.col = ((self.grid.cursor.col / 8) + 1) * 8;
-                if self.grid.cursor.col >= self.grid.screen.width {
-                    self.grid.cursor.col = self.grid.screen.width.saturating_sub(1);
+                self.grid.cursor.pos.col = ((self.grid.cursor.pos.col / 8) + 1) * 8;
+                if self.grid.cursor.pos.col >= self.grid.screen.width {
+                    self.grid.cursor.pos.col = self.grid.screen.width.saturating_sub(1);
                 }
             }
             b'\x0e' => {
@@ -691,8 +691,8 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             b'\x07' => {} // Bell
             _ => {}
         }
-        self.viewport.cursor_col = self.grid.cursor.col as u16;
-        self.viewport.cursor_row = self.grid.cursor.row as u16;
+        self.viewport.cursor_col = self.grid.cursor.pos.col as u16;
+        self.viewport.cursor_row = self.grid.cursor.pos.row as u16;
     }
 
     fn osc_dispatch(&mut self, osc_num: u32, payload: &[u8]) {
@@ -737,62 +737,62 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             b'H' | b'f' => {
                 let row = params.get(0, 1) as usize;
                 let col = params.get(1, 1) as usize;
-                self.grid.cursor.row = if self.grid.modes.origin_mode() {
+                self.grid.cursor.pos.row = if self.grid.modes.origin_mode() {
                     (self.grid.screen.scroll_top + row.saturating_sub(1)).min(self.grid.screen.scroll_bottom)
                 } else {
                     (row.saturating_sub(1)).min(self.grid.screen.height.saturating_sub(1))
                 };
-                self.grid.cursor.col = (col.saturating_sub(1)).min(self.grid.screen.width.saturating_sub(1));
-                self.viewport.cursor_col = self.grid.cursor.col as u16;
-                self.viewport.cursor_row = self.grid.cursor.row as u16;
+                self.grid.cursor.pos.col = (col.saturating_sub(1)).min(self.grid.screen.width.saturating_sub(1));
+                self.viewport.cursor_col = self.grid.cursor.pos.col as u16;
+                self.viewport.cursor_row = self.grid.cursor.pos.row as u16;
             }
             // Cursor Up (CUU)
             b'A' => {
                 let n = params.get(0, 1) as usize;
-                self.grid.cursor.row = self.grid.cursor.row.saturating_sub(n.max(1));
-                self.viewport.cursor_row = self.grid.cursor.row as u16;
+                self.grid.cursor.pos.row = self.grid.cursor.pos.row.saturating_sub(n.max(1));
+                self.viewport.cursor_row = self.grid.cursor.pos.row as u16;
             }
             // Cursor Down (CUD) / VPR
             b'B' | b'e' => {
                 let n = params.get(0, 1) as usize;
-                self.grid.cursor.row = (self.grid.cursor.row + n.max(1)).min(self.grid.screen.height.saturating_sub(1));
-                self.viewport.cursor_row = self.grid.cursor.row as u16;
+                self.grid.cursor.pos.row = (self.grid.cursor.pos.row + n.max(1)).min(self.grid.screen.height.saturating_sub(1));
+                self.viewport.cursor_row = self.grid.cursor.pos.row as u16;
             }
             // Cursor Forward (CUF) / HPR
             b'C' | b'a' => {
                 let n = params.get(0, 1) as usize;
-                self.grid.cursor.col = (self.grid.cursor.col + n.max(1)).min(self.grid.screen.width.saturating_sub(1));
-                self.viewport.cursor_col = self.grid.cursor.col as u16;
+                self.grid.cursor.pos.col = (self.grid.cursor.pos.col + n.max(1)).min(self.grid.screen.width.saturating_sub(1));
+                self.viewport.cursor_col = self.grid.cursor.pos.col as u16;
             }
             // Cursor Back (CUB)
             b'D' => {
                 let n = params.get(0, 1) as usize;
-                let clamped = self.grid.cursor.col.min(self.grid.screen.width.saturating_sub(1));
-                self.grid.cursor.col = clamped.saturating_sub(n.max(1));
-                self.viewport.cursor_col = self.grid.cursor.col as u16;
+                let clamped = self.grid.cursor.pos.col.min(self.grid.screen.width.saturating_sub(1));
+                self.grid.cursor.pos.col = clamped.saturating_sub(n.max(1));
+                self.viewport.cursor_col = self.grid.cursor.pos.col as u16;
             }
             // Cursor Next Line (CNL)
             b'E' => {
                 let n = params.get(0, 1) as usize;
-                self.grid.cursor.col = 0;
-                self.grid.cursor.row = (self.grid.cursor.row + n.max(1)).min(self.grid.screen.height.saturating_sub(1));
+                self.grid.cursor.pos.col = 0;
+                self.grid.cursor.pos.row = (self.grid.cursor.pos.row + n.max(1)).min(self.grid.screen.height.saturating_sub(1));
                 self.viewport.cursor_col = 0;
-                self.viewport.cursor_row = self.grid.cursor.row as u16;
+                self.viewport.cursor_row = self.grid.cursor.pos.row as u16;
             }
             // Cursor Preceding Line (CPL)
             b'F' => {
                 let n = params.get(0, 1) as usize;
-                self.grid.cursor.col = 0;
-                self.grid.cursor.row = self.grid.cursor.row.saturating_sub(n.max(1));
+                self.grid.cursor.pos.col = 0;
+                self.grid.cursor.pos.row = self.grid.cursor.pos.row.saturating_sub(n.max(1));
                 self.viewport.cursor_col = 0;
-                self.viewport.cursor_row = self.grid.cursor.row as u16;
+                self.viewport.cursor_row = self.grid.cursor.pos.row as u16;
             }
             // Erase in Display (ED)
             b'J' => {
                 let w = self.grid.screen.width;
                 let h = self.grid.screen.height;
-                let cur_row = self.grid.cursor.row;
-                let cur_col = self.grid.cursor.col;
+                let cur_row = self.grid.cursor.pos.row;
+                let cur_col = self.grid.cursor.pos.col;
                 match params.get(0, 0) {
                     0 => {
                         self.grid.erase_row_cols(cur_row, cur_col..w, self.viewport);
@@ -823,8 +823,8 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             // Erase in Line (EL)
             b'K' => {
                 let w = self.grid.screen.width;
-                let cur_row = self.grid.cursor.row;
-                let cur_col = self.grid.cursor.col.min(w.saturating_sub(1));
+                let cur_row = self.grid.cursor.pos.row;
+                let cur_col = self.grid.cursor.pos.col.min(w.saturating_sub(1));
                 match params.get(0, 0) {
                     0 => self.grid.erase_row_cols(cur_row, cur_col..w, self.viewport),
                     1 => self.grid.erase_row_cols(cur_row, 0..(cur_col + 1), self.viewport),
@@ -835,18 +835,18 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             // Cursor Character Absolute (CHA) / HPA
             b'G' | b'\x60' => {
                 let col = params.get(0, 1) as usize;
-                self.grid.cursor.col = col.saturating_sub(1).min(self.grid.screen.width.saturating_sub(1));
-                self.viewport.cursor_col = self.grid.cursor.col as u16;
+                self.grid.cursor.pos.col = col.saturating_sub(1).min(self.grid.screen.width.saturating_sub(1));
+                self.viewport.cursor_col = self.grid.cursor.pos.col as u16;
             }
             // Line Position Absolute (VPA)
             b'd' => {
                 let row = params.get(0, 1) as usize;
-                self.grid.cursor.row = if self.grid.modes.origin_mode() {
+                self.grid.cursor.pos.row = if self.grid.modes.origin_mode() {
                     (self.grid.screen.scroll_top + row.saturating_sub(1)).min(self.grid.screen.scroll_bottom)
                 } else {
                     row.saturating_sub(1).min(self.grid.screen.height.saturating_sub(1))
                 };
-                self.viewport.cursor_row = self.grid.cursor.row as u16;
+                self.viewport.cursor_row = self.grid.cursor.pos.row as u16;
             }
             // Set Scrolling Region (DECSTBM)
             b'r' if !is_private => {
@@ -861,8 +861,8 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                     self.grid.screen.scroll_top = 0;
                     self.grid.screen.scroll_bottom = self.grid.screen.height.saturating_sub(1);
                 }
-                self.grid.cursor.row = 0;
-                self.grid.cursor.col = 0;
+                self.grid.cursor.pos.row = 0;
+                self.grid.cursor.pos.col = 0;
                 self.viewport.cursor_col = 0;
                 self.viewport.cursor_row = 0;
             }
@@ -883,7 +883,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             // Insert Line (IL)
             b'L' => {
                 let n = (params.get(0, 1) as usize).max(1);
-                let cur = self.grid.cursor.row;
+                let cur = self.grid.cursor.pos.row;
                 if cur >= self.grid.screen.scroll_top && cur <= self.grid.screen.scroll_bottom {
                     let bot = self.grid.screen.scroll_bottom;
                     self.grid.scroll_down_region(cur, bot, n, self.viewport);
@@ -892,7 +892,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             // Delete Line (DL)
             b'M' => {
                 let n = (params.get(0, 1) as usize).max(1);
-                let cur = self.grid.cursor.row;
+                let cur = self.grid.cursor.pos.row;
                 if cur >= self.grid.screen.scroll_top && cur <= self.grid.screen.scroll_bottom {
                     let bot = self.grid.screen.scroll_bottom;
                     self.grid.delete_line_region(cur, bot, n, self.viewport);
@@ -901,8 +901,8 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             // Erase Character (ECH)
             b'X' => {
                 let n = (params.get(0, 1) as usize).max(1);
-                let row_start = self.grid.row_start(self.grid.cursor.row);
-                let cur = self.grid.cursor.col;
+                let row_start = self.grid.row_start(self.grid.cursor.pos.row);
+                let cur = self.grid.cursor.pos.col;
                 let empty = self.grid.erase_cell();
                 let end = (cur + n).min(self.grid.screen.width);
                 for col in cur..end {
@@ -911,30 +911,30 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                         self.grid.screen.cells[idx] = empty;
                     }
                 }
-                self.viewport.damage.mark_row(self.grid.cursor.row);
+                self.viewport.damage.mark_row(self.grid.cursor.pos.row);
             }
             // Cursor Forward Tabulation (CHT)
             b'I' => {
                 let n = (params.get(0, 1) as usize).max(1);
                 let tab_stops = 8;
                 for _ in 0..n {
-                    let cur = self.grid.cursor.col;
+                    let cur = self.grid.cursor.pos.col;
                     let next = ((cur / tab_stops) + 1) * tab_stops;
-                    self.grid.cursor.col = next.min(self.grid.screen.width.saturating_sub(1));
+                    self.grid.cursor.pos.col = next.min(self.grid.screen.width.saturating_sub(1));
                 }
-                self.viewport.cursor_col = self.grid.cursor.col as u16;
+                self.viewport.cursor_col = self.grid.cursor.pos.col as u16;
             }
             // Cursor Backward Tabulation (CBT)
             b'Z' => {
                 let n = (params.get(0, 1) as usize).max(1);
                 let tab_stops = 8;
                 for _ in 0..n {
-                    let cur = self.grid.cursor.col;
+                    let cur = self.grid.cursor.pos.col;
                     if cur > 0 {
-                        self.grid.cursor.col = ((cur - 1) / tab_stops) * tab_stops;
+                        self.grid.cursor.pos.col = ((cur - 1) / tab_stops) * tab_stops;
                     }
                 }
-                self.viewport.cursor_col = self.grid.cursor.col as u16;
+                self.viewport.cursor_col = self.grid.cursor.pos.col as u16;
             }
             // XTWINOPS - Window Operations
             b't' => {
@@ -954,8 +954,8 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             // Delete Character (DCH)
             b'P' => {
                 let n = (params.get(0, 1) as usize).max(1);
-                let row_start = self.grid.row_start(self.grid.cursor.row);
-                let cur = self.grid.cursor.col;
+                let row_start = self.grid.row_start(self.grid.cursor.pos.row);
+                let cur = self.grid.cursor.pos.col;
                 let w = self.grid.screen.width;
                 if cur < w {
                     let shift = n.min(w - cur);
@@ -969,14 +969,14 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                     for c in &mut self.grid.screen.cells[dst + count..row_start + w] {
                         *c = empty;
                     }
-                    self.viewport.damage.mark_row(self.grid.cursor.row);
+                    self.viewport.damage.mark_row(self.grid.cursor.pos.row);
                 }
             }
             // Insert Character (ICH)
             b'@' => {
                 let n = (params.get(0, 1) as usize).max(1);
-                let row_start = self.grid.row_start(self.grid.cursor.row);
-                let cur = self.grid.cursor.col;
+                let row_start = self.grid.row_start(self.grid.cursor.pos.row);
+                let cur = self.grid.cursor.pos.col;
                 let w = self.grid.screen.width;
                 if cur < w {
                     let shift = n.min(w - cur);
@@ -990,7 +990,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                     for c in &mut self.grid.screen.cells[src..src + shift] {
                         *c = empty;
                     }
-                    self.viewport.damage.mark_row(self.grid.cursor.row);
+                    self.viewport.damage.mark_row(self.grid.cursor.pos.row);
                 }
             }
             // SGR (Select Graphic Rendition) - Colors & Attributes
@@ -1040,11 +1040,11 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                     self.write_pty_response(response);
                     log::trace!("Replied to DSR 5n status query from PTY fd {}", self.grid.pty_master_fd);
                 } else if code == 6 {
-                    let col = self.grid.cursor.col.min(self.grid.screen.width.saturating_sub(1)) + 1;
+                    let col = self.grid.cursor.pos.col.min(self.grid.screen.width.saturating_sub(1)) + 1;
                     let response = if is_private {
-                        format!("\x1b[?{};{}R", self.grid.cursor.row + 1, col)
+                        format!("\x1b[?{};{}R", self.grid.cursor.pos.row + 1, col)
                     } else {
-                        format!("\x1b[{};{}R", self.grid.cursor.row + 1, col)
+                        format!("\x1b[{};{}R", self.grid.cursor.pos.row + 1, col)
                     };
                     self.write_pty_response(response.as_bytes());
                     log::trace!("Replied to CPR query from PTY fd {}: {}", self.grid.pty_master_fd, response);
@@ -1052,7 +1052,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             }
             // Save Cursor (ANSI.SYS / SCO: \x1b[s)
             b's' if !is_private && intermediates.is_empty() => {
-                self.grid.cursor.saved_pos = (self.grid.cursor.col, self.grid.cursor.row);
+                self.grid.cursor.save();
             }
             // XTSAVE (\x1b[? Ps s): save current DEC private mode values
             b's' if is_private => {
@@ -1068,10 +1068,8 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                 && !params.has_prefix_less
                 && !params.has_prefix_equals
                 && intermediates.is_empty() => {
-                self.grid.cursor.col = self.grid.cursor.saved_pos.0.min(self.grid.screen.width.saturating_sub(1));
-                self.grid.cursor.row = self.grid.cursor.saved_pos.1.min(self.grid.screen.height.saturating_sub(1));
-                self.viewport.cursor_col = self.grid.cursor.col as u16;
-                self.viewport.cursor_row = self.grid.cursor.row as u16;
+                self.grid.cursor.restore(self.grid.screen.size());
+                self.viewport.sync_cursor(self.grid.cursor.pos);
             }
             // Kitty keyboard protocol query (\x1b[?u — no parameters)
             b'u' if is_private && params.len() == 0 => {
@@ -1168,7 +1166,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                 self.grid.screen.scroll_top = 0;
                 self.grid.screen.scroll_bottom = self.grid.screen.height.saturating_sub(1);
                 // Cursor position is NOT changed by DECSTR per VT510 specification.
-                self.grid.cursor.saved_pos = (0, 0);
+                self.grid.cursor.saved_pos = crate::bsp::GridPos::ZERO;
                 self.grid.cursor.saved_pen = Pen::DEFAULT;
                 self.grid.cursor.pen = Pen::DEFAULT;
                 self.grid.cursor.style = CursorStyle::DEFAULT;
@@ -1222,25 +1220,25 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             }
             // Index (IND: \x1bD)
             b'D' => {
-                if self.grid.cursor.row == self.grid.screen.scroll_bottom {
+                if self.grid.cursor.pos.row == self.grid.screen.scroll_bottom {
                     self.grid.scroll_up_one_line(self.scrollback, self.viewport);
-                } else if self.grid.cursor.row + 1 < self.grid.screen.height {
-                    self.grid.cursor.row += 1;
+                } else if self.grid.cursor.pos.row + 1 < self.grid.screen.height {
+                    self.grid.cursor.pos.row += 1;
                 }
-                self.viewport.damage.mark_row(self.grid.cursor.row);
-                self.viewport.cursor_row = self.grid.cursor.row as u16;
+                self.viewport.damage.mark_row(self.grid.cursor.pos.row);
+                self.viewport.cursor_row = self.grid.cursor.pos.row as u16;
             }
             // Next Line (NEL: \x1bE)
             b'E' => {
-                self.grid.cursor.col = 0;
+                self.grid.cursor.pos.col = 0;
                 self.viewport.cursor_col = 0;
-                if self.grid.cursor.row == self.grid.screen.scroll_bottom {
+                if self.grid.cursor.pos.row == self.grid.screen.scroll_bottom {
                     self.grid.scroll_up_one_line(self.scrollback, self.viewport);
-                } else if self.grid.cursor.row + 1 < self.grid.screen.height {
-                    self.grid.cursor.row += 1;
+                } else if self.grid.cursor.pos.row + 1 < self.grid.screen.height {
+                    self.grid.cursor.pos.row += 1;
                 }
-                self.viewport.damage.mark_row(self.grid.cursor.row);
-                self.viewport.cursor_row = self.grid.cursor.row as u16;
+                self.viewport.damage.mark_row(self.grid.cursor.pos.row);
+                self.viewport.cursor_row = self.grid.cursor.pos.row as u16;
             }
             // DECKPAM - Keypad Application Mode
             b'=' => {
@@ -1252,27 +1250,23 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             }
             // DECSC - Save Cursor
             b'7' => {
-                self.grid.cursor.saved_pos = (self.grid.cursor.col, self.grid.cursor.row);
-                self.grid.cursor.saved_pen = self.grid.cursor.pen;
+                self.grid.cursor.save();
             }
             // DECRC - Restore Cursor
             b'8' => {
-                self.grid.cursor.col = self.grid.cursor.saved_pos.0.min(self.grid.screen.width.saturating_sub(1));
-                self.grid.cursor.row = self.grid.cursor.saved_pos.1.min(self.grid.screen.height.saturating_sub(1));
-                self.grid.cursor.pen = self.grid.cursor.saved_pen;
-                self.viewport.cursor_col = self.grid.cursor.col as u16;
-                self.viewport.cursor_row = self.grid.cursor.row as u16;
+                self.grid.cursor.restore(self.grid.screen.size());
+                self.viewport.sync_cursor(self.grid.cursor.pos);
             }
             // Reverse index (RI): move cursor up, scroll down if at scroll top
             b'M' => {
-                if self.grid.cursor.row == self.grid.screen.scroll_top {
+                if self.grid.cursor.pos.row == self.grid.screen.scroll_top {
                     let top = self.grid.screen.scroll_top;
                     let bot = self.grid.screen.scroll_bottom;
                     self.grid.scroll_down_region(top, bot, 1, self.viewport);
-                } else if self.grid.cursor.row > 0 {
-                    self.grid.cursor.row -= 1;
+                } else if self.grid.cursor.pos.row > 0 {
+                    self.grid.cursor.pos.row -= 1;
                 }
-                self.viewport.cursor_row = self.grid.cursor.row as u16;
+                self.viewport.cursor_row = self.grid.cursor.pos.row as u16;
             }
             _ => {}
         }

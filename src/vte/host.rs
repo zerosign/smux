@@ -129,7 +129,7 @@ impl<'a, R: ReplySink> OscHandler<'a, R> {
                 if self.host.semantic_prompts.len() >= 256 {
                     self.host.semantic_prompts.remove(0);
                 }
-                let abs_row = self.scrollback_head + self.cursor.row;
+                let abs_row = self.scrollback_head + self.cursor.pos.row;
                 self.host.semantic_prompts.push((abs_row, kind, exit_code));
             }
             777 => {

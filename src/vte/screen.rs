@@ -1,4 +1,4 @@
-use crate::bsp::GridSize;
+use crate::bsp::{GridPos, GridSize};
 use crate::cell::TerminalCell;
 use crate::cursor::CursorStyle;
 use crate::pen::Pen;
@@ -70,10 +70,8 @@ pub fn map_dec_special_graphics(c: char) -> char {
 #[derive(Clone, Debug)]
 pub struct SavedPrimaryGrid {
     pub cells: Vec<TerminalCell>,
-    pub width: usize,
-    pub height: usize,
-    pub cursor_col: usize,
-    pub cursor_row: usize,
+    pub size: GridSize,
+    pub cursor: GridPos,
 }
 
 /// Visible cell matrix, scroll region bounds, row indirection, and wide-char row tracking.
@@ -183,8 +181,7 @@ impl ScreenBuffer {
     pub(super) fn resize_matrix(
         cells: &mut Vec<TerminalCell>,
         size: &mut GridSize,
-        cursor_col: &mut usize,
-        cursor_row: &mut usize,
+        cursor: &mut GridPos,
         new_size: GridSize,
         scrollback: Option<&mut Buffer>,
     ) -> usize {
@@ -199,7 +196,7 @@ impl ScreenBuffer {
                 .rev()
                 .find(|&r| cells[r * old_w..(r + 1) * old_w].iter().any(|c| c.codepoint != 0))
                 .unwrap_or(0);
-            let active_bottom = (*cursor_row).max(last_non_empty).min(old_h.saturating_sub(1));
+            let active_bottom = cursor.row.max(last_non_empty).min(old_h.saturating_sub(1));
             let off = (active_bottom + 1)
                 .saturating_sub(new_size.height)
                 .min(old_h - new_size.height);
@@ -225,26 +222,27 @@ impl ScreenBuffer {
 
         *cells = new_cells;
         *size = new_size;
-        let (c, r) = new_size.clamp_cursor(*cursor_col, (*cursor_row).saturating_sub(scroll_off));
-        *cursor_col = c;
-        *cursor_row = r;
+        *cursor = new_size.clamp_pos(GridPos::new(cursor.col, cursor.row.saturating_sub(scroll_off)));
         scroll_off
+    }
+
+    #[inline(always)]
+    pub const fn size(&self) -> GridSize {
+        GridSize::new(self.width, self.height)
     }
 
     pub fn resize(
         &mut self,
         new_size: GridSize,
-        cursor_col: &mut usize,
-        cursor_row: &mut usize,
+        cursor: &mut GridPos,
         scrollback: Option<&mut Buffer>,
     ) -> usize {
         self.normalize_rows();
-        let mut size = GridSize::new(self.width, self.height);
+        let mut size = self.size();
         let scroll_off = Self::resize_matrix(
             &mut self.cells,
             &mut size,
-            cursor_col,
-            cursor_row,
+            cursor,
             new_size,
             scrollback,
         );
@@ -260,22 +258,20 @@ impl ScreenBuffer {
 
 /// Active cursor coordinates, DECSCUSR style, active SGR pen, and DECSC/DECRC saved state.
 pub struct CursorState {
-    pub(super) col: usize,
-    pub(super) row: usize,
+    pub(super) pos: GridPos,
     pub(super) style: CursorStyle,
     pub(super) pen: Pen,
-    pub(super) saved_pos: (usize, usize),
+    pub(super) saved_pos: GridPos,
     pub(super) saved_pen: Pen,
 }
 
 impl Default for CursorState {
     fn default() -> Self {
         Self {
-            col: 0,
-            row: 0,
+            pos: GridPos::ZERO,
             style: CursorStyle::DEFAULT,
             pen: Pen::DEFAULT,
-            saved_pos: (0, 0),
+            saved_pos: GridPos::ZERO,
             saved_pen: Pen::DEFAULT,
         }
     }
@@ -284,6 +280,18 @@ impl Default for CursorState {
 impl CursorState {
     pub fn reset(&mut self) {
         *self = Self::default();
+    }
+
+    #[inline(always)]
+    pub fn save(&mut self) {
+        self.saved_pos = self.pos;
+        self.saved_pen = self.pen;
+    }
+
+    #[inline(always)]
+    pub fn restore(&mut self, size: GridSize) {
+        self.pos = size.clamp_pos(self.saved_pos);
+        self.pen = self.saved_pen;
     }
 }
 
@@ -336,19 +344,14 @@ impl ScreenMode {
     }
 
     pub fn resize_saved(&mut self, new_size: GridSize, scrollback: &mut Buffer) {
-        let Self::Alternate(primary) = self else {
-            return;
-        };
-        let mut size = GridSize::new(primary.width, primary.height);
-        ScreenBuffer::resize_matrix(
-            &mut primary.cells,
-            &mut size,
-            &mut primary.cursor_col,
-            &mut primary.cursor_row,
-            new_size,
-            Some(scrollback),
-        );
-        primary.width = size.width;
-        primary.height = size.height;
+        if let Self::Alternate(primary) = self {
+            ScreenBuffer::resize_matrix(
+                &mut primary.cells,
+                &mut primary.size,
+                &mut primary.cursor,
+                new_size,
+                Some(scrollback),
+            );
+        }
     }
 }

@@ -1570,12 +1570,12 @@ impl Session {
                 }
             }
             MouseEventKind::Press(MouseButton::Left) => {
-                let (local_col, local_row) = pane_rect.screen_1based_to_local(col, row);
-                let abs_line = pane.viewport_row_to_abs_line(local_row);
-                let cm = pane.copy_mode.get_or_insert_with(|| CopyModeState::new(local_col, local_row));
-                cm.cursor_col = local_col;
-                cm.cursor_row = local_row;
-                cm.selection_anchor = Some((local_col, abs_line));
+                let local = pane_rect.screen_1based_to_local(col, row);
+                let abs_line = pane.viewport_row_to_abs_line(local.row);
+                let cm = pane.copy_mode.get_or_insert_with(|| CopyModeState::new(local.col, local.row));
+                cm.cursor_col = local.col;
+                cm.cursor_row = local.row;
+                cm.selection_anchor = Some((local.col, abs_line));
                 pane.viewport.damage.mark_all(pane.viewport.height as usize);
                 self.needs_render = true;
             }
@@ -1587,13 +1587,13 @@ impl Session {
                     pane.scroll_down(1);
                 }
 
-                let (local_col, local_row) = pane_rect.screen_1based_to_local(col, row);
-                let abs_line = pane.viewport_row_to_abs_line(local_row);
-                let cm = pane.copy_mode.get_or_insert_with(|| CopyModeState::new(local_col, local_row));
-                cm.cursor_col = local_col;
-                cm.cursor_row = local_row;
+                let local = pane_rect.screen_1based_to_local(col, row);
+                let abs_line = pane.viewport_row_to_abs_line(local.row);
+                let cm = pane.copy_mode.get_or_insert_with(|| CopyModeState::new(local.col, local.row));
+                cm.cursor_col = local.col;
+                cm.cursor_row = local.row;
                 if cm.selection_anchor.is_none() {
-                    cm.selection_anchor = Some((local_col, abs_line));
+                    cm.selection_anchor = Some((local.col, abs_line));
                 }
                 pane.viewport.damage.mark_all(pane.viewport.height as usize);
                 self.needs_render = true;
@@ -1869,15 +1869,16 @@ impl Session {
             if let Some(pane) = active_tab.panes.get(&active_tab.active_pane_id) {
                 let rect = pane.content_rect();
                 if pane.viewport.scroll_offset > 0 {
-                    let cc = pane.copy_mode.as_ref().map_or(0, |c| c.cursor_col);
-                    let cr = pane.copy_mode.as_ref().map_or(0, |c| c.cursor_row);
+                    let pos = pane.copy_mode.as_ref().map_or(crate::bsp::GridPos::ZERO, |c| {
+                        crate::bsp::GridPos::new(c.cursor_col, c.cursor_row)
+                    });
                     (
-                        rect.clamp_local(cc, cr, screen_rect),
+                        rect.clamp_local(pos, screen_rect),
                         CursorStyle { shape: CursorShape::Block, deccsusr_blink: false, mode12_blink: false, visible: true },
                     )
                 } else {
                     (
-                        rect.clamp_local(pane.grid.cursor_col(), pane.grid.cursor_row(), screen_rect),
+                        rect.clamp_local(pane.grid.cursor_pos(), screen_rect),
                         pane.grid.cursor_style(),
                     )
                 }
@@ -1895,7 +1896,7 @@ impl Session {
                 let seq = format!("\x1b]9;4;{};{}\x07", state, progress);
                 self.frame_buffer.write_str(&seq);
             }
-            let sixel_pos = pane.content_rect().clamp_local(pane.grid.cursor_col(), pane.grid.cursor_row(), screen_rect);
+            let sixel_pos = pane.content_rect().clamp_local(pane.grid.cursor_pos(), screen_rect);
             for event in pane.grid.host_mut().drain_events() {
                 match event {
                     HostEvent::Notification { title, msg } => {

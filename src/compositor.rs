@@ -43,6 +43,12 @@ impl Viewport {
         self.height = rect.height;
         self.damage.mark_all(rect.height as usize);
     }
+
+    #[inline(always)]
+    pub fn sync_cursor(&mut self, pos: crate::bsp::GridPos) {
+        self.cursor_col = pos.col as u16;
+        self.cursor_row = pos.row as u16;
+    }
 }
 
 pub struct Compositor {
