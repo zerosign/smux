@@ -61,6 +61,11 @@ impl CellExtras {
         }
     }
 
+    pub fn clear_screen_cells(&mut self) {
+        self.ul_colors.clear();
+        self.hyperlink_cells.clear();
+    }
+
     pub fn clear_all(&mut self) {
         self.ul_color = 0;
         self.ul_colors.clear();

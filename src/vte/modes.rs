@@ -4,20 +4,64 @@ use crate::compositor::Viewport;
 use super::screen::{AltScreenState, CursorState, SavedPrimaryGrid, ScreenBuffer};
 use super::write_pty_response;
 
+pub(super) mod mode_bits {
+    pub(crate) const MOUSE_REPORTING: u32 = 1 << 0;
+    pub(crate) const ALTERNATE_SCREEN: u32 = 1 << 1;
+    pub(crate) const CURSOR_KEY_MODE: u32 = 1 << 2;
+    pub(crate) const AUTO_WRAP: u32 = 1 << 3;
+    pub(crate) const BRACKETED_PASTE: u32 = 1 << 4;
+    pub(crate) const FOCUS_REPORTING: u32 = 1 << 5;
+    pub(crate) const INSERT_MODE: u32 = 1 << 6;
+    pub(crate) const ORIGIN_MODE: u32 = 1 << 7;
+    pub(crate) const SYNC_OUTPUT: u32 = 1 << 8;
+    pub(crate) const IN_BAND_RESIZE: u32 = 1 << 9;
+    pub(crate) const COLOR_SCHEME_REPORTING: u32 = 1 << 10;
+    pub(crate) const GRAPHEME_CLUSTERING: u32 = 1 << 11;
+
+    pub(crate) const DEFAULT_MASK: u32 = AUTO_WRAP;
+    pub(crate) const FAST_PATH_BLOCKERS: u32 = INSERT_MODE;
+}
+
+struct ModeSpec {
+    dec_num: u16,
+    bit: u32,
+    reset_on_soft: bool,
+}
+
+const MODE_SPECS: &[ModeSpec] = &[
+    ModeSpec { dec_num: 1, bit: mode_bits::CURSOR_KEY_MODE, reset_on_soft: true },
+    ModeSpec { dec_num: 6, bit: mode_bits::ORIGIN_MODE, reset_on_soft: true },
+    ModeSpec { dec_num: 7, bit: mode_bits::AUTO_WRAP, reset_on_soft: true },
+    ModeSpec { dec_num: 47, bit: mode_bits::ALTERNATE_SCREEN, reset_on_soft: false },
+    ModeSpec { dec_num: 1000, bit: mode_bits::MOUSE_REPORTING, reset_on_soft: true },
+    ModeSpec { dec_num: 1002, bit: mode_bits::MOUSE_REPORTING, reset_on_soft: true },
+    ModeSpec { dec_num: 1003, bit: mode_bits::MOUSE_REPORTING, reset_on_soft: true },
+    ModeSpec { dec_num: 1004, bit: mode_bits::FOCUS_REPORTING, reset_on_soft: true },
+    ModeSpec { dec_num: 1006, bit: mode_bits::MOUSE_REPORTING, reset_on_soft: true },
+    ModeSpec { dec_num: 1047, bit: mode_bits::ALTERNATE_SCREEN, reset_on_soft: false },
+    ModeSpec { dec_num: 1049, bit: mode_bits::ALTERNATE_SCREEN, reset_on_soft: false },
+    ModeSpec { dec_num: 2004, bit: mode_bits::BRACKETED_PASTE, reset_on_soft: true },
+    ModeSpec { dec_num: 2026, bit: mode_bits::SYNC_OUTPUT, reset_on_soft: false },
+    ModeSpec { dec_num: 2027, bit: mode_bits::GRAPHEME_CLUSTERING, reset_on_soft: true },
+    ModeSpec { dec_num: 2031, bit: mode_bits::COLOR_SCHEME_REPORTING, reset_on_soft: true },
+    ModeSpec { dec_num: 2048, bit: mode_bits::IN_BAND_RESIZE, reset_on_soft: true },
+];
+
+const fn soft_reset_mask() -> u32 {
+    let mut mask = 0u32;
+    let mut i = 0;
+    while i < MODE_SPECS.len() {
+        if MODE_SPECS[i].reset_on_soft {
+            mask |= MODE_SPECS[i].bit;
+        }
+        i += 1;
+    }
+    mask
+}
+
 /// Grouped DEC / xterm / Kitty terminal mode flags and stacks for a pane.
 pub struct TerminalModes {
-    pub(super) mouse_reporting: bool,
-    pub(super) alternate_screen: bool,
-    pub(super) cursor_key_mode: bool,
-    pub(super) auto_wrap: bool,
-    pub(super) bracketed_paste: bool,
-    pub(super) focus_reporting: bool,
-    pub(super) insert_mode: bool,
-    pub(super) origin_mode: bool,
-    pub(super) sync_output: bool,
-    pub(super) in_band_resize: bool,
-    pub(super) color_scheme_reporting: bool,
-    pub(super) grapheme_clustering: bool,
+    flags: u32,
     pub(super) modify_other_keys: u8,
     /// XTSAVE (`CSI ? P s s`): last saved value per DEC private mode.
     pub(super) xtsaved_dec: Vec<(u16, bool)>,
@@ -27,18 +71,7 @@ pub struct TerminalModes {
 impl Default for TerminalModes {
     fn default() -> Self {
         Self {
-            mouse_reporting: false,
-            alternate_screen: false,
-            cursor_key_mode: false,
-            auto_wrap: true,
-            bracketed_paste: false,
-            focus_reporting: false,
-            insert_mode: false,
-            origin_mode: false,
-            sync_output: false,
-            in_band_resize: false,
-            color_scheme_reporting: false,
-            grapheme_clustering: false,
+            flags: mode_bits::DEFAULT_MASK,
             modify_other_keys: 0,
             xtsaved_dec: Vec::new(),
             kitty_kbd_stack: Vec::new(),
@@ -48,42 +81,66 @@ impl Default for TerminalModes {
 
 impl TerminalModes {
     #[inline(always)]
-    pub fn mouse_reporting(&self) -> bool { self.mouse_reporting }
+    pub(super) fn has(&self, bit: u32) -> bool {
+        (self.flags & bit) != 0
+    }
+
     #[inline(always)]
-    pub fn alternate_screen(&self) -> bool { self.alternate_screen }
+    pub(super) fn set_bit(&mut self, bit: u32, enable: bool) {
+        if enable {
+            self.flags |= bit;
+        } else {
+            self.flags &= !bit;
+        }
+    }
+
     #[inline(always)]
-    pub fn cursor_key_mode(&self) -> bool { self.cursor_key_mode }
+    pub(super) fn blocks_fast_ascii(&self) -> bool {
+        (self.flags & mode_bits::FAST_PATH_BLOCKERS) != 0
+    }
+
     #[inline(always)]
-    pub fn bracketed_paste(&self) -> bool { self.bracketed_paste }
+    pub(super) fn dec_mode_bit(mode: u16) -> Option<u32> {
+        MODE_SPECS.iter().find(|s| s.dec_num == mode).map(|s| s.bit)
+    }
+
     #[inline(always)]
-    pub fn focus_reporting(&self) -> bool { self.focus_reporting }
+    pub fn mouse_reporting(&self) -> bool { self.has(mode_bits::MOUSE_REPORTING) }
     #[inline(always)]
-    pub fn sync_output(&self) -> bool { self.sync_output }
+    pub fn alternate_screen(&self) -> bool { self.has(mode_bits::ALTERNATE_SCREEN) }
     #[inline(always)]
-    pub fn color_scheme_reporting(&self) -> bool { self.color_scheme_reporting }
+    pub fn cursor_key_mode(&self) -> bool { self.has(mode_bits::CURSOR_KEY_MODE) }
+    #[inline(always)]
+    pub fn bracketed_paste(&self) -> bool { self.has(mode_bits::BRACKETED_PASTE) }
+    #[inline(always)]
+    pub fn focus_reporting(&self) -> bool { self.has(mode_bits::FOCUS_REPORTING) }
+    #[inline(always)]
+    pub fn sync_output(&self) -> bool { self.has(mode_bits::SYNC_OUTPUT) }
+    #[inline(always)]
+    pub fn color_scheme_reporting(&self) -> bool { self.has(mode_bits::COLOR_SCHEME_REPORTING) }
+    #[inline(always)]
+    pub(super) fn auto_wrap(&self) -> bool { self.has(mode_bits::AUTO_WRAP) }
+    #[inline(always)]
+    pub(super) fn origin_mode(&self) -> bool { self.has(mode_bits::ORIGIN_MODE) }
+    #[inline(always)]
+    pub(super) fn in_band_resize(&self) -> bool { self.has(mode_bits::IN_BAND_RESIZE) }
+    #[inline(always)]
+    pub(super) fn grapheme_clustering(&self) -> bool { self.has(mode_bits::GRAPHEME_CLUSTERING) }
 
     #[cfg(test)]
     pub(crate) fn set_focus_reporting(&mut self, enable: bool) {
-        self.focus_reporting = enable;
+        self.set_bit(mode_bits::FOCUS_REPORTING, enable);
     }
 
     #[cfg(test)]
     pub(crate) fn set_bracketed_paste(&mut self, enable: bool) {
-        self.bracketed_paste = enable;
+        self.set_bit(mode_bits::BRACKETED_PASTE, enable);
     }
 
     /// Resets modes affected by `DECSTR` (`CSI ! p`) without touching `alternate_screen` or `xtsaved_dec`.
     pub fn reset_soft(&mut self) {
-        self.mouse_reporting = false;
-        self.cursor_key_mode = false;
-        self.auto_wrap = true;
-        self.bracketed_paste = false;
-        self.focus_reporting = false;
-        self.insert_mode = false;
-        self.origin_mode = false;
-        self.in_band_resize = false;
-        self.color_scheme_reporting = false;
-        self.grapheme_clustering = false;
+        const CLEAR_MASK: u32 = soft_reset_mask();
+        self.flags = (self.flags & !CLEAR_MASK) | (mode_bits::DEFAULT_MASK & CLEAR_MASK);
         self.modify_other_keys = 0;
     }
 
@@ -115,7 +172,7 @@ impl<'a> ModeHandler<'a> {
     }
 
     fn enter_alt_screen(&mut self, clear_if_already_active: bool) {
-        if !self.modes.alternate_screen {
+        if !self.modes.alternate_screen() {
             self.screen.normalize_rows();
             self.alt.saved_primary = Some(SavedPrimaryGrid {
                 cells: self.screen.cells.clone(),
@@ -124,7 +181,7 @@ impl<'a> ModeHandler<'a> {
                 cursor_col: self.cursor.col,
                 cursor_row: self.cursor.row,
             });
-            self.modes.alternate_screen = true;
+            self.modes.set_bit(mode_bits::ALTERNATE_SCREEN, true);
             self.clear_active_screen();
         } else if clear_if_already_active {
             self.clear_active_screen();
@@ -132,7 +189,7 @@ impl<'a> ModeHandler<'a> {
     }
 
     fn exit_alt_screen(&mut self) {
-        if !self.modes.alternate_screen {
+        if !self.modes.alternate_screen() {
             return;
         }
         if let Some(primary) = self.alt.saved_primary.take() {
@@ -153,33 +210,16 @@ impl<'a> ModeHandler<'a> {
             self.viewport.cursor_row = self.cursor.row as u16;
         }
         self.screen.reset_row_map();
-        self.modes.alternate_screen = false;
+        self.modes.set_bit(mode_bits::ALTERNATE_SCREEN, false);
         self.screen.clear_all_wide();
         self.viewport.damage.mark_all(self.screen.height);
     }
 
     pub(super) fn set_dec_mode(&mut self, mode: u16, enable: bool) {
         match mode {
-            1 => self.modes.cursor_key_mode = enable,
-            6 => {
-                self.modes.origin_mode = enable;
-                self.cursor.col = 0;
-                self.cursor.row = if enable { self.screen.scroll_top } else { 0 };
-            }
-            7 => self.modes.auto_wrap = enable,
-            25 => self.cursor.style.visible = enable,
-            1000 | 1002 | 1003 | 1006 => self.modes.mouse_reporting = enable,
-            1004 => self.modes.focus_reporting = enable,
-            2004 => self.modes.bracketed_paste = enable,
-            2026 => self.modes.sync_output = enable,
-            2027 => self.modes.grapheme_clustering = enable,
-            2031 => self.modes.color_scheme_reporting = enable,
-            2048 => {
-                self.modes.in_band_resize = enable;
-                if enable {
-                    let seq = format!("\x1b[48;{};{};0;0t", self.screen.height, self.screen.width);
-                    write_pty_response(self.pty_master_fd, seq.as_bytes());
-                }
+            25 => {
+                self.cursor.style.visible = enable;
+                return;
             }
             1049 | 1047 | 47 => {
                 if enable {
@@ -187,6 +227,25 @@ impl<'a> ModeHandler<'a> {
                 } else {
                     self.exit_alt_screen();
                 }
+                return;
+            }
+            _ => {}
+        }
+
+        let Some(bit) = TerminalModes::dec_mode_bit(mode) else {
+            return;
+        };
+        self.modes.set_bit(bit, enable);
+
+        // Mode-specific side effects
+        match mode {
+            6 => {
+                self.cursor.col = 0;
+                self.cursor.row = if enable { self.screen.scroll_top } else { 0 };
+            }
+            2048 if enable => {
+                let seq = format!("\x1b[48;{};{};0;0t", self.screen.height, self.screen.width);
+                write_pty_response(self.pty_master_fd, seq.as_bytes());
             }
             _ => {}
         }

@@ -209,14 +209,14 @@ use super::sgr::xterm_256_to_rgb;
 
         // Enable + save (2004 on), disable, restore.
         parser.advance(&mut dispatcher, b"\x1b[?2004h\x1b[?2004s");
-        assert!(dispatcher.grid.modes.bracketed_paste);
+        assert!(dispatcher.grid.modes.bracketed_paste());
 
         parser.advance(&mut dispatcher, b"\x1b[?2004l");
-        assert!(!dispatcher.grid.modes.bracketed_paste);
+        assert!(!dispatcher.grid.modes.bracketed_paste());
 
         parser.advance(&mut dispatcher, b"\x1b[?2004u");
         assert!(
-            dispatcher.grid.modes.bracketed_paste,
+            dispatcher.grid.modes.bracketed_paste(),
             "XTRESTORE must restore the saved 2004 state"
         );
     }
@@ -304,14 +304,14 @@ use super::sgr::xterm_256_to_rgb;
 
         // Set alternate screen, restrict margins, write some text, move cursor
         parser.advance(&mut dispatcher, b"\x1b[?1049h\x1b[2;10r\x1b[5;5HHello");
-        assert!(dispatcher.grid.modes.alternate_screen);
+        assert!(dispatcher.grid.modes.alternate_screen());
         assert_eq!(dispatcher.grid.screen.scroll_top, 1);
         assert_eq!(dispatcher.grid.screen.scroll_bottom, 9);
         assert_eq!(dispatcher.grid.screen.cells[4 * 40 + 4].codepoint, 'H' as u32);
 
         // Send RIS (\x1bc)
         parser.advance(&mut dispatcher, b"\x1bc");
-        assert!(!dispatcher.grid.modes.alternate_screen);
+        assert!(!dispatcher.grid.modes.alternate_screen());
         assert_eq!(dispatcher.grid.screen.scroll_top, 0);
         assert_eq!(dispatcher.grid.screen.scroll_bottom, 19);
         assert_eq!(dispatcher.grid.cursor.col, 0);
@@ -325,12 +325,12 @@ use super::sgr::xterm_256_to_rgb;
         assert_eq!(dispatcher.grid.screen.scroll_bottom, 7);
         assert_eq!(dispatcher.grid.cursor.row, 9);
         assert_eq!(dispatcher.grid.cursor.col, 14);
-        assert!(dispatcher.grid.modes.cursor_key_mode);
+        assert!(dispatcher.grid.modes.cursor_key_mode());
 
         parser.advance(&mut dispatcher, b"\x1b[!p");
         assert_eq!(dispatcher.grid.screen.scroll_top, 0);
         assert_eq!(dispatcher.grid.screen.scroll_bottom, 19);
-        assert!(!dispatcher.grid.modes.cursor_key_mode);
+        assert!(!dispatcher.grid.modes.cursor_key_mode());
         // Cursor position must NOT be reset by DECSTR
         assert_eq!(dispatcher.grid.cursor.row, 9);
         assert_eq!(dispatcher.grid.cursor.col, 14);
@@ -374,7 +374,7 @@ use super::sgr::xterm_256_to_rgb;
 
         // 2. Switch to alternate screen (?1049h)
         parser.advance(&mut dispatcher, b"\x1b[?1049h");
-        assert!(dispatcher.grid.modes.alternate_screen);
+        assert!(dispatcher.grid.modes.alternate_screen());
         assert_eq!(dispatcher.grid.screen.cells[0].codepoint, 0);
 
         // 3. Write in alternate screen (simulate nvtop/btop)
@@ -388,7 +388,7 @@ use super::sgr::xterm_256_to_rgb;
 
         // 5. Exit alternate screen (?1049l)
         parser.advance(&mut dispatcher, b"\x1b[?1049l");
-        assert!(!dispatcher.grid.modes.alternate_screen);
+        assert!(!dispatcher.grid.modes.alternate_screen());
 
         // 6. Verify 2D coordinate preservation without memory skew:
         // Row 0 col 0 should be 'P', row 1 col 0 should be 'P' (at index 1 * 60 = 60, NOT skewed at 40!)
@@ -799,7 +799,7 @@ use super::sgr::xterm_256_to_rgb;
 
         // Mode 2027 grapheme clustering: ZWJ family/coder emoji stays in 1 cell
         parser.advance(&mut dispatcher, "\x1b[?2027h👨\u{200D}💻".as_bytes());
-        assert!(dispatcher.grid.modes.grapheme_clustering);
+        assert!(dispatcher.grid.modes.grapheme_clustering());
         let c = dispatcher.grid.cell(0, 0);
         assert_ne!(c.flags & FLAG_GRAPHEME, 0);
         assert_eq!(dispatcher.grid.extras.grapheme_pool()[c.codepoint as usize], "👨\u{200D}💻");
