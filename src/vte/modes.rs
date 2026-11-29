@@ -1,6 +1,7 @@
 use crate::cell::TerminalCell;
 use crate::compositor::Viewport;
 
+use super::host::HostBridge;
 use super::screen::{CursorState, SavedPrimaryGrid, ScreenBuffer, ScreenMode};
 use super::ReplySink;
 
@@ -204,6 +205,7 @@ pub(super) struct ModeHandler<'a, R: ReplySink> {
     pub(super) cursor: &'a mut CursorState,
     pub(super) alt: &'a mut ScreenMode,
     pub(super) viewport: &'a mut Viewport,
+    pub(super) host: &'a mut HostBridge,
     pub(super) reply: R,
 }
 
@@ -215,6 +217,7 @@ impl<'a, R: ReplySink> ModeHandler<'a, R> {
         self.screen.reset_row_map();
         self.screen.clear_all_wide();
         self.viewport.damage.mark_all(self.screen.height);
+        self.host.mark_sixel_cleared();
     }
 
     fn enter_alt_screen(&mut self, clear_if_already_active: bool) {
@@ -255,6 +258,7 @@ impl<'a, R: ReplySink> ModeHandler<'a, R> {
         self.screen.reset_row_map();
         self.screen.clear_all_wide();
         self.viewport.damage.mark_all(self.screen.height);
+        self.host.mark_sixel_cleared();
     }
 
     pub(super) fn set_dec_mode(&mut self, mode: u16, enable: bool) {

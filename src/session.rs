@@ -35,6 +35,7 @@ pub struct Pane {
     pub copy_mode: Option<CopyModeState>,
     pub grid: PaneGrid,
     pub parser: crate::parser::SmuxParser,
+    pub cell_px: (u16, u16),
     /// Paste output staged when a large delivery hit EAGAIN on the non-blocking PTY;
     /// drained on event-loop writability retries so large pastes are never truncated.
     pub pending_out: Vec<u8>,
@@ -64,6 +65,7 @@ impl Pane {
             copy_mode: None,
             grid,
             parser,
+            cell_px: (8, 16),
             pending_out: Vec::new(),
         })
     }
@@ -81,16 +83,27 @@ impl Pane {
         self.viewport.rect()
     }
 
-    pub fn apply_rect(&mut self, rect: Rect) {
-        self.viewport.set_rect(rect);
-        self.grid.resize(rect.grid_size(), &mut self.buffer);
+    pub fn sync_pty_winsize(&self, rect: Rect) {
+        let (cw, ch) = self.cell_px;
         let child_ws = rustix::termios::Winsize {
             ws_row: rect.height,
             ws_col: rect.width,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
+            ws_xpixel: rect.width.saturating_mul(cw),
+            ws_ypixel: rect.height.saturating_mul(ch),
         };
         let _ = rustix::termios::tcsetwinsize(&self.pty_master, child_ws);
+    }
+
+    pub fn set_cell_px(&mut self, cell_px: (u16, u16)) {
+        self.cell_px = cell_px;
+        self.grid.set_cell_px(cell_px);
+        self.sync_pty_winsize(self.content_rect());
+    }
+
+    pub fn apply_rect(&mut self, rect: Rect) {
+        self.viewport.set_rect(rect);
+        self.grid.resize(rect.grid_size(), &mut self.buffer);
+        self.sync_pty_winsize(rect);
     }
 
     pub fn scroll_up(&mut self, lines: usize) {
@@ -336,6 +349,7 @@ pub struct Session {
     tab_bar_had_overlay: bool,
     /// Timestamp of the last stdin input, used for hybrid idle `epoll_wait` timeout.
     pub last_input_at: Option<std::time::Instant>,
+    pub cell_px: (u16, u16),
 }
 
 impl Session {
@@ -398,6 +412,19 @@ impl Session {
             tab_bar_dirty: true,
             tab_bar_had_overlay: false,
             last_input_at: None,
+            cell_px: (8, 16),
+        }
+    }
+
+    pub fn set_cell_px(&mut self, cell_px: (u16, u16)) {
+        if cell_px.0 == 0 || cell_px.1 == 0 {
+            return;
+        }
+        self.cell_px = cell_px;
+        for tab in &mut self.tabs {
+            for pane in tab.panes.values_mut() {
+                pane.set_cell_px(cell_px);
+            }
         }
     }
 
@@ -439,6 +466,7 @@ impl Session {
             let viewport = Viewport::new(0, base_y, cols, rows);
             let rect = Rect::new(0, base_y, cols, rows);
             let mut pane = Pane::new(pane_id, child_pid, pty_pair.master, viewport, 2000)?;
+            pane.set_cell_px(self.cell_px);
             self.register_pane_sources(&mut pane)?;
 
             tab.bsp_arena = BspArena::new(pane_id, rect);
@@ -689,6 +717,7 @@ impl Session {
 
         let rect = Rect::new(viewport.x, viewport.y, viewport.width, viewport.height);
         let mut pane = Pane::new(pane_id, child_pid, pty_master, viewport, 2000)?;
+        pane.set_cell_px(self.cell_px);
         self.register_pane_sources(&mut pane)?;
 
         let active_tab = &mut self.tabs[self.active_tab_idx];
@@ -748,6 +777,7 @@ impl Session {
 
         let viewport = Viewport::new(r2.x, r2.y, r2.width, r2.height);
         let mut new_pane = Pane::new(new_pane_id, child_pid, pty_master, viewport, 2000)?;
+        new_pane.set_cell_px(self.cell_px);
         self.register_pane_sources(&mut new_pane)?;
 
         let active_tab = &mut self.tabs[self.active_tab_idx];
@@ -1775,6 +1805,21 @@ impl Session {
         // Render Choose-Tree interactive window/pane selector overlay
         if let Some(ref mut tree) = self.choose_tree {
             tree.draw(&mut self.compositor, &self.theme);
+        }
+
+        // If a pane exited alternate screen (e.g. closing a Sixel viewer), invalidate back buffer
+        // so blank cells overwrite any leftover outer-terminal Sixel pixels.
+        let mut any_sixel_cleared = false;
+        for pane in self.tabs[self.active_tab_idx].panes.values_mut() {
+            if pane.grid.host_mut().take_sixel_cleared() {
+                any_sixel_cleared = true;
+            }
+        }
+        if any_sixel_cleared && self.has_sixel_on_screen {
+            for cell in &mut self.compositor.back {
+                *cell = TerminalCell::SENTINEL;
+            }
+            self.has_sixel_on_screen = false;
         }
 
         // 3. Differential scan and escape sequence emission

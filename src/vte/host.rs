@@ -26,9 +26,19 @@ pub struct HostBridge {
     pointer_shape: Option<String>,
     pending_events: Vec<HostEvent>,
     is_light_theme: bool,
+    sixel_cleared: bool,
 }
 
 impl HostBridge {
+    #[inline(always)]
+    pub fn mark_sixel_cleared(&mut self) {
+        self.sixel_cleared = true;
+    }
+
+    #[inline(always)]
+    pub fn take_sixel_cleared(&mut self) -> bool {
+        std::mem::take(&mut self.sixel_cleared)
+    }
     #[inline(always)]
     pub fn cwd(&self) -> Option<&PathBuf> { self.cwd.as_ref() }
     #[inline(always)]

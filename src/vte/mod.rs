@@ -69,6 +69,7 @@ pub struct PaneGrid {
     modes: TerminalModes,
     extras: CellExtras,
     host: HostBridge,
+    cell_px: (u16, u16),
 }
 
 impl PaneGrid {
@@ -126,7 +127,13 @@ impl PaneGrid {
             modes: TerminalModes::default(),
             extras: CellExtras::default(),
             host: HostBridge::default(),
+            cell_px: (8, 16),
         }
+    }
+
+    #[inline(always)]
+    pub fn set_cell_px(&mut self, cell_px: (u16, u16)) {
+        self.cell_px = cell_px;
     }
 
     #[inline(always)]
@@ -393,6 +400,7 @@ impl<'a> VteDispatcher<'a> {
             cursor: &mut self.grid.cursor,
             alt: &mut self.grid.alt,
             viewport: self.viewport,
+            host: &mut self.grid.host,
             reply: PtyReplyFd(self.grid.pty_master_fd),
         }
     }
@@ -943,9 +951,18 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             // XTWINOPS - Window Operations
             b't' => {
                 let code = params.get(0, 0);
+                let (cw, ch) = self.grid.cell_px;
                 match code {
                     14 => {
-                        let resp = format!("\x1b[4;{};{}t", self.grid.screen.height * 16, self.grid.screen.width * 8);
+                        let resp = format!(
+                            "\x1b[4;{};{}t",
+                            self.grid.screen.height * ch as usize,
+                            self.grid.screen.width * cw as usize
+                        );
+                        self.write_pty_response(resp.as_bytes());
+                    }
+                    16 => {
+                        let resp = format!("\x1b[6;{};{}t", ch, cw);
                         self.write_pty_response(resp.as_bytes());
                     }
                     18 => {
