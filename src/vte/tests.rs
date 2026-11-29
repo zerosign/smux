@@ -1,6 +1,7 @@
     use super::*;
 use super::sgr::xterm_256_to_rgb;
     use std::os::fd::AsRawFd;
+    use crate::bsp::GridSize;
     use crate::parser::SmuxParser;
 
     #[test]
@@ -15,7 +16,7 @@ use super::sgr::xterm_256_to_rgb;
 
     #[test]
     fn test_vte_scrolling_and_margins() {
-        let mut grid = PaneGrid::new(20, 10, -1);
+        let mut grid = PaneGrid::new(GridSize::new(20, 10), -1);
         let mut scrollback = Buffer::new(100, 20).unwrap();
         let mut viewport = Viewport::new(0, 0, 20, 10);
         let mut status = PaneRecordStore::new();
@@ -52,7 +53,7 @@ use super::sgr::xterm_256_to_rgb;
 
     #[test]
     fn test_vte_cursor_addressing() {
-        let mut grid = PaneGrid::new(40, 20, -1);
+        let mut grid = PaneGrid::new(GridSize::new(40, 20), -1);
         let mut scrollback = Buffer::new(100, 40).unwrap();
         let mut viewport = Viewport::new(0, 0, 40, 20);
         let mut status = PaneRecordStore::new();
@@ -103,7 +104,7 @@ use super::sgr::xterm_256_to_rgb;
 
     #[test]
     fn test_vte_pacman_multibar_cpl_cnl_progress() {
-        let mut grid = PaneGrid::new(80, 24, -1);
+        let mut grid = PaneGrid::new(GridSize::new(80, 24), -1);
         let mut scrollback = Buffer::new(100, 80).unwrap();
         let mut viewport = Viewport::new(0, 0, 80, 24);
         let mut status = PaneRecordStore::new();
@@ -166,7 +167,7 @@ use super::sgr::xterm_256_to_rgb;
         let (pipe_r, pipe_w) = pipe().unwrap();
         let pipe_w_fd = pipe_w.as_raw_fd();
 
-        let mut grid = PaneGrid::new(40, 20, pipe_w_fd);
+        let mut grid = PaneGrid::new(GridSize::new(40, 20), pipe_w_fd);
         let mut scrollback = Buffer::new(100, 40).unwrap();
         let mut viewport = Viewport::new(0, 0, 40, 20);
         let mut status = PaneRecordStore::new();
@@ -194,7 +195,7 @@ use super::sgr::xterm_256_to_rgb;
 
     #[test]
     fn test_xtsave_xtrestore_bracketed_paste() {
-        let mut grid = PaneGrid::new(40, 20, -1);
+        let mut grid = PaneGrid::new(GridSize::new(40, 20), -1);
         let mut scrollback = Buffer::new(100, 40).unwrap();
         let mut viewport = Viewport::new(0, 0, 40, 20);
         let mut status = PaneRecordStore::new();
@@ -229,7 +230,7 @@ use super::sgr::xterm_256_to_rgb;
         let (pipe_r, pipe_w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
         let pipe_w_fd = pipe_w.as_raw_fd();
 
-        let mut grid = PaneGrid::new(40, 20, pipe_w_fd);
+        let mut grid = PaneGrid::new(GridSize::new(40, 20), pipe_w_fd);
         let mut scrollback = Buffer::new(100, 40).unwrap();
         let mut viewport = Viewport::new(0, 0, 40, 20);
         let mut status = PaneRecordStore::new();
@@ -259,7 +260,7 @@ use super::sgr::xterm_256_to_rgb;
 
     #[test]
     fn test_vte_dec_line_drawing() {
-        let mut grid = PaneGrid::new(40, 20, -1);
+        let mut grid = PaneGrid::new(GridSize::new(40, 20), -1);
         let mut scrollback = Buffer::new(100, 40).unwrap();
         let mut viewport = Viewport::new(0, 0, 40, 20);
         let mut status = PaneRecordStore::new();
@@ -289,7 +290,7 @@ use super::sgr::xterm_256_to_rgb;
 
     #[test]
     fn test_vte_ris_and_decstr() {
-        let mut grid = PaneGrid::new(40, 20, -1);
+        let mut grid = PaneGrid::new(GridSize::new(40, 20), -1);
         let mut scrollback = Buffer::new(100, 40).unwrap();
         let mut viewport = Viewport::new(0, 0, 40, 20);
         let mut status = PaneRecordStore::new();
@@ -354,7 +355,7 @@ use super::sgr::xterm_256_to_rgb;
 
     #[test]
     fn test_alternate_screen_resize_and_restore_cleanliness() {
-        let mut grid = PaneGrid::new(40, 20, -1);
+        let mut grid = PaneGrid::new(GridSize::new(40, 20), -1);
         let mut scrollback = Buffer::new(100, 40).unwrap();
         let mut viewport = Viewport::new(0, 0, 40, 20);
         let mut status = PaneRecordStore::new();
@@ -382,7 +383,7 @@ use super::sgr::xterm_256_to_rgb;
         assert_eq!(dispatcher.grid.screen.cells[0].codepoint, 'N' as u32);
 
         // 4. Resize while in alternate screen from 40x20 to 60x30
-        dispatcher.grid.resize(60, 30, dispatcher.scrollback);
+        dispatcher.grid.resize(GridSize::new(60, 30), dispatcher.scrollback);
         assert_eq!(dispatcher.grid.screen.width, 60);
         assert_eq!(dispatcher.grid.screen.height, 30);
 
@@ -407,7 +408,7 @@ use super::sgr::xterm_256_to_rgb;
 
     #[test]
     fn test_vte_wide_char_overwrite() {
-        let mut grid = PaneGrid::new(40, 20, -1);
+        let mut grid = PaneGrid::new(GridSize::new(40, 20), -1);
         let mut scrollback = Buffer::new(100, 40).unwrap();
         let mut viewport = Viewport::new(0, 0, 40, 20);
         let mut status = PaneRecordStore::new();
@@ -438,7 +439,7 @@ use super::sgr::xterm_256_to_rgb;
 
     #[test]
     fn test_vte_sgr_empty_param_reset_and_bce() {
-        let mut grid = PaneGrid::new(40, 20, -1);
+        let mut grid = PaneGrid::new(GridSize::new(40, 20), -1);
         let mut scrollback = Buffer::new(100, 40).unwrap();
         let mut viewport = Viewport::new(0, 0, 40, 20);
         let mut status = PaneRecordStore::new();
@@ -476,7 +477,7 @@ use super::sgr::xterm_256_to_rgb;
 
     #[test]
     fn test_vte_truecolor_colon_and_semicolon_syntax() {
-        let mut grid = PaneGrid::new(40, 20, -1);
+        let mut grid = PaneGrid::new(GridSize::new(40, 20), -1);
         let mut scrollback = Buffer::new(100, 40).unwrap();
         let mut viewport = Viewport::new(0, 0, 40, 20);
         let mut status = PaneRecordStore::new();
@@ -515,7 +516,7 @@ use super::sgr::xterm_256_to_rgb;
         let (pipe_r, pipe_w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
         let pipe_w_fd = pipe_w.as_raw_fd();
 
-        let mut grid = PaneGrid::new(40, 20, pipe_w_fd);
+        let mut grid = PaneGrid::new(GridSize::new(40, 20), pipe_w_fd);
         let mut scrollback = Buffer::new(100, 40).unwrap();
         let mut viewport = Viewport::new(0, 0, 40, 20);
         let mut status = PaneRecordStore::new();
@@ -543,7 +544,7 @@ use super::sgr::xterm_256_to_rgb;
 
     #[test]
     fn test_vte_osc_7_cwd_parsing() {
-        let mut grid = PaneGrid::new(40, 20, -1);
+        let mut grid = PaneGrid::new(GridSize::new(40, 20), -1);
         let mut scrollback = Buffer::new(100, 40).unwrap();
         let mut viewport = Viewport::new(0, 0, 40, 20);
         let mut status = PaneRecordStore::new();
@@ -570,7 +571,7 @@ use super::sgr::xterm_256_to_rgb;
         let (pipe_r, pipe_w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
         let pipe_w_fd = pipe_w.as_raw_fd();
 
-        let mut grid = PaneGrid::new(40, 20, pipe_w_fd);
+        let mut grid = PaneGrid::new(GridSize::new(40, 20), pipe_w_fd);
         let mut scrollback = Buffer::new(100, 40).unwrap();
         let mut viewport = Viewport::new(0, 0, 40, 20);
         let mut status = PaneRecordStore::new();
@@ -595,7 +596,7 @@ use super::sgr::xterm_256_to_rgb;
     #[test]
     fn test_vte_xtgettcap_dcs_query() {
         let (pipe_r, pipe_w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
-        let mut grid = PaneGrid::new(40, 20, pipe_w.as_raw_fd());
+        let mut grid = PaneGrid::new(GridSize::new(40, 20), pipe_w.as_raw_fd());
         let mut scrollback = Buffer::new(100, 40).unwrap();
         let mut viewport = Viewport::new(0, 0, 40, 20);
         let mut status = PaneRecordStore::new();
@@ -622,7 +623,7 @@ use super::sgr::xterm_256_to_rgb;
     #[test]
     fn test_vte_decom_origin_mode_and_right_margin_cpr() {
         let (pipe_r, pipe_w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
-        let mut grid = PaneGrid::new(5, 10, pipe_w.as_raw_fd());
+        let mut grid = PaneGrid::new(GridSize::new(5, 10), pipe_w.as_raw_fd());
         let mut scrollback = Buffer::new(100, 5).unwrap();
         let mut viewport = Viewport::new(0, 0, 5, 10);
         let mut status = PaneRecordStore::new();
@@ -653,7 +654,7 @@ use super::sgr::xterm_256_to_rgb;
 
     #[test]
     fn test_vte_rep_sgr_undercurl_and_osc_8_9_133_777() {
-        let mut grid = PaneGrid::new(40, 10, -1);
+        let mut grid = PaneGrid::new(GridSize::new(40, 10), -1);
         let mut scrollback = Buffer::new(100, 40).unwrap();
         let mut viewport = Viewport::new(0, 0, 40, 10);
         let mut status = PaneRecordStore::new();
@@ -704,7 +705,7 @@ use super::sgr::xterm_256_to_rgb;
     #[test]
     fn test_vte_kitty_kbd_stack_and_apc_graphics_query() {
         let (pipe_r, pipe_w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
-        let mut grid = PaneGrid::new(40, 20, pipe_w.as_raw_fd());
+        let mut grid = PaneGrid::new(GridSize::new(40, 20), pipe_w.as_raw_fd());
         let mut scrollback = Buffer::new(100, 40).unwrap();
         let mut viewport = Viewport::new(0, 0, 40, 20);
         let mut status = PaneRecordStore::new();
@@ -736,7 +737,7 @@ use super::sgr::xterm_256_to_rgb;
     #[test]
     fn test_vte_mode_2048_2031_996n_osc22_and_modify_other_keys() {
         let (pipe_r, pipe_w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
-        let mut grid = PaneGrid::new(80, 24, pipe_w.as_raw_fd());
+        let mut grid = PaneGrid::new(GridSize::new(80, 24), pipe_w.as_raw_fd());
         let mut scrollback = Buffer::new(100, 80).unwrap();
         let mut viewport = Viewport::new(0, 0, 80, 24);
         let mut status = PaneRecordStore::new();
@@ -755,7 +756,7 @@ use super::sgr::xterm_256_to_rgb;
         let n = rustix::io::read(&pipe_r, &mut buf).unwrap();
         assert_eq!(&buf[..n], b"\x1b[48;24;80;0;0t");
 
-        dispatcher.grid.resize(100, 30, dispatcher.scrollback);
+        dispatcher.grid.resize(GridSize::new(100, 30), dispatcher.scrollback);
         let n2 = rustix::io::read(&pipe_r, &mut buf).unwrap();
         assert_eq!(&buf[..n2], b"\x1b[48;30;100;0;0t");
 
@@ -779,7 +780,7 @@ use super::sgr::xterm_256_to_rgb;
 
     #[test]
     fn test_vte_sixel_dcs_and_mode_2027_grapheme_clustering() {
-        let mut grid = PaneGrid::new(40, 10, -1);
+        let mut grid = PaneGrid::new(GridSize::new(40, 10), -1);
         let mut scrollback = Buffer::new(100, 40).unwrap();
         let mut viewport = Viewport::new(0, 0, 40, 10);
         let mut status = PaneRecordStore::new();
@@ -808,7 +809,7 @@ use super::sgr::xterm_256_to_rgb;
 
     #[test]
     fn test_vertical_shrink_preserves_bottom_content_and_pushes_to_scrollback() {
-        let mut grid = PaneGrid::new(40, 10, -1);
+        let mut grid = PaneGrid::new(GridSize::new(40, 10), -1);
         let mut scrollback = Buffer::new(100, 40).unwrap();
         let mut viewport = Viewport::new(0, 0, 40, 10);
         let mut status = PaneRecordStore::new();
@@ -831,7 +832,7 @@ use super::sgr::xterm_256_to_rgb;
         assert_eq!(grid.cursor.row, 8);
 
         // Shrink height from 10 to 5: cursor is on row 8, so 4 rows (row-0..row-3) must scroll into scrollback
-        grid.resize(40, 5, &mut scrollback);
+        grid.resize(GridSize::new(40, 5), &mut scrollback);
         assert_eq!(scrollback.head(), 4);
         assert_eq!(grid.cursor.row, 4);
 
@@ -845,7 +846,7 @@ use super::sgr::xterm_256_to_rgb;
 
     #[test]
     fn test_alt_screen_shrink_preserves_saved_primary_scrollback_and_clips_wide_edge() {
-        let mut grid = PaneGrid::new(6, 6, -1);
+        let mut grid = PaneGrid::new(GridSize::new(6, 6), -1);
         let mut scrollback = Buffer::new(100, 6).unwrap();
         let mut viewport = Viewport::new(0, 0, 6, 6);
         let mut status = PaneRecordStore::new();
@@ -866,7 +867,7 @@ use super::sgr::xterm_256_to_rgb;
             // Enter alt screen and shrink while in alt screen (6x6 -> 5x3)
             parser.advance(&mut dispatcher, b"\x1b[?1049h");
         }
-        grid.resize(5, 3, &mut scrollback);
+        grid.resize(GridSize::new(5, 3), &mut scrollback);
 
         // Saved primary had 5 active rows -> 2 rows (p-0, p-1) must be flushed to scrollback
         assert_eq!(scrollback.head(), 2);

@@ -100,27 +100,21 @@ impl PaneGrid {
 
     pub fn collect_visible_extras<'a>(
         &'a self,
-        inner_x: usize,
-        inner_y: usize,
-        inner_w: usize,
-        inner_h: usize,
+        rect: crate::bsp::Rect,
         screen_ul: &mut std::collections::HashMap<(usize, usize), u32>,
         screen_links: &mut std::collections::HashMap<(usize, usize), &'a str>,
     ) {
         self.extras.collect_visible(
             &self.screen.row_map,
-            inner_x,
-            inner_y,
-            inner_w,
-            inner_h,
+            rect,
             screen_ul,
             screen_links,
         );
     }
 
-    pub fn new(width: usize, height: usize, pty_master_fd: i32) -> Self {
+    pub fn new(size: crate::bsp::GridSize, pty_master_fd: i32) -> Self {
         Self {
-            screen: ScreenBuffer::new(width, height),
+            screen: ScreenBuffer::new(size),
             cursor: CursorState::default(),
             charset: CharsetState::default(),
             alt: ScreenMode::Primary,
@@ -203,23 +197,21 @@ impl PaneGrid {
         self.screen.normalize_rows();
     }
 
-    pub fn resize(&mut self, new_w: usize, new_h: usize, scrollback: &mut Buffer) {
-        if new_w == 0 || new_h == 0 {
+    pub fn resize(&mut self, new_size: crate::bsp::GridSize, scrollback: &mut Buffer) {
+        if new_size.is_empty() {
             return;
         }
         if self.alt.is_alternate() {
             self.screen.resize(
-                new_w,
-                new_h,
+                new_size,
                 &mut self.cursor.col,
                 &mut self.cursor.row,
                 None,
             );
-            self.alt.resize_saved(new_w, new_h, scrollback);
+            self.alt.resize_saved(new_size, scrollback);
         } else {
             let scroll_off = self.screen.resize(
-                new_w,
-                new_h,
+                new_size,
                 &mut self.cursor.col,
                 &mut self.cursor.row,
                 Some(scrollback),
@@ -228,7 +220,7 @@ impl PaneGrid {
         }
 
         if self.modes.in_band_resize() && self.pty_master_fd >= 0 {
-            let seq = format!("\x1b[48;{};{};0;0t", new_h, new_w);
+            let seq = format!("\x1b[48;{};{};0;0t", new_size.height, new_size.width);
             let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(self.pty_master_fd) };
             let _ = rustix::io::write(fd, seq.as_bytes());
         }

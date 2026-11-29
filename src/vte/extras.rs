@@ -121,13 +121,14 @@ impl CellExtras {
     pub(super) fn collect_visible<'a>(
         &'a self,
         row_map: &[usize],
-        inner_x: usize,
-        inner_y: usize,
-        inner_w: usize,
-        inner_h: usize,
+        rect: crate::bsp::Rect,
         screen_ul: &mut HashMap<(usize, usize), u32>,
         screen_links: &mut HashMap<(usize, usize), &'a str>,
     ) {
+        let inner_x = rect.x as usize;
+        let inner_y = rect.y as usize;
+        let inner_w = rect.width as usize;
+        let inner_h = rect.height as usize;
         for (&(phys_r, c), &ul) in &self.ul_colors {
             if c >= inner_w {
                 continue;

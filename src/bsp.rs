@@ -2,6 +2,38 @@ pub type NodeId = usize;
 pub const NULL_NODE: NodeId = usize::MAX;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct GridSize {
+    pub width: usize,
+    pub height: usize,
+}
+
+impl GridSize {
+    #[inline(always)]
+    pub const fn new(width: usize, height: usize) -> Self {
+        Self { width, height }
+    }
+
+    #[inline(always)]
+    pub const fn is_empty(self) -> bool {
+        self.width == 0 || self.height == 0
+    }
+
+    #[inline(always)]
+    pub const fn area(self) -> usize {
+        self.width * self.height
+    }
+
+    #[inline(always)]
+    pub const fn clamp_cursor(self, col: usize, row: usize) -> (usize, usize) {
+        let max_col = self.width.saturating_sub(1);
+        let max_row = self.height.saturating_sub(1);
+        let c = if col < max_col { col } else { max_col };
+        let r = if row < max_row { row } else { max_row };
+        (c, r)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Pos {
     pub col: u16,
     pub row: u16,
@@ -27,6 +59,11 @@ pub struct Rect {
 impl Rect {
     pub const fn new(x: u16, y: u16, width: u16, height: u16) -> Self {
         Self { x, y, width, height }
+    }
+
+    #[inline(always)]
+    pub const fn grid_size(self) -> GridSize {
+        GridSize::new(self.width as usize, self.height as usize)
     }
 
     #[inline(always)]

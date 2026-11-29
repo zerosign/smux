@@ -50,7 +50,7 @@ impl Pane {
     ) -> io::Result<Self> {
         let buffer = Buffer::new(scrollback_limit, viewport.width as usize)?;
         let pty_raw_fd = pty_master.as_raw_fd();
-        let grid = PaneGrid::new(viewport.width as usize, viewport.height as usize, pty_raw_fd);
+        let grid = PaneGrid::new(viewport.rect().grid_size(), pty_raw_fd);
         let parser = crate::parser::SmuxParser::new();
         Ok(Self {
             id,
@@ -83,7 +83,7 @@ impl Pane {
 
     pub fn apply_rect(&mut self, rect: Rect) {
         self.viewport.set_rect(rect);
-        self.grid.resize(rect.width as usize, rect.height as usize, &mut self.buffer);
+        self.grid.resize(rect.grid_size(), &mut self.buffer);
         let child_ws = rustix::termios::Winsize {
             ws_row: rect.height,
             ws_col: rect.width,
@@ -1830,10 +1830,7 @@ impl Session {
                 }
                 let rect = pane.content_rect();
                 pane.grid.collect_visible_extras(
-                    rect.x as usize,
-                    rect.y as usize,
-                    rect.width as usize,
-                    rect.height as usize,
+                    rect,
                     &mut screen_ul,
                     &mut screen_links,
                 );
