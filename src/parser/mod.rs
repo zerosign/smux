@@ -63,15 +63,17 @@ pub enum ParserState {
     DcsEscape,
 }
 
+/// Maximum OSC/APC/DCS payload size (16 MiB) to accommodate large Sixel/Kitty images without OOM.
+const MAX_STRING_BUF: usize = 16 * 1024 * 1024;
+
 pub struct SmuxParser {
     pub state: ParserState,
     pub params: CsiParams,
     intermediates: [u8; 4],
     inter_len: u8,
     dcs_action: u8,
-    // Stack-backed string accumulator for OSC/APC/DCS across 64KB read boundaries
-    string_buf: [u8; 4096],
-    string_len: usize,
+    // Reusable string accumulator for OSC/APC/DCS across read boundaries
+    string_buf: Vec<u8>,
     osc_num: u32,
     osc_num_parsed: bool,
     // UTF-8 streaming decoder state
@@ -94,8 +96,7 @@ impl SmuxParser {
             intermediates: [0; 4],
             inter_len: 0,
             dcs_action: 0,
-            string_buf: [0; 4096],
-            string_len: 0,
+            string_buf: Vec::new(),
             osc_num: 0,
             osc_num_parsed: false,
             utf8_buf: [0; 4],
@@ -105,12 +106,29 @@ impl SmuxParser {
     }
 
     #[inline(always)]
+    fn clear_string_buf(&mut self) {
+        self.string_buf.clear();
+        if self.string_buf.capacity() > 65536 {
+            self.string_buf.shrink_to(4096);
+        }
+    }
+
+    #[inline(always)]
+    fn push_string_slice(&mut self, slice: &[u8]) {
+        let avail = MAX_STRING_BUF.saturating_sub(self.string_buf.len());
+        let take = slice.len().min(avail);
+        if take > 0 {
+            self.string_buf.extend_from_slice(&slice[..take]);
+        }
+    }
+
+    #[inline(always)]
     pub fn reset(&mut self) {
         self.state = ParserState::Ground;
         self.params.reset();
         self.inter_len = 0;
         self.dcs_action = 0;
-        self.string_len = 0;
+        self.clear_string_buf();
         self.osc_num = 0;
         self.osc_num_parsed = false;
         self.utf8_len = 0;
@@ -182,14 +200,14 @@ impl SmuxParser {
                             self.state = ParserState::CsiEntry;
                         }
                         b']' => {
-                            self.string_len = 0;
+                            self.clear_string_buf();
                             self.osc_num = 0;
                             self.osc_num_parsed = false;
                             self.state = ParserState::OscString;
                         }
                         b'_' => {
                             // Kitty Graphics Protocol / APC
-                            self.string_len = 0;
+                            self.clear_string_buf();
                             self.state = ParserState::ApcString;
                         }
                         b'P' => {
@@ -197,7 +215,7 @@ impl SmuxParser {
                             self.params.reset();
                             self.intermediates = [0; 4];
                             self.inter_len = 0;
-                            self.string_len = 0;
+                            self.clear_string_buf();
                             self.state = ParserState::DcsEntry;
                         }
                         0x20..=0x2F => {
@@ -407,19 +425,20 @@ impl SmuxParser {
 
                     if b == 0x07 {
                         // BEL terminated
-                        handler.osc_dispatch(self.osc_num, &self.string_buf[..self.string_len]);
+                        handler.osc_dispatch(self.osc_num, &self.string_buf);
                         self.state = ParserState::Ground;
                     } else if b == 0x1B {
                         self.state = ParserState::OscEscape;
                     } else if b == b';' && !self.osc_num_parsed {
                         // Semicolon delimiter separates OSC command number from payload
                         self.osc_num_parsed = true;
-                        let s = std::str::from_utf8(&self.string_buf[..self.string_len]).unwrap_or("");
+                        let s = std::str::from_utf8(&self.string_buf).unwrap_or("");
                         self.osc_num = s.parse::<u32>().unwrap_or(0);
-                        self.string_len = 0;
-                    } else if self.string_len < self.string_buf.len() {
-                        self.string_buf[self.string_len] = b;
-                        self.string_len += 1;
+                        self.string_buf.clear();
+                    } else {
+                        if self.string_buf.len() < MAX_STRING_BUF {
+                            self.string_buf.push(b);
+                        }
                     }
                 }
 
@@ -429,7 +448,7 @@ impl SmuxParser {
 
                     if b == b'\\' {
                         // String Terminator (ST) \x1b\
-                        handler.osc_dispatch(self.osc_num, &self.string_buf[..self.string_len]);
+                        handler.osc_dispatch(self.osc_num, &self.string_buf);
                         self.state = ParserState::Ground;
                     } else {
                         // Aborted OSC sequence; reprocess `b` in Escape state
@@ -439,17 +458,20 @@ impl SmuxParser {
                 }
 
                 ParserState::ApcString => {
-                    let b = bytes[i];
-                    i += 1;
-
-                    if b == 0x07 {
-                        handler.apc_dispatch(&self.string_buf[..self.string_len]);
-                        self.state = ParserState::Ground;
-                    } else if b == 0x1B {
-                        self.state = ParserState::ApcEscape;
-                    } else if self.string_len < self.string_buf.len() {
-                        self.string_buf[self.string_len] = b;
-                        self.string_len += 1;
+                    let start = i;
+                    while i < bytes.len() && bytes[i] != 0x1B && bytes[i] != 0x07 {
+                        i += 1;
+                    }
+                    self.push_string_slice(&bytes[start..i]);
+                    if i < bytes.len() {
+                        let b = bytes[i];
+                        i += 1;
+                        if b == 0x07 {
+                            handler.apc_dispatch(&self.string_buf);
+                            self.state = ParserState::Ground;
+                        } else {
+                            self.state = ParserState::ApcEscape;
+                        }
                     }
                 }
 
@@ -458,7 +480,7 @@ impl SmuxParser {
                     i += 1;
 
                     if b == b'\\' {
-                        handler.apc_dispatch(&self.string_buf[..self.string_len]);
+                        handler.apc_dispatch(&self.string_buf);
                         self.state = ParserState::Ground;
                     } else {
                         self.state = ParserState::Escape;
@@ -527,17 +549,20 @@ impl SmuxParser {
                 }
 
                 ParserState::DcsPassthrough => {
-                    let b = bytes[i];
-                    i += 1;
-
-                    if b == 0x1B {
-                        self.state = ParserState::DcsEscape;
-                    } else if b == 0x07 {
-                        handler.dcs_dispatch(&self.params, &self.intermediates[..self.inter_len as usize], self.dcs_action, &self.string_buf[..self.string_len]);
-                        self.state = ParserState::Ground;
-                    } else if self.string_len < self.string_buf.len() {
-                        self.string_buf[self.string_len] = b;
-                        self.string_len += 1;
+                    let start = i;
+                    while i < bytes.len() && bytes[i] != 0x1B && bytes[i] != 0x07 {
+                        i += 1;
+                    }
+                    self.push_string_slice(&bytes[start..i]);
+                    if i < bytes.len() {
+                        let b = bytes[i];
+                        i += 1;
+                        if b == 0x1B {
+                            self.state = ParserState::DcsEscape;
+                        } else {
+                            handler.dcs_dispatch(&self.params, &self.intermediates[..self.inter_len as usize], self.dcs_action, &self.string_buf);
+                            self.state = ParserState::Ground;
+                        }
                     }
                 }
 
@@ -546,7 +571,7 @@ impl SmuxParser {
                     i += 1;
 
                     if b == b'\\' {
-                        handler.dcs_dispatch(&self.params, &self.intermediates[..self.inter_len as usize], self.dcs_action, &self.string_buf[..self.string_len]);
+                        handler.dcs_dispatch(&self.params, &self.intermediates[..self.inter_len as usize], self.dcs_action, &self.string_buf);
                         self.state = ParserState::Ground;
                     } else {
                         self.state = ParserState::Escape;
@@ -732,5 +757,31 @@ mod tests {
         assert!(handler.chars.is_empty());
         parser.parse(&[0xA6, 0x80], &mut handler);
         assert_eq!(handler.chars, vec!['🦀']);
+    }
+
+    #[test]
+    fn test_parser_large_sixel_dcs_not_truncated() {
+        struct DcsCap(Vec<u8>);
+        impl TerminalHandler for DcsCap {
+            fn print_ascii_run(&mut self, _: &[u8]) {}
+            fn print_char(&mut self, _: char) {}
+            fn execute(&mut self, _: u8) {}
+            fn csi_dispatch(&mut self, _: &CsiParams, _: &[u8], _: u8) {}
+            fn esc_dispatch(&mut self, _: &[u8], _: u8) {}
+            fn osc_dispatch(&mut self, _: u32, _: &[u8]) {}
+            fn apc_dispatch(&mut self, _: &[u8]) {}
+            fn dcs_dispatch(&mut self, _: &CsiParams, _: &[u8], _: u8, payload: &[u8]) {
+                self.0 = payload.to_vec();
+            }
+        }
+        let mut parser = SmuxParser::new();
+        let mut handler = DcsCap(Vec::new());
+        let body = vec![b'~'; 65536];
+        let mut seq = Vec::with_capacity(body.len() + 16);
+        seq.extend_from_slice(b"\x1bP0;1q");
+        seq.extend_from_slice(&body);
+        seq.extend_from_slice(b"\x1b\\");
+        parser.parse(&seq, &mut handler);
+        assert_eq!(handler.0.len(), 65536);
     }
 }

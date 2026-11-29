@@ -298,6 +298,7 @@ pub struct Session {
     pub tab_renaming: Option<String>,
     pub choose_tree: Option<ChooseTreeState>,
     pub split_drag: Option<SplitDragState>,
+    pub has_sixel_on_screen: bool,
     /// Maps child process PID -> pane ID for SIGCHLD-based exit detection.
     /// This is a safety net for when the PTY master does not report EOF/EIO
     /// because the slave fd is still held open by a backgrounded child.
@@ -374,6 +375,7 @@ impl Session {
             tab_renaming: None,
             choose_tree: None,
             split_drag: None,
+            has_sixel_on_screen: false,
             pid_to_pane: HashMap::new(),
             pasting: false,
             paste_buf: Vec::new(),
@@ -470,6 +472,12 @@ impl Session {
     }
 
     pub fn invalidate_all_panes(&mut self) {
+        if self.has_sixel_on_screen {
+            for cell in &mut self.compositor.back {
+                *cell = TerminalCell::SENTINEL;
+            }
+            self.has_sixel_on_screen = false;
+        }
         for r in 0..self.screen_rows as usize {
             let row = self.compositor.front_row_mut(r);
             for cell in row.iter_mut() {
@@ -1844,17 +1852,38 @@ impl Session {
             }
         };
 
+        let mut pending_host_events = Vec::new();
+        let mut emitted_sixel = false;
+        {
+            let active_tab = &mut self.tabs[self.active_tab_idx];
+            if let Some(pane) = active_tab.panes.get_mut(&active_tab.active_pane_id) {
+                let pane_rect = pane.content_rect();
+                for event in pane.grid.host_mut().drain_events() {
+                    match event {
+                        HostEvent::Sixel { pos, data } => {
+                            let sixel_pos = pane_rect.clamp_local(pos, screen_rect);
+                            scope.write_sixel(sixel_pos, &data);
+                            emitted_sixel = true;
+                        }
+                        other => pending_host_events.push(other),
+                    }
+                }
+            }
+        }
+        if emitted_sixel {
+            self.has_sixel_on_screen = true;
+        }
+
         scope.finish(cursor_pos, cursor_style);
 
-        // Forward active-pane host OSC notifications, progress, and Kitty Graphics APCs
+        // Forward non-Sixel host OSC notifications, progress, and Kitty Graphics APCs
         let active_tab = &mut self.tabs[self.active_tab_idx];
         if let Some(pane) = active_tab.panes.get_mut(&active_tab.active_pane_id) {
             if let Some((state, progress)) = pane.grid.host().osc9_progress() {
                 let seq = format!("\x1b]9;4;{};{}\x07", state, progress);
                 self.frame_buffer.write_str(&seq);
             }
-            let pane_rect = pane.content_rect();
-            for event in pane.grid.host_mut().drain_events() {
+            for event in pending_host_events {
                 match event {
                     HostEvent::Notification { title, msg } => {
                         let seq = format!("\x1b]777;notify;{};{}\x07", title, msg);
@@ -1869,11 +1898,7 @@ impl Session {
                         let seq = format!("\x1b]22;{}\x1b\\", shape);
                         self.frame_buffer.write_str(&seq);
                     }
-                    HostEvent::Sixel { pos, data } => {
-                        let sixel_pos = pane_rect.clamp_local(pos, screen_rect);
-                        self.frame_buffer.write_cursor_move(sixel_pos.row + 1, sixel_pos.col + 1);
-                        self.frame_buffer.extend_from_slice(&data);
-                    }
+                    HostEvent::Sixel { .. } => {}
                 }
             }
         }

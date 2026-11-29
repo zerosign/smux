@@ -68,6 +68,12 @@ impl PhysicalCursor {
     };
 
     #[inline(always)]
+    pub fn invalidate(&mut self) {
+        self.col = u16::MAX;
+        self.row = u16::MAX;
+    }
+
+    #[inline(always)]
     pub fn move_to(&mut self, pos: crate::bsp::Pos, out: &mut FrameBuffer) {
         if self.col != pos.col || self.row != pos.row {
             self.col = pos.col;

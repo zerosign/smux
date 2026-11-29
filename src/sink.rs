@@ -164,6 +164,13 @@ impl<'a> FrameScope<'a> {
         }
     }
 
+    pub fn write_sixel(&mut self, pos: crate::bsp::Pos, data: &[u8]) {
+        self.ensure_sync_started();
+        self.buf.write_cursor_move(pos.row + 1, pos.col + 1);
+        self.buf.extend_from_slice(data);
+        self.cursor.invalidate();
+    }
+
     pub fn finish(
         mut self,
         target_pos: crate::bsp::Pos,
