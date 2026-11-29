@@ -1723,7 +1723,7 @@ impl Session {
         // Child app without mouse: Buffer scrolling support
         match event.kind {
             MouseEventKind::Press(MouseButton::WheelUp) => {
-                if pane.grid.modes().alternate_screen() {
+                if pane.grid.is_alternate_screen() {
                     let _ = rustix::io::write(&pane.pty_master, b"\x1bOA\x1bOA\x1bOA");
                 } else {
                     pane.scroll_up(5);
@@ -1731,7 +1731,7 @@ impl Session {
                 }
             }
             MouseEventKind::Press(MouseButton::WheelDown) => {
-                if pane.grid.modes().alternate_screen() {
+                if pane.grid.is_alternate_screen() {
                     let _ = rustix::io::write(&pane.pty_master, b"\x1bOB\x1bOB\x1bOB");
                 } else {
                     pane.scroll_down(5);

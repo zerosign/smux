@@ -304,14 +304,14 @@ use super::sgr::xterm_256_to_rgb;
 
         // Set alternate screen, restrict margins, write some text, move cursor
         parser.advance(&mut dispatcher, b"\x1b[?1049h\x1b[2;10r\x1b[5;5HHello");
-        assert!(dispatcher.grid.modes.alternate_screen());
+        assert!(dispatcher.grid.is_alternate_screen());
         assert_eq!(dispatcher.grid.screen.scroll_top, 1);
         assert_eq!(dispatcher.grid.screen.scroll_bottom, 9);
         assert_eq!(dispatcher.grid.screen.cells[4 * 40 + 4].codepoint, 'H' as u32);
 
         // Send RIS (\x1bc)
         parser.advance(&mut dispatcher, b"\x1bc");
-        assert!(!dispatcher.grid.modes.alternate_screen());
+        assert!(!dispatcher.grid.is_alternate_screen());
         assert_eq!(dispatcher.grid.screen.scroll_top, 0);
         assert_eq!(dispatcher.grid.screen.scroll_bottom, 19);
         assert_eq!(dispatcher.grid.cursor.col, 0);
@@ -374,7 +374,7 @@ use super::sgr::xterm_256_to_rgb;
 
         // 2. Switch to alternate screen (?1049h)
         parser.advance(&mut dispatcher, b"\x1b[?1049h");
-        assert!(dispatcher.grid.modes.alternate_screen());
+        assert!(dispatcher.grid.is_alternate_screen());
         assert_eq!(dispatcher.grid.screen.cells[0].codepoint, 0);
 
         // 3. Write in alternate screen (simulate nvtop/btop)
@@ -388,7 +388,7 @@ use super::sgr::xterm_256_to_rgb;
 
         // 5. Exit alternate screen (?1049l)
         parser.advance(&mut dispatcher, b"\x1b[?1049l");
-        assert!(!dispatcher.grid.modes.alternate_screen());
+        assert!(!dispatcher.grid.is_alternate_screen());
 
         // 6. Verify 2D coordinate preservation without memory skew:
         // Row 0 col 0 should be 'P', row 1 col 0 should be 'P' (at index 1 * 60 = 60, NOT skewed at 40!)

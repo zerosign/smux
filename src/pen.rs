@@ -43,6 +43,31 @@ pub mod color {
             None
         }
     }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum ColorKind {
+        Default,
+        Ansi(u8),
+        Indexed256(u8),
+        Rgb(u8, u8, u8),
+    }
+
+    #[inline(always)]
+    pub const fn decode(c: u32) -> ColorKind {
+        if c == DEFAULT_FG || c == 0xFFFFFFFF {
+            return ColorKind::Default;
+        }
+        match c & TAG_MASK {
+            TAG_ANSI => ColorKind::Ansi((c & 0xFF) as u8),
+            TAG_256 => ColorKind::Indexed256((c & 0xFF) as u8),
+            TAG_RGB => ColorKind::Rgb(((c >> 16) & 0xFF) as u8, ((c >> 8) & 0xFF) as u8, (c & 0xFF) as u8),
+            _ if (c & 0xFF) == 0xFF => {
+                // Legacy RGBA format: (r << 24) | (g << 16) | (b << 8) | 0xFF
+                ColorKind::Rgb(((c >> 24) & 0xFF) as u8, ((c >> 16) & 0xFF) as u8, ((c >> 8) & 0xFF) as u8)
+            }
+            _ => ColorKind::Default,
+        }
+    }
 }
 
 pub mod attr {
@@ -170,69 +195,41 @@ impl Pen {
         }
 
         if self.fg != fg {
-            if fg == color::DEFAULT_FG || fg == 0xFFFFFFFF {
-                out.write_str("\x1b[39m");
-            } else if color::tag(fg) == color::TAG_ANSI {
-                let idx = color::index(fg);
-                if idx < 8 {
+            match color::decode(fg) {
+                color::ColorKind::Default => out.write_str("\x1b[39m"),
+                color::ColorKind::Ansi(idx) if idx < 8 => {
                     out.extend_from_slice(b"\x1b[3");
                     out.push(b'0' + idx);
                     out.push(b'm');
-                } else if idx < 16 {
+                }
+                color::ColorKind::Ansi(idx) if idx < 16 => {
                     out.extend_from_slice(b"\x1b[9");
                     out.push(b'0' + (idx - 8));
                     out.push(b'm');
                 }
-            } else if color::tag(fg) == color::TAG_256 {
-                let idx = color::index(fg);
-                out.write_256_fg(idx);
-            } else if (fg & 0xFF_00_00_00) == color::TAG_RGB {
-                let r = ((fg >> 16) & 0xFF) as u32;
-                let g = ((fg >> 8) & 0xFF) as u32;
-                let b = (fg & 0xFF) as u32;
-                out.write_rgb_fg(r, g, b);
-            } else if (fg & 0xFF) == 0xFF {
-                // Legacy RGBA format: (r << 24) | (g << 16) | (b << 8) | 0xFF
-                let r = (fg >> 24) & 0xFF;
-                let g = (fg >> 16) & 0xFF;
-                let b = (fg >> 8) & 0xFF;
-                out.write_rgb_fg(r, g, b);
-            } else {
-                out.write_str("\x1b[39m");
+                color::ColorKind::Ansi(_) => {}
+                color::ColorKind::Indexed256(idx) => out.write_256_fg(idx),
+                color::ColorKind::Rgb(r, g, b) => out.write_rgb_fg(r as u32, g as u32, b as u32),
             }
             self.fg = fg;
         }
 
         if self.bg != bg {
-            if bg == color::DEFAULT_BG {
-                out.write_str("\x1b[49m");
-            } else if (bg & 0xFF_00_00_00) == color::TAG_ANSI {
-                let idx = (bg & 0xFF) as u8;
-                if idx < 8 {
+            match color::decode(bg) {
+                color::ColorKind::Default => out.write_str("\x1b[49m"),
+                color::ColorKind::Ansi(idx) if idx < 8 => {
                     out.extend_from_slice(b"\x1b[4");
                     out.push(b'0' + idx);
                     out.push(b'm');
-                } else if idx < 16 {
+                }
+                color::ColorKind::Ansi(idx) if idx < 16 => {
                     out.extend_from_slice(b"\x1b[10");
                     out.push(b'0' + (idx - 8));
                     out.push(b'm');
                 }
-            } else if (bg & 0xFF_00_00_00) == color::TAG_256 {
-                let idx = (bg & 0xFF) as u8;
-                out.write_256_bg(idx);
-            } else if (bg & 0xFF_00_00_00) == color::TAG_RGB {
-                let r = ((bg >> 16) & 0xFF) as u32;
-                let g = ((bg >> 8) & 0xFF) as u32;
-                let b = (bg & 0xFF) as u32;
-                out.write_rgb_bg(r, g, b);
-            } else if (bg & 0xFF) == 0xFF {
-                // Legacy RGBA format
-                let r = (bg >> 24) & 0xFF;
-                let g = (bg >> 16) & 0xFF;
-                let b = (bg >> 8) & 0xFF;
-                out.write_rgb_bg(r, g, b);
-            } else {
-                out.write_str("\x1b[49m");
+                color::ColorKind::Ansi(_) => {}
+                color::ColorKind::Indexed256(idx) => out.write_256_bg(idx),
+                color::ColorKind::Rgb(r, g, b) => out.write_rgb_bg(r as u32, g as u32, b as u32),
             }
             self.bg = bg;
         }

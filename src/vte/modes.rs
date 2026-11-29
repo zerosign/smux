@@ -1,12 +1,11 @@
 use crate::cell::TerminalCell;
 use crate::compositor::Viewport;
 
-use super::screen::{AltScreenState, CursorState, SavedPrimaryGrid, ScreenBuffer};
+use super::screen::{CursorState, SavedPrimaryGrid, ScreenBuffer, ScreenMode};
 use super::ReplySink;
 
 pub(super) mod mode_bits {
     pub(crate) const MOUSE_REPORTING: u32 = 1 << 0;
-    pub(crate) const ALTERNATE_SCREEN: u32 = 1 << 1;
     pub(crate) const CURSOR_KEY_MODE: u32 = 1 << 2;
     pub(crate) const AUTO_WRAP: u32 = 1 << 3;
     pub(crate) const BRACKETED_PASTE: u32 = 1 << 4;
@@ -32,14 +31,11 @@ const MODE_SPECS: &[ModeSpec] = &[
     ModeSpec { dec_num: 1, bit: mode_bits::CURSOR_KEY_MODE, reset_on_soft: true },
     ModeSpec { dec_num: 6, bit: mode_bits::ORIGIN_MODE, reset_on_soft: true },
     ModeSpec { dec_num: 7, bit: mode_bits::AUTO_WRAP, reset_on_soft: true },
-    ModeSpec { dec_num: 47, bit: mode_bits::ALTERNATE_SCREEN, reset_on_soft: false },
     ModeSpec { dec_num: 1000, bit: mode_bits::MOUSE_REPORTING, reset_on_soft: true },
     ModeSpec { dec_num: 1002, bit: mode_bits::MOUSE_REPORTING, reset_on_soft: true },
     ModeSpec { dec_num: 1003, bit: mode_bits::MOUSE_REPORTING, reset_on_soft: true },
     ModeSpec { dec_num: 1004, bit: mode_bits::FOCUS_REPORTING, reset_on_soft: true },
     ModeSpec { dec_num: 1006, bit: mode_bits::MOUSE_REPORTING, reset_on_soft: true },
-    ModeSpec { dec_num: 1047, bit: mode_bits::ALTERNATE_SCREEN, reset_on_soft: false },
-    ModeSpec { dec_num: 1049, bit: mode_bits::ALTERNATE_SCREEN, reset_on_soft: false },
     ModeSpec { dec_num: 2004, bit: mode_bits::BRACKETED_PASTE, reset_on_soft: true },
     ModeSpec { dec_num: 2026, bit: mode_bits::SYNC_OUTPUT, reset_on_soft: false },
     ModeSpec { dec_num: 2027, bit: mode_bits::GRAPHEME_CLUSTERING, reset_on_soft: true },
@@ -106,8 +102,6 @@ impl TerminalModes {
 
     #[inline(always)]
     pub fn mouse_reporting(&self) -> bool { self.has(mode_bits::MOUSE_REPORTING) }
-    #[inline(always)]
-    pub fn alternate_screen(&self) -> bool { self.has(mode_bits::ALTERNATE_SCREEN) }
     #[inline(always)]
     pub fn cursor_key_mode(&self) -> bool { self.has(mode_bits::CURSOR_KEY_MODE) }
     #[inline(always)]
@@ -208,7 +202,7 @@ pub(super) struct ModeHandler<'a, R: ReplySink> {
     pub(super) modes: &'a mut TerminalModes,
     pub(super) screen: &'a mut ScreenBuffer,
     pub(super) cursor: &'a mut CursorState,
-    pub(super) alt: &'a mut AltScreenState,
+    pub(super) alt: &'a mut ScreenMode,
     pub(super) viewport: &'a mut Viewport,
     pub(super) reply: R,
 }
@@ -224,45 +218,45 @@ impl<'a, R: ReplySink> ModeHandler<'a, R> {
     }
 
     fn enter_alt_screen(&mut self, clear_if_already_active: bool) {
-        if !self.modes.alternate_screen() {
-            self.screen.normalize_rows();
-            self.alt.saved_primary = Some(SavedPrimaryGrid {
-                cells: self.screen.cells.clone(),
-                width: self.screen.width,
-                height: self.screen.height,
-                cursor_col: self.cursor.col,
-                cursor_row: self.cursor.row,
-            });
-            self.modes.set_bit(mode_bits::ALTERNATE_SCREEN, true);
-            self.clear_active_screen();
-        } else if clear_if_already_active {
-            self.clear_active_screen();
+        match self.alt {
+            ScreenMode::Primary => {
+                self.screen.normalize_rows();
+                *self.alt = ScreenMode::Alternate(Box::new(SavedPrimaryGrid {
+                    cells: self.screen.cells.clone(),
+                    width: self.screen.width,
+                    height: self.screen.height,
+                    cursor_col: self.cursor.col,
+                    cursor_row: self.cursor.row,
+                }));
+                self.clear_active_screen();
+            }
+            ScreenMode::Alternate(_) if clear_if_already_active => {
+                self.clear_active_screen();
+            }
+            ScreenMode::Alternate(_) => {}
         }
     }
 
     fn exit_alt_screen(&mut self) {
-        if !self.modes.alternate_screen() {
+        let ScreenMode::Alternate(primary) = std::mem::take(self.alt) else {
             return;
+        };
+        let target_w = self.screen.width;
+        let target_h = self.screen.height;
+        self.screen.cells.fill(TerminalCell::default());
+        let copy_w = primary.width.min(target_w);
+        let copy_h = primary.height.min(target_h);
+        for r in 0..copy_h {
+            let src_start = r * primary.width;
+            let dst_start = r * target_w;
+            self.screen.cells[dst_start..dst_start + copy_w]
+                .copy_from_slice(&primary.cells[src_start..src_start + copy_w]);
         }
-        if let Some(primary) = self.alt.saved_primary.take() {
-            let target_w = self.screen.width;
-            let target_h = self.screen.height;
-            self.screen.cells.fill(TerminalCell::default());
-            let copy_w = primary.width.min(target_w);
-            let copy_h = primary.height.min(target_h);
-            for r in 0..copy_h {
-                let src_start = r * primary.width;
-                let dst_start = r * target_w;
-                self.screen.cells[dst_start..dst_start + copy_w]
-                    .copy_from_slice(&primary.cells[src_start..src_start + copy_w]);
-            }
-            self.cursor.col = primary.cursor_col.min(target_w.saturating_sub(1));
-            self.cursor.row = primary.cursor_row.min(target_h.saturating_sub(1));
-            self.viewport.cursor_col = self.cursor.col as u16;
-            self.viewport.cursor_row = self.cursor.row as u16;
-        }
+        self.cursor.col = primary.cursor_col.min(target_w.saturating_sub(1));
+        self.cursor.row = primary.cursor_row.min(target_h.saturating_sub(1));
+        self.viewport.cursor_col = self.cursor.col as u16;
+        self.viewport.cursor_row = self.cursor.row as u16;
         self.screen.reset_row_map();
-        self.modes.set_bit(mode_bits::ALTERNATE_SCREEN, false);
         self.screen.clear_all_wide();
         self.viewport.damage.mark_all(self.screen.height);
     }

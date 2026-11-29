@@ -23,7 +23,7 @@ use dcs_apc::DcsApcHandler;
 use extras::CellExtras;
 use host::{HostBridge, OscHandler};
 use modes::{ModeHandler, TerminalModes, mode_bits};
-use screen::{AltScreenState, Charset, CharsetState, CursorState, ScreenBuffer, fast_char_width, map_dec_special_graphics};
+use screen::{Charset, CharsetState, CursorState, ScreenBuffer, ScreenMode, fast_char_width, map_dec_special_graphics};
 use sgr::SgrHandler;
 
 /// Zero-overhead static-dispatch sink for terminal query replies (`DSR`, `DA`, `DECRQM`, `OSC 52`, `XTGETTCAP`, Kitty).
@@ -62,7 +62,7 @@ pub struct PaneGrid {
     screen: ScreenBuffer,
     cursor: CursorState,
     charset: CharsetState,
-    alt: AltScreenState,
+    alt: ScreenMode,
     pty_master_fd: i32,
     fast_ascii_eligible: bool,
     last_graphic_char: Option<char>,
@@ -84,6 +84,8 @@ impl PaneGrid {
     pub fn cursor_style(&self) -> CursorStyle { self.cursor.style }
     #[inline(always)]
     pub fn modes(&self) -> &TerminalModes { &self.modes }
+    #[inline(always)]
+    pub fn is_alternate_screen(&self) -> bool { self.alt.is_alternate() }
     #[inline(always)]
     pub fn host(&self) -> &HostBridge { &self.host }
     #[inline(always)]
@@ -121,7 +123,7 @@ impl PaneGrid {
             screen: ScreenBuffer::new(width, height),
             cursor: CursorState::default(),
             charset: CharsetState::default(),
-            alt: AltScreenState::default(),
+            alt: ScreenMode::Primary,
             pty_master_fd,
             fast_ascii_eligible: true,
             last_graphic_char: None,
@@ -226,7 +228,7 @@ impl PaneGrid {
         self.cursor.reset();
         viewport.cursor_col = 0;
         viewport.cursor_row = 0;
-        self.alt.saved_primary = None;
+        self.alt = ScreenMode::Primary;
         self.screen.reset_row_map();
         for c in &mut self.screen.cells {
             *c = TerminalCell::default();
@@ -302,7 +304,7 @@ impl PaneGrid {
         }
         let n = n.min(bottom - top + 1);
 
-        if top == 0 && bottom == self.screen.height.saturating_sub(1) && !self.modes.alternate_screen() {
+        if top == 0 && bottom == self.screen.height.saturating_sub(1) && !self.alt.is_alternate() {
             for i in 0..n {
                 scrollback.append_line(self.screen.row_cells(i));
             }
@@ -393,10 +395,11 @@ impl<'a> VteDispatcher<'a> {
 
     /// Current value of a tracked DEC private mode (XTSAVE reads this).
     pub fn dec_mode_value(&self, mode: u16) -> bool {
-        if mode == 25 {
-            return self.grid.cursor.style.visible;
+        match mode {
+            25 => self.grid.cursor.style.visible,
+            47 | 1047 | 1049 => self.grid.alt.is_alternate(),
+            _ => TerminalModes::dec_mode_bit(mode).is_some_and(|bit| self.grid.modes.has(bit)),
         }
-        TerminalModes::dec_mode_bit(mode).is_some_and(|bit| self.grid.modes.has(bit))
     }
 
     pub fn set_dec_mode(&mut self, mode: u16, enable: bool) {
@@ -1173,7 +1176,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             b'p' if intermediates.first() == Some(&b'$') => {
                 if is_private {
                     let mode = params.get(0, 0);
-                    let is_known = mode == 25 || TerminalModes::dec_mode_bit(mode).is_some();
+                    let is_known = matches!(mode, 25 | 47 | 1047 | 1049) || TerminalModes::dec_mode_bit(mode).is_some();
                     let state = if is_known {
                         if self.dec_mode_value(mode) { 1 } else { 2 } // 1 = set, 2 = reset
                     } else {

@@ -261,31 +261,41 @@ impl CharsetState {
     }
 }
 
-/// Saved primary screen snapshot while `Mode 47 / 1047 / 1049` alternate screen is active.
+/// Mutually exclusive primary vs. alternate screen state (`Mode 47 / 1047 / 1049`).
+/// Storing the saved primary grid inside `Alternate(Box<...>)` makes mismatched
+/// `alternate_screen` flags unrepresentable and keeps `Primary` at a single pointer width.
 #[derive(Default)]
-pub struct AltScreenState {
-    pub(super) saved_primary: Option<SavedPrimaryGrid>,
+pub enum ScreenMode {
+    #[default]
+    Primary,
+    Alternate(Box<SavedPrimaryGrid>),
 }
 
-impl AltScreenState {
+impl ScreenMode {
+    #[inline(always)]
+    pub fn is_alternate(&self) -> bool {
+        matches!(self, Self::Alternate(_))
+    }
+
     pub fn resize_saved(&mut self, new_w: usize, new_h: usize) {
-        if let Some(ref mut primary) = self.saved_primary {
-            let mut new_primary = vec![TerminalCell::default(); new_w * new_h];
-            let p_copy_w = primary.width.min(new_w);
-            let p_copy_h = primary.height.min(new_h);
+        let Self::Alternate(primary) = self else {
+            return;
+        };
+        let mut new_primary = vec![TerminalCell::default(); new_w * new_h];
+        let p_copy_w = primary.width.min(new_w);
+        let p_copy_h = primary.height.min(new_h);
 
-            for r in 0..p_copy_h {
-                let src_start = r * primary.width;
-                let dst_start = r * new_w;
-                new_primary[dst_start..dst_start + p_copy_w]
-                    .copy_from_slice(&primary.cells[src_start..src_start + p_copy_w]);
-            }
-
-            primary.cells = new_primary;
-            primary.width = new_w;
-            primary.height = new_h;
-            primary.cursor_col = primary.cursor_col.min(new_w.saturating_sub(1));
-            primary.cursor_row = primary.cursor_row.min(new_h.saturating_sub(1));
+        for r in 0..p_copy_h {
+            let src_start = r * primary.width;
+            let dst_start = r * new_w;
+            new_primary[dst_start..dst_start + p_copy_w]
+                .copy_from_slice(&primary.cells[src_start..src_start + p_copy_w]);
         }
+
+        primary.cells = new_primary;
+        primary.width = new_w;
+        primary.height = new_h;
+        primary.cursor_col = primary.cursor_col.min(new_w.saturating_sub(1));
+        primary.cursor_row = primary.cursor_row.min(new_h.saturating_sub(1));
     }
 }
