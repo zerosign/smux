@@ -1,6 +1,6 @@
 # Maintainer: zerosign
 pkgname=smux-git
-pkgver=0.1.0.r55.gec8c347
+pkgver=0.1.0.r79.gf301ca4
 pkgrel=1
 pkgdesc="High-performance single-threaded terminal multiplexer written in Rust with std::simd and rustix"
 arch=('x86_64')
@@ -26,16 +26,16 @@ pkgver() {
 
 build() {
   export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-nightly}"
-  export CARGO_TARGET_DIR="$srcdir/target"
+  export CARGO_TARGET_DIR="$startdir/target"
   cargo build --release --locked --manifest-path "$startdir/Cargo.toml"
 }
 
 check() {
   export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-nightly}"
-  export CARGO_TARGET_DIR="$srcdir/target"
+  export CARGO_TARGET_DIR="$startdir/target"
   cargo test --locked --manifest-path "$startdir/Cargo.toml"
 }
 
 package() {
-  install -Dm755 "$srcdir/target/release/smux" "$pkgdir/usr/bin/smux"
+  install -Dm755 "$startdir/target/release/smux" "$pkgdir/usr/bin/smux"
 }
