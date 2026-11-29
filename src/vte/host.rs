@@ -98,73 +98,65 @@ impl<'a> OscHandler<'a> {
             }
             8 => {
                 // OSC 8: Hyperlinks (\x1b]8;<params>;<uri>\x1b\)
-                if let Ok(s) = std::str::from_utf8(payload) {
-                    if let Some((_params, uri)) = s.split_once(';') {
-                        if uri.is_empty() {
-                            self.extras.active_hyperlink = None;
-                        } else if let Some(idx) = self.extras.hyperlinks.iter().position(|u| u == uri) {
-                            self.extras.active_hyperlink = Some(idx as u16);
-                        } else if self.extras.hyperlinks.len() < u16::MAX as usize {
-                            let idx = self.extras.hyperlinks.len() as u16;
-                            self.extras.hyperlinks.push(uri.to_string());
-                            self.extras.active_hyperlink = Some(idx);
-                        }
-                        self.sync_pen_flags();
-                    }
+                let Ok(s) = std::str::from_utf8(payload) else { return; };
+                let Some((_params, uri)) = s.split_once(';') else { return; };
+                if uri.is_empty() {
+                    self.extras.active_hyperlink = None;
+                } else if let Some(idx) = self.extras.hyperlinks.iter().position(|u| u == uri) {
+                    self.extras.active_hyperlink = Some(idx as u16);
+                } else if self.extras.hyperlinks.len() < u16::MAX as usize {
+                    let idx = self.extras.hyperlinks.len() as u16;
+                    self.extras.hyperlinks.push(uri.to_string());
+                    self.extras.active_hyperlink = Some(idx);
                 }
+                self.sync_pen_flags();
             }
             9 => {
                 // OSC 9;4;<state>[;<progress>] — ConEmu/WT Progress Bar
-                if let Ok(s) = std::str::from_utf8(payload) {
-                    let mut parts = s.split(';');
-                    if parts.next() == Some("4") {
-                        if let Some(state) = parts.next().and_then(|v| v.parse::<u8>().ok()) {
-                            let progress = parts.next().and_then(|v| v.parse::<u8>().ok()).unwrap_or(0).min(100);
-                            self.host.osc9_progress = if state == 0 { None } else { Some((state, progress)) };
-                        }
-                    }
+                let Ok(s) = std::str::from_utf8(payload) else { return; };
+                let mut parts = s.split(';');
+                if parts.next() != Some("4") {
+                    return;
                 }
+                let Some(state) = parts.next().and_then(|v| v.parse::<u8>().ok()) else { return; };
+                let progress = parts.next().and_then(|v| v.parse::<u8>().ok()).unwrap_or(0).min(100);
+                self.host.osc9_progress = if state == 0 { None } else { Some((state, progress)) };
             }
             133 => {
                 // OSC 133: Semantic Prompts (A, B, C, D[;code], L)
-                if let Ok(s) = std::str::from_utf8(payload) {
-                    let mut parts = s.split(';');
-                    if let Some(kind_str) = parts.next() {
-                        if let Some(&kind) = kind_str.as_bytes().first() {
-                            let exit_code = if kind == b'D' {
-                                parts.next().and_then(|c| c.parse::<i32>().ok())
-                            } else {
-                                None
-                            };
-                            if self.host.semantic_prompts.len() >= 256 {
-                                self.host.semantic_prompts.remove(0);
-                            }
-                            let abs_row = self.scrollback_head + self.cursor.row;
-                            self.host.semantic_prompts.push((abs_row, kind, exit_code));
-                        }
-                    }
+                let Ok(s) = std::str::from_utf8(payload) else { return; };
+                let mut parts = s.split(';');
+                let Some(kind_str) = parts.next() else { return; };
+                let Some(&kind) = kind_str.as_bytes().first() else { return; };
+                let exit_code = if kind == b'D' {
+                    parts.next().and_then(|c| c.parse::<i32>().ok())
+                } else {
+                    None
+                };
+                if self.host.semantic_prompts.len() >= 256 {
+                    self.host.semantic_prompts.remove(0);
                 }
+                let abs_row = self.scrollback_head + self.cursor.row;
+                self.host.semantic_prompts.push((abs_row, kind, exit_code));
             }
             777 => {
                 // OSC 777;notify;<title>;<message>
-                if let Ok(s) = std::str::from_utf8(payload) {
-                    let mut parts = s.splitn(3, ';');
-                    if parts.next() == Some("notify") {
-                        let title = parts.next().unwrap_or("").to_string();
-                        let msg = parts.next().unwrap_or("").to_string();
-                        self.host.push_event(HostEvent::Notification { title, msg });
-                    }
+                let Ok(s) = std::str::from_utf8(payload) else { return; };
+                let mut parts = s.splitn(3, ';');
+                if parts.next() != Some("notify") {
+                    return;
                 }
+                let title = parts.next().unwrap_or("").to_string();
+                let msg = parts.next().unwrap_or("").to_string();
+                self.host.push_event(HostEvent::Notification { title, msg });
             }
             52 => {
                 // OSC 52: Clipboard Manipulation (\x1b]52;c;<base64>\x1b\ or query \x1b]52;c;?\x1b\)
-                if let Ok(s) = std::str::from_utf8(payload) {
-                    if let Some((target, data)) = s.split_once(';') {
-                        if data == "?" {
-                            let response = format!("\x1b]52;{};\x1b\\", target);
-                            write_pty_response(self.pty_master_fd, response.as_bytes());
-                        }
-                    }
+                let Ok(s) = std::str::from_utf8(payload) else { return; };
+                let Some((target, data)) = s.split_once(';') else { return; };
+                if data == "?" {
+                    let response = format!("\x1b]52;{};\x1b\\", target);
+                    write_pty_response(self.pty_master_fd, response.as_bytes());
                 }
             }
             0 | 2 => {

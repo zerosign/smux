@@ -69,13 +69,13 @@ impl Pane {
     }
 
     #[inline(always)]
-    pub fn content_size(&self, _is_single_pane: bool) -> (u16, u16) {
-        (self.viewport.width.max(1), self.viewport.height.max(1))
-    }
-
-    #[inline(always)]
-    pub fn content_origin(&self, _is_single_pane: bool) -> (u16, u16) {
-        (self.viewport.x, self.viewport.y)
+    pub fn content_rect(&self) -> Rect {
+        Rect::new(
+            self.viewport.x,
+            self.viewport.y,
+            self.viewport.width.max(1),
+            self.viewport.height.max(1),
+        )
     }
 
     pub fn scroll_up(&mut self, lines: usize) {
@@ -240,14 +240,13 @@ impl Tab {
 
     pub fn apply_layout_and_notify_children(&mut self) {
         self.sync_viewports();
-        let is_single = self.panes.len() <= 1 || self.zoomed_pane.is_some();
         for pane in self.panes.values_mut() {
-            let (cw, ch) = pane.content_size(is_single);
-            pane.grid.resize(cw as usize, ch as usize);
-            pane.viewport.damage.mark_all(ch as usize);
+            let rect = pane.content_rect();
+            pane.grid.resize(rect.width as usize, rect.height as usize);
+            pane.viewport.damage.mark_all(rect.height as usize);
             let child_ws = rustix::termios::Winsize {
-                ws_row: ch,
-                ws_col: cw,
+                ws_row: rect.height,
+                ws_col: rect.width,
                 ws_xpixel: 0,
                 ws_ypixel: 0,
             };
@@ -1700,23 +1699,21 @@ impl Session {
             }
         }
 
-        let is_single = active_tab.panes.len() <= 1 || active_tab.zoomed_pane.is_some();
         let pane = match active_tab.panes.get_mut(&pane_id) {
             Some(p) => p,
             None => return,
         };
 
         // 3. Child application virtualization vs Buffer scrolling
-        let (pane_cx, pane_cy) = pane.content_origin(is_single);
-        let (pane_cw, pane_ch) = pane.content_size(is_single);
+        let pane_rect = pane.content_rect();
 
         if pane.grid.modes().mouse_reporting() {
             if let Some(sgr_seq) = virtualize_mouse_for_pane(
                 event,
-                pane_cx,
-                pane_cy,
-                pane_cw,
-                pane_ch,
+                pane_rect.x,
+                pane_rect.y,
+                pane_rect.width,
+                pane_rect.height,
             ) {
                 let _ = rustix::io::write(&pane.pty_master, sgr_seq.as_bytes());
             }
@@ -1742,46 +1739,30 @@ impl Session {
                 }
             }
             MouseEventKind::Press(MouseButton::Left) => {
-                let max_col = pane_cw.saturating_sub(1) as usize;
-                let max_row = pane_ch.saturating_sub(1) as usize;
-                let local_col = ((col.saturating_sub(pane_cx)).saturating_sub(1) as usize).min(max_col);
-                let local_row = ((row.saturating_sub(pane_cy)).saturating_sub(1) as usize).min(max_row);
+                let (local_col, local_row) = pane_rect.screen_1based_to_local(col, row);
                 let abs_line = pane.viewport_row_to_abs_line(local_row);
-                if pane.copy_mode.is_none() {
-                    pane.copy_mode = Some(CopyModeState::new(local_col, local_row));
-                }
-                if let Some(cm) = &mut pane.copy_mode {
-                    cm.cursor_col = local_col;
-                    cm.cursor_row = local_row;
-                    cm.selection_anchor = Some((local_col, abs_line));
-                }
+                let cm = pane.copy_mode.get_or_insert_with(|| CopyModeState::new(local_col, local_row));
+                cm.cursor_col = local_col;
+                cm.cursor_row = local_row;
+                cm.selection_anchor = Some((local_col, abs_line));
                 pane.viewport.damage.mark_all(pane.viewport.height as usize);
                 self.needs_render = true;
             }
             MouseEventKind::Drag(MouseButton::Left) => {
                 // Auto-scroll when dragging past top or bottom of pane
-                if row <= pane_cy + 1 {
+                if row <= pane_rect.y + 1 {
                     pane.scroll_up(1);
-                } else if row >= pane_cy + pane_ch {
-                    if pane.viewport.scroll_offset > 0 {
-                        pane.scroll_down(1);
-                    }
+                } else if row >= pane_rect.bottom() && pane.viewport.scroll_offset > 0 {
+                    pane.scroll_down(1);
                 }
 
-                let max_col = pane_cw.saturating_sub(1) as usize;
-                let max_row = pane_ch.saturating_sub(1) as usize;
-                let local_col = ((col.saturating_sub(pane_cx)).saturating_sub(1) as usize).min(max_col);
-                let local_row = ((row.saturating_sub(pane_cy)).saturating_sub(1) as usize).min(max_row);
+                let (local_col, local_row) = pane_rect.screen_1based_to_local(col, row);
                 let abs_line = pane.viewport_row_to_abs_line(local_row);
-                if pane.copy_mode.is_none() {
-                    pane.copy_mode = Some(CopyModeState::new(local_col, local_row));
-                }
-                if let Some(cm) = &mut pane.copy_mode {
-                    cm.cursor_col = local_col;
-                    cm.cursor_row = local_row;
-                    if cm.selection_anchor.is_none() {
-                        cm.selection_anchor = Some((local_col, abs_line));
-                    }
+                let cm = pane.copy_mode.get_or_insert_with(|| CopyModeState::new(local_col, local_row));
+                cm.cursor_col = local_col;
+                cm.cursor_row = local_row;
+                if cm.selection_anchor.is_none() {
+                    cm.selection_anchor = Some((local_col, abs_line));
                 }
                 pane.viewport.damage.mark_all(pane.viewport.height as usize);
                 self.needs_render = true;
@@ -1905,109 +1886,89 @@ impl Session {
         let is_single_pane = active_tab.panes.len() == 1 || active_tab.zoomed_pane.is_some();
         let zoomed_id = active_tab.zoomed_pane;
         let active_pane_id = active_tab.active_pane_id;
+        let screen_rect = Rect::new(0, 0, self.screen_cols, self.screen_rows);
+
+        #[inline(always)]
+        fn blit_pane_row(
+            compositor: &mut Compositor,
+            clipped: Rect,
+            row_offset: usize,
+            src_cells: &[TerminalCell],
+        ) {
+            let screen_r = clipped.y as usize + row_offset;
+            if screen_r >= clipped.bottom() as usize {
+                return;
+            }
+            let x0 = clipped.x as usize;
+            let avail = clipped.width as usize;
+            let n = src_cells.len().min(avail);
+            let front_row = compositor.front_row_mut(screen_r);
+            front_row[x0..x0 + n].copy_from_slice(&src_cells[..n]);
+            if n < avail {
+                front_row[x0 + n..x0 + avail].fill(TerminalCell::default());
+            }
+            compositor.damage.mark_row(screen_r);
+        }
 
         for (&pane_id, pane) in &mut active_tab.panes {
-            if let Some(z_id) = zoomed_id {
-                if pane_id != z_id {
-                    continue;
-                }
+            if zoomed_id.is_some_and(|z| z != pane_id) {
+                continue;
             }
-            let (inner_x, inner_y) = pane.content_origin(is_single_pane);
-            let (inner_w, inner_h) = pane.content_size(is_single_pane);
+            let pane_rect = pane.content_rect();
+            let clipped = pane_rect.clip(screen_rect);
+            if clipped.width == 0 || clipped.height == 0 {
+                pane.viewport.damage.clear();
+                continue;
+            }
+            let inner_h = clipped.height as usize;
 
-            let inner_x = inner_x as usize;
-            let inner_y = inner_y as usize;
-            let inner_w = inner_w as usize;
-            let inner_h = inner_h as usize;
-
-            let scroll_offset = pane.viewport.scroll_offset;
-
-            if scroll_offset == 0 {
+            if pane.viewport.scroll_offset == 0 {
                 // Live Screen from PaneGrid - INCREMENTAL DAMAGE BLIT
+                let max_rows = inner_h.min(pane.grid.height());
                 for r in pane.viewport.damage.iter_rows() {
-                    if r >= inner_h.min(pane.grid.height()) {
-                        continue;
+                    if r < max_rows {
+                        blit_pane_row(&mut self.compositor, clipped, r, pane.grid.row_cells(r));
                     }
-                    let screen_r = inner_y + r;
-                    if screen_r >= self.screen_rows as usize {
-                        continue;
-                    }
-                    let row = pane.grid.row_cells(r);
-                    let copy_len = row.len().min(inner_w);
-                    let src_cells = &row[..copy_len];
-                    let front_row = self.compositor.front_row_mut(screen_r);
-                    let dst_end = (inner_x + inner_w).min(self.screen_cols as usize);
-                    if inner_x < dst_end {
-                        let avail = dst_end - inner_x;
-                        let n = copy_len.min(avail);
-                        front_row[inner_x..inner_x + n].copy_from_slice(&src_cells[..n]);
-                        if n < avail {
-                            front_row[inner_x + n..dst_end].fill(TerminalCell::default());
-                        }
-                    }
-                    self.compositor.damage.mark_row(screen_r);
                 }
-                pane.viewport.damage.clear();
             } else {
-                let head = pane.buffer.head();
-                let total_lines = head + pane.grid.height();
-                let start_line = total_lines.saturating_sub(inner_h + scroll_offset);
+                let total_lines = pane.buffer.head() + pane.grid.height();
+                let start_line = total_lines.saturating_sub(inner_h + pane.viewport.scroll_offset);
                 for r in 0..inner_h {
-                    let screen_r = inner_y + r;
-                    if screen_r >= self.screen_rows as usize {
-                        break;
-                    }
-                    let line_idx = start_line + r;
-                    let line_cells = pane.get_abs_line_cells(line_idx);
-                    let front_row = self.compositor.front_row_mut(screen_r);
-                    let copy_len = line_cells.len().min(inner_w);
-                    let dst_end = (inner_x + inner_w).min(self.screen_cols as usize);
-                    if inner_x < dst_end {
-                        let avail = dst_end - inner_x;
-                        let n = copy_len.min(avail);
-                        front_row[inner_x..inner_x + n].copy_from_slice(&line_cells[..n]);
-                        if n < avail {
-                            front_row[inner_x + n..dst_end].fill(TerminalCell::default());
-                        }
-                    }
-                    self.compositor.damage.mark_row(screen_r);
+                    let line_cells = pane.get_abs_line_cells(start_line + r);
+                    blit_pane_row(&mut self.compositor, clipped, r, line_cells);
                 }
-                pane.viewport.damage.clear();
             }
+            pane.viewport.damage.clear();
 
             // Apply visual selection highlight if copy mode has an active selection
-            if let Some(ref cm) = pane.copy_mode {
-                if let Some(anchor) = cm.selection_anchor {
-                    let cur_abs_line = pane.viewport_row_to_abs_line(cm.cursor_row);
-                    let target = (cm.cursor_col, cur_abs_line);
-                    let (p1, p2) = if anchor.1 < target.1 || (anchor.1 == target.1 && anchor.0 <= target.0) {
-                        (anchor, target)
-                    } else {
-                        (target, anchor)
-                    };
-                    for r in 0..inner_h {
-                        let r_abs_line = pane.viewport_row_to_abs_line(r);
-                        if r_abs_line < p1.1 || r_abs_line > p2.1 {
-                            continue;
-                        }
-                        let screen_r = inner_y + r;
-                        if screen_r >= self.screen_rows as usize {
-                            break;
-                        }
-                        let c_start = if r_abs_line == p1.1 { p1.0 } else { 0 };
-                        let c_end = if r_abs_line == p2.1 { (p2.0 + 1).min(inner_w) } else { inner_w };
-                        if c_start >= c_end || c_start >= inner_w {
-                            continue;
-                        }
-                        let front_row = self.compositor.front_row_mut(screen_r);
-                        for sc in (inner_x + c_start)..(inner_x + c_end).min(self.screen_cols as usize) {
-                            front_row[sc].attr |= 4; // reverse video
-                            front_row[sc].bg_color = self.theme.selection_bg;
-                            front_row[sc].fg_color = self.theme.selection_fg;
-                        }
-                        self.compositor.damage.mark_row(screen_r);
-                    }
+            let Some(ref cm) = pane.copy_mode else { continue; };
+            let Some(anchor) = cm.selection_anchor else { continue; };
+            let target = (cm.cursor_col, pane.viewport_row_to_abs_line(cm.cursor_row));
+            let (p1, p2) = if anchor.1 < target.1 || (anchor.1 == target.1 && anchor.0 <= target.0) {
+                (anchor, target)
+            } else {
+                (target, anchor)
+            };
+            let x0 = clipped.x as usize;
+            let w = clipped.width as usize;
+            for r in 0..inner_h {
+                let r_abs_line = pane.viewport_row_to_abs_line(r);
+                if r_abs_line < p1.1 || r_abs_line > p2.1 {
+                    continue;
                 }
+                let c_start = if r_abs_line == p1.1 { p1.0 } else { 0 };
+                let c_end = if r_abs_line == p2.1 { (p2.0 + 1).min(w) } else { w };
+                if c_start >= c_end || c_start >= w {
+                    continue;
+                }
+                let screen_r = clipped.y as usize + r;
+                let front_row = self.compositor.front_row_mut(screen_r);
+                for cell in &mut front_row[x0 + c_start..x0 + c_end] {
+                    cell.attr |= 4; // reverse video
+                    cell.bg_color = self.theme.selection_bg;
+                    cell.fg_color = self.theme.selection_fg;
+                }
+                self.compositor.damage.mark_row(screen_r);
             }
         }
 
@@ -2022,7 +1983,6 @@ impl Session {
 
         // 3. Differential scan and escape sequence emission
         let active_tab = &self.tabs[self.active_tab_idx];
-        let is_single_pane = active_tab.panes.len() == 1 || active_tab.zoomed_pane.is_some();
         let has_extras = active_tab.panes.values().any(|p| p.grid.has_extras());
 
         let mut screen_ul: HashMap<(usize, usize), u32> = HashMap::new();
@@ -2034,21 +1994,15 @@ impl Session {
 
         if has_extras {
             for (&pane_id, pane) in &active_tab.panes {
-                if let Some(z_id) = active_tab.zoomed_pane {
-                    if pane_id != z_id {
-                        continue;
-                    }
-                }
-                if pane.viewport.scroll_offset != 0 {
+                if zoomed_id.is_some_and(|z| z != pane_id) || pane.viewport.scroll_offset != 0 {
                     continue;
                 }
-                let (ix, iy) = pane.content_origin(is_single_pane);
-                let (iw, ih) = pane.content_size(is_single_pane);
+                let rect = pane.content_rect();
                 pane.grid.collect_visible_extras(
-                    ix as usize,
-                    iy as usize,
-                    iw as usize,
-                    ih as usize,
+                    rect.x as usize,
+                    rect.y as usize,
+                    rect.width as usize,
+                    rect.height as usize,
                     &mut screen_ul,
                     &mut screen_links,
                 );
@@ -2085,25 +2039,15 @@ impl Session {
         } else {
             let active_tab = &self.tabs[self.active_tab_idx];
             if let Some(pane) = active_tab.panes.get(&active_tab.active_pane_id) {
-                let (base_x, base_y) = pane.content_origin(is_single_pane);
-                let (cw, ch) = pane.content_size(is_single_pane);
-                let max_c = cw.saturating_sub(1);
-                let max_r = ch.saturating_sub(1);
-
+                let rect = pane.content_rect();
                 if pane.viewport.scroll_offset > 0 {
-                    let cc = pane.copy_mode.as_ref().map_or(0, |c| c.cursor_col as u16);
-                    let cr = pane.copy_mode.as_ref().map_or(0, |c| c.cursor_row as u16);
-                    (
-                        (base_x + cc.min(max_c)).min(self.screen_cols.saturating_sub(1)),
-                        (base_y + cr.min(max_r)).min(self.screen_rows.saturating_sub(1)),
-                        CursorStyle { shape: CursorShape::Block, deccsusr_blink: false, mode12_blink: false, visible: true },
-                    )
+                    let cc = pane.copy_mode.as_ref().map_or(0, |c| c.cursor_col);
+                    let cr = pane.copy_mode.as_ref().map_or(0, |c| c.cursor_row);
+                    let (cx, cy) = rect.clamp_local(cc, cr, screen_rect);
+                    (cx, cy, CursorStyle { shape: CursorShape::Block, deccsusr_blink: false, mode12_blink: false, visible: true })
                 } else {
-                    (
-                        (base_x + (pane.grid.cursor_col() as u16).min(max_c)).min(self.screen_cols.saturating_sub(1)),
-                        (base_y + (pane.grid.cursor_row() as u16).min(max_r)).min(self.screen_rows.saturating_sub(1)),
-                        pane.grid.cursor_style(),
-                    )
+                    let (cx, cy) = rect.clamp_local(pane.grid.cursor_col(), pane.grid.cursor_row(), screen_rect);
+                    (cx, cy, pane.grid.cursor_style())
                 }
             } else {
                 (0, 0, CursorStyle::DEFAULT)
@@ -2119,10 +2063,7 @@ impl Session {
                 let seq = format!("\x1b]9;4;{};{}\x07", state, progress);
                 self.frame_buffer.write_str(&seq);
             }
-            let (base_x, base_y) = pane.content_origin(is_single_pane);
-            let (cw, ch) = pane.content_size(is_single_pane);
-            let sx = base_x + (pane.grid.cursor_col() as u16).min(cw.saturating_sub(1));
-            let sy = base_y + (pane.grid.cursor_row() as u16).min(ch.saturating_sub(1));
+            let (sx, sy) = pane.content_rect().clamp_local(pane.grid.cursor_col(), pane.grid.cursor_row(), screen_rect);
             for event in pane.grid.host_mut().drain_events() {
                 match event {
                     HostEvent::Notification { title, msg } => {
@@ -3019,10 +2960,10 @@ mod tests {
         {
             let active_tab = &session.tabs[session.active_tab_idx];
             let pane1 = active_tab.panes.get(&pane1_id).unwrap();
-            let (cw, ch) = pane1.content_size(true);
-            assert_eq!(cw, 120);
-            assert_eq!(ch, 39);
-            assert_eq!(pane1.content_origin(true), (0, 0));
+            let rect = pane1.content_rect();
+            assert_eq!(rect.width, 120);
+            assert_eq!(rect.height, 39);
+            assert_eq!((rect.x, rect.y), (0, 0));
         }
 
         // Split vertically with second pane (tmux style: side-by-side with single divider)
@@ -3037,22 +2978,22 @@ mod tests {
             let pane2 = active_tab.panes.get(&pane2_id).unwrap();
 
             // Tmux style: panes fill their entire viewport edge-to-edge without box insets
-            let (cw1, ch1) = pane1.content_size(false);
-            let (cw2, ch2) = pane2.content_size(false);
+            let rect1 = pane1.content_rect();
+            let rect2 = pane2.content_rect();
 
-            assert_eq!(cw1, pane1.viewport.width);
-            assert_eq!(ch1, pane1.viewport.height);
-            assert_eq!(pane1.grid.width(), cw1 as usize);
-            assert_eq!(pane1.grid.height(), ch1 as usize);
+            assert_eq!(rect1.width, pane1.viewport.width);
+            assert_eq!(rect1.height, pane1.viewport.height);
+            assert_eq!(pane1.grid.width(), rect1.width as usize);
+            assert_eq!(pane1.grid.height(), rect1.height as usize);
 
-            assert_eq!(cw2, pane2.viewport.width);
-            assert_eq!(ch2, pane2.viewport.height);
-            assert_eq!(pane2.grid.width(), cw2 as usize);
-            assert_eq!(pane2.grid.height(), ch2 as usize);
+            assert_eq!(rect2.width, pane2.viewport.width);
+            assert_eq!(rect2.height, pane2.viewport.height);
+            assert_eq!(pane2.grid.width(), rect2.width as usize);
+            assert_eq!(pane2.grid.height(), rect2.height as usize);
 
             // Origins are exactly at viewport origin without 1-cell box margin insets
-            assert_eq!(pane1.content_origin(false), (pane1.viewport.x, pane1.viewport.y));
-            assert_eq!(pane2.content_origin(false), (pane2.viewport.x, pane2.viewport.y));
+            assert_eq!((rect1.x, rect1.y), (pane1.viewport.x, pane1.viewport.y));
+            assert_eq!((rect2.x, rect2.y), (pane2.viewport.x, pane2.viewport.y));
 
             // Sum of widths plus single divider column must equal original 120
             assert_eq!(pane1.viewport.width + 1 + pane2.viewport.width, 120);

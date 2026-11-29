@@ -13,6 +13,71 @@ impl Rect {
     pub const fn new(x: u16, y: u16, width: u16, height: u16) -> Self {
         Self { x, y, width, height }
     }
+
+    #[inline(always)]
+    pub const fn right(self) -> u16 {
+        self.x.saturating_add(self.width)
+    }
+
+    #[inline(always)]
+    pub const fn bottom(self) -> u16 {
+        self.y.saturating_add(self.height)
+    }
+
+    /// Clips `self` to stay within `bounds`.
+    #[inline(always)]
+    pub fn clip(self, bounds: Rect) -> Rect {
+        let x = self.x.max(bounds.x);
+        let y = self.y.max(bounds.y);
+        let r = self.right().min(bounds.right());
+        let b = self.bottom().min(bounds.bottom());
+        Rect::new(x, y, r.saturating_sub(x), b.saturating_sub(y))
+    }
+
+    /// Translates pane-local `(col, row)` into screen coordinates, clamped to both `self` and `bounds`.
+    #[inline(always)]
+    pub fn clamp_local(self, col: usize, row: usize, bounds: Rect) -> (u16, u16) {
+        let max_c = self.width.saturating_sub(1);
+        let max_r = self.height.saturating_sub(1);
+        let sx = (self.x + (col as u16).min(max_c)).min(bounds.right().saturating_sub(1));
+        let sy = (self.y + (row as u16).min(max_r)).min(bounds.bottom().saturating_sub(1));
+        (sx, sy)
+    }
+
+    /// Converts 1-based terminal mouse coordinates into clamped 0-based pane-local `(col, row)`.
+    #[inline(always)]
+    pub fn screen_1based_to_local(self, col: u16, row: u16) -> (usize, usize) {
+        let max_col = self.width.saturating_sub(1) as usize;
+        let max_row = self.height.saturating_sub(1) as usize;
+        let local_col = ((col.saturating_sub(self.x)).saturating_sub(1) as usize).min(max_col);
+        let local_row = ((row.saturating_sub(self.y)).saturating_sub(1) as usize).min(max_row);
+        (local_col, local_row)
+    }
+
+    /// Splits `self` along `axis` with a 1-cell divider between the two halves.
+    #[inline(always)]
+    pub fn split_with_divider(self, axis: SplitAxis, ratio: f32) -> (Rect, Rect) {
+        match axis {
+            SplitAxis::Horizontal => {
+                let available = self.height.saturating_sub(1);
+                let h1 = ((available as f32) * ratio).round().max(1.0) as u16;
+                let h2 = available.saturating_sub(h1);
+                (
+                    Rect::new(self.x, self.y, self.width, h1),
+                    Rect::new(self.x, self.y + h1 + 1, self.width, h2),
+                )
+            }
+            SplitAxis::Vertical => {
+                let available = self.width.saturating_sub(1);
+                let w1 = ((available as f32) * ratio).round().max(1.0) as u16;
+                let w2 = available.saturating_sub(w1);
+                (
+                    Rect::new(self.x, self.y, w1, self.height),
+                    Rect::new(self.x + w1 + 1, self.y, w2, self.height),
+                )
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -171,32 +236,14 @@ impl BspArena {
         };
 
         // Split rect
-        let (rect1, rect2) = match axis {
-            SplitAxis::Horizontal => {
-                let available = old_rect.height.saturating_sub(1);
-                if available < 2 {
-                    return Err(BspError::PaneTooSmall { axis, available });
-                }
-                let h1 = ((available as f32) * ratio).round().max(1.0) as u16;
-                let h2 = available.saturating_sub(h1);
-                (
-                    Rect::new(old_rect.x, old_rect.y, old_rect.width, h1),
-                    Rect::new(old_rect.x, old_rect.y + h1 + 1, old_rect.width, h2),
-                )
-            }
-            SplitAxis::Vertical => {
-                let available = old_rect.width.saturating_sub(1);
-                if available < 2 {
-                    return Err(BspError::PaneTooSmall { axis, available });
-                }
-                let w1 = ((available as f32) * ratio).round().max(1.0) as u16;
-                let w2 = available.saturating_sub(w1);
-                (
-                    Rect::new(old_rect.x, old_rect.y, w1, old_rect.height),
-                    Rect::new(old_rect.x + w1 + 1, old_rect.y, w2, old_rect.height),
-                )
-            }
+        let available = match axis {
+            SplitAxis::Horizontal => old_rect.height.saturating_sub(1),
+            SplitAxis::Vertical => old_rect.width.saturating_sub(1),
         };
+        if available < 2 {
+            return Err(BspError::PaneTooSmall { axis, available });
+        }
+        let (rect1, rect2) = old_rect.split_with_divider(axis, ratio);
 
         let left_idx = self.alloc_node(BspNode::Leaf {
             pane_id: target_pane_id,
@@ -512,26 +559,7 @@ impl BspArena {
                 };
             }
             BspNode::Split { axis, ratio, parent, left, right, .. } => {
-                let (rect1, rect2) = match axis {
-                    SplitAxis::Horizontal => {
-                        let available = bounds.height.saturating_sub(1);
-                        let h1 = ((available as f32) * ratio).round().max(1.0) as u16;
-                        let h2 = available.saturating_sub(h1);
-                        (
-                            Rect::new(bounds.x, bounds.y, bounds.width, h1),
-                            Rect::new(bounds.x, bounds.y + h1 + 1, bounds.width, h2),
-                        )
-                    }
-                    SplitAxis::Vertical => {
-                        let available = bounds.width.saturating_sub(1);
-                        let w1 = ((available as f32) * ratio).round().max(1.0) as u16;
-                        let w2 = available.saturating_sub(w1);
-                        (
-                            Rect::new(bounds.x, bounds.y, w1, bounds.height),
-                            Rect::new(bounds.x + w1 + 1, bounds.y, w2, bounds.height),
-                        )
-                    }
-                };
+                let (rect1, rect2) = bounds.split_with_divider(axis, ratio);
                 self.nodes[node_idx] = BspNode::Split {
                     axis,
                     ratio,

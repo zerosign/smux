@@ -84,23 +84,28 @@ impl PaneGrid {
         screen_links: &mut std::collections::HashMap<(usize, usize), &'a str>,
     ) {
         for (&(phys_r, c), &ul) in &self.extras.ul_colors {
-            if c < inner_w {
-                if let Some(vis_r) = self.screen.row_map.iter().position(|&pr| pr == phys_r) {
-                    if vis_r < inner_h {
-                        screen_ul.insert((inner_y + vis_r, inner_x + c), ul);
-                    }
-                }
+            if c >= inner_w {
+                continue;
+            }
+            let Some(vis_r) = self.screen.row_map.iter().position(|&pr| pr == phys_r) else {
+                continue;
+            };
+            if vis_r < inner_h {
+                screen_ul.insert((inner_y + vis_r, inner_x + c), ul);
             }
         }
         for (&(phys_r, c), &link_id) in &self.extras.hyperlink_cells {
-            if c < inner_w {
-                if let Some(vis_r) = self.screen.row_map.iter().position(|&pr| pr == phys_r) {
-                    if vis_r < inner_h {
-                        if let Some(url) = self.extras.hyperlinks.get(link_id as usize) {
-                            screen_links.insert((inner_y + vis_r, inner_x + c), url.as_str());
-                        }
-                    }
-                }
+            if c >= inner_w {
+                continue;
+            }
+            let Some(vis_r) = self.screen.row_map.iter().position(|&pr| pr == phys_r) else {
+                continue;
+            };
+            if vis_r >= inner_h {
+                continue;
+            }
+            if let Some(url) = self.extras.hyperlinks.get(link_id as usize) {
+                screen_links.insert((inner_y + vis_r, inner_x + c), url.as_str());
             }
         }
     }

@@ -114,6 +114,50 @@ impl<'a> ModeHandler<'a> {
         self.viewport.damage.mark_all(self.screen.height);
     }
 
+    fn enter_alt_screen(&mut self, clear_if_already_active: bool) {
+        if !self.modes.alternate_screen {
+            self.screen.normalize_rows();
+            self.alt.saved_primary = Some(SavedPrimaryGrid {
+                cells: self.screen.cells.clone(),
+                width: self.screen.width,
+                height: self.screen.height,
+                cursor_col: self.cursor.col,
+                cursor_row: self.cursor.row,
+            });
+            self.modes.alternate_screen = true;
+            self.clear_active_screen();
+        } else if clear_if_already_active {
+            self.clear_active_screen();
+        }
+    }
+
+    fn exit_alt_screen(&mut self) {
+        if !self.modes.alternate_screen {
+            return;
+        }
+        if let Some(primary) = self.alt.saved_primary.take() {
+            let target_w = self.screen.width;
+            let target_h = self.screen.height;
+            self.screen.cells.fill(TerminalCell::default());
+            let copy_w = primary.width.min(target_w);
+            let copy_h = primary.height.min(target_h);
+            for r in 0..copy_h {
+                let src_start = r * primary.width;
+                let dst_start = r * target_w;
+                self.screen.cells[dst_start..dst_start + copy_w]
+                    .copy_from_slice(&primary.cells[src_start..src_start + copy_w]);
+            }
+            self.cursor.col = primary.cursor_col.min(target_w.saturating_sub(1));
+            self.cursor.row = primary.cursor_row.min(target_h.saturating_sub(1));
+            self.viewport.cursor_col = self.cursor.col as u16;
+            self.viewport.cursor_row = self.cursor.row as u16;
+        }
+        self.screen.reset_row_map();
+        self.modes.alternate_screen = false;
+        self.screen.clear_all_wide();
+        self.viewport.damage.mark_all(self.screen.height);
+    }
+
     pub(super) fn set_dec_mode(&mut self, mode: u16, enable: bool) {
         match mode {
             1 => self.modes.cursor_key_mode = enable,
@@ -139,42 +183,9 @@ impl<'a> ModeHandler<'a> {
             }
             1049 | 1047 | 47 => {
                 if enable {
-                    if !self.modes.alternate_screen {
-                        self.screen.normalize_rows();
-                        self.alt.saved_primary = Some(SavedPrimaryGrid {
-                            cells: self.screen.cells.clone(),
-                            width: self.screen.width,
-                            height: self.screen.height,
-                            cursor_col: self.cursor.col,
-                            cursor_row: self.cursor.row,
-                        });
-                        self.modes.alternate_screen = true;
-                        self.clear_active_screen();
-                    } else if mode == 1049 {
-                        self.clear_active_screen();
-                    }
-                } else if self.modes.alternate_screen {
-                    if let Some(primary) = self.alt.saved_primary.take() {
-                        let target_w = self.screen.width;
-                        let target_h = self.screen.height;
-                        self.screen.cells.fill(TerminalCell::default());
-                        let copy_w = primary.width.min(target_w);
-                        let copy_h = primary.height.min(target_h);
-                        for r in 0..copy_h {
-                            let src_start = r * primary.width;
-                            let dst_start = r * target_w;
-                            self.screen.cells[dst_start..dst_start + copy_w]
-                                .copy_from_slice(&primary.cells[src_start..src_start + copy_w]);
-                        }
-                        self.cursor.col = primary.cursor_col.min(target_w.saturating_sub(1));
-                        self.cursor.row = primary.cursor_row.min(target_h.saturating_sub(1));
-                        self.viewport.cursor_col = self.cursor.col as u16;
-                        self.viewport.cursor_row = self.cursor.row as u16;
-                    }
-                    self.screen.reset_row_map();
-                    self.modes.alternate_screen = false;
-                    self.screen.clear_all_wide();
-                    self.viewport.damage.mark_all(self.screen.height);
+                    self.enter_alt_screen(mode == 1049);
+                } else {
+                    self.exit_alt_screen();
                 }
             }
             _ => {}
