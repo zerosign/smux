@@ -166,24 +166,22 @@ impl<'a> FrameScope<'a> {
 
     pub fn finish(
         mut self,
-        target_cursor_col: u16,
-        target_cursor_row: u16,
+        target_pos: crate::bsp::Pos,
         target_style: CursorStyle,
     ) {
-        self.finish_internal(target_cursor_col, target_cursor_row, target_style);
+        self.finish_internal(target_pos, target_style);
     }
 
     fn finish_internal(
         &mut self,
-        target_cursor_col: u16,
-        target_cursor_row: u16,
+        target_pos: crate::bsp::Pos,
         target_style: CursorStyle,
     ) {
         if self.finished {
             return;
         }
 
-        self.cursor.move_to(target_cursor_col, target_cursor_row, self.buf);
+        self.cursor.move_to(target_pos, self.buf);
         self.cursor.sync_style(target_style, self.buf);
         if self.sync_started {
             self.buf.write_str("\x1b[?2026l"); // End Mode 2026 Synchronous Update
@@ -195,7 +193,7 @@ impl<'a> FrameScope<'a> {
 
 impl<'a> Drop for FrameScope<'a> {
     fn drop(&mut self) {
-        self.finish_internal(0, 0, CursorStyle::DEFAULT);
+        self.finish_internal(crate::bsp::Pos::ZERO, CursorStyle::DEFAULT);
     }
 }
 

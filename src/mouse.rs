@@ -1,3 +1,5 @@
+use crate::bsp::Rect;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MouseButton {
     Left,
@@ -7,6 +9,21 @@ pub enum MouseButton {
     WheelUp,
     WheelDown,
     Other(u16),
+}
+
+impl MouseButton {
+    #[inline(always)]
+    pub const fn sgr_code(self) -> u16 {
+        match self {
+            Self::Left => 0,
+            Self::Middle => 1,
+            Self::Right => 2,
+            Self::Release => 3,
+            Self::WheelUp => 64,
+            Self::WheelDown => 65,
+            Self::Other(c) => c,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,52 +111,18 @@ fn parse_next_u16(buf: &[u8], cursor: &mut usize) -> Option<u16> {
     }
 }
 
-pub fn virtualize_mouse_for_pane(
-    event: &MouseEvent,
-    pane_x: u16,
-    pane_y: u16,
-    pane_w: u16,
-    pane_h: u16,
-) -> Option<String> {
-    if event.col > pane_x
-        && event.col <= pane_x + pane_w
-        && event.row > pane_y
-        && event.row <= pane_y + pane_h
-    {
-        let child_x = event.col - pane_x;
-        let child_y = event.row - pane_y;
-        let trailer = match event.kind {
-            MouseEventKind::Release(_) => 'm',
-            _ => 'M',
-        };
-        let btn_code = match event.kind {
-            MouseEventKind::Press(b) | MouseEventKind::Release(b) => match b {
-                MouseButton::Left => 0,
-                MouseButton::Middle => 1,
-                MouseButton::Right => 2,
-                MouseButton::Release => 3,
-                MouseButton::WheelUp => 64,
-                MouseButton::WheelDown => 65,
-                MouseButton::Other(c) => c,
-            },
-            MouseEventKind::Drag(b) => {
-                let base = match b {
-                    MouseButton::Left => 0,
-                    MouseButton::Middle => 1,
-                    MouseButton::Right => 2,
-                    MouseButton::Release => 3,
-                    MouseButton::WheelUp => 64,
-                    MouseButton::WheelDown => 65,
-                    MouseButton::Other(c) => c,
-                };
-                base + 32
-            }
-            MouseEventKind::Move => 35,
-        };
-        Some(format!("\x1b[<{};{};{}{}", btn_code, child_x, child_y, trailer))
-    } else {
-        None
-    }
+pub fn virtualize_mouse_for_pane(event: &MouseEvent, pane_rect: Rect) -> Option<String> {
+    let local = pane_rect.to_1based_local(event.col, event.row)?;
+    let trailer = match event.kind {
+        MouseEventKind::Release(_) => 'm',
+        _ => 'M',
+    };
+    let btn_code = match event.kind {
+        MouseEventKind::Press(b) | MouseEventKind::Release(b) => b.sgr_code(),
+        MouseEventKind::Drag(b) => b.sgr_code() + 32,
+        MouseEventKind::Move => 35,
+    };
+    Some(format!("\x1b[<{};{};{}{}", btn_code, local.col, local.row, trailer))
 }
 
 #[cfg(test)]
@@ -155,21 +138,21 @@ mod tests {
         assert_eq!(evt.row, 10);
         assert_eq!(evt.kind, MouseEventKind::Press(MouseButton::Left));
 
-        let virt = virtualize_mouse_for_pane(&evt, 10, 5, 40, 20).unwrap();
+        let virt = virtualize_mouse_for_pane(&evt, Rect::new(10, 5, 40, 20)).unwrap();
         assert_eq!(virt, "\x1b[<0;10;5M");
 
         // Test WheelUp virtualization
         let wheel_input = b"\x1b[<64;20;10M";
         let (wheel_evt, _) = parse_sgr_mouse(wheel_input).unwrap();
         assert_eq!(wheel_evt.kind, MouseEventKind::Press(MouseButton::WheelUp));
-        let wheel_virt = virtualize_mouse_for_pane(&wheel_evt, 10, 5, 40, 20).unwrap();
+        let wheel_virt = virtualize_mouse_for_pane(&wheel_evt, Rect::new(10, 5, 40, 20)).unwrap();
         assert_eq!(wheel_virt, "\x1b[<64;10;5M");
 
         // Test WheelDown virtualization
         let wheel_down_input = b"\x1b[<65;20;10M";
         let (wheel_down_evt, _) = parse_sgr_mouse(wheel_down_input).unwrap();
         assert_eq!(wheel_down_evt.kind, MouseEventKind::Press(MouseButton::WheelDown));
-        let wheel_down_virt = virtualize_mouse_for_pane(&wheel_down_evt, 10, 5, 40, 20).unwrap();
+        let wheel_down_virt = virtualize_mouse_for_pane(&wheel_down_evt, Rect::new(10, 5, 40, 20)).unwrap();
         assert_eq!(wheel_down_virt, "\x1b[<65;10;5M");
     }
 }

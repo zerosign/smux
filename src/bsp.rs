@@ -1,6 +1,21 @@
 pub type NodeId = usize;
 pub const NULL_NODE: NodeId = usize::MAX;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Pos {
+    pub col: u16,
+    pub row: u16,
+}
+
+impl Pos {
+    pub const ZERO: Self = Self { col: 0, row: 0 };
+
+    #[inline(always)]
+    pub const fn new(col: u16, row: u16) -> Self {
+        Self { col, row }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rect {
     pub x: u16,
@@ -36,12 +51,12 @@ impl Rect {
 
     /// Translates pane-local `(col, row)` into screen coordinates, clamped to both `self` and `bounds`.
     #[inline(always)]
-    pub fn clamp_local(self, col: usize, row: usize, bounds: Rect) -> (u16, u16) {
+    pub fn clamp_local(self, col: usize, row: usize, bounds: Rect) -> Pos {
         let max_c = self.width.saturating_sub(1);
         let max_r = self.height.saturating_sub(1);
         let sx = (self.x + (col as u16).min(max_c)).min(bounds.right().saturating_sub(1));
         let sy = (self.y + (row as u16).min(max_r)).min(bounds.bottom().saturating_sub(1));
-        (sx, sy)
+        Pos::new(sx, sy)
     }
 
     /// Converts 1-based terminal mouse coordinates into clamped 0-based pane-local `(col, row)`.
@@ -52,6 +67,16 @@ impl Rect {
         let local_col = ((col.saturating_sub(self.x)).saturating_sub(1) as usize).min(max_col);
         let local_row = ((row.saturating_sub(self.y)).saturating_sub(1) as usize).min(max_row);
         (local_col, local_row)
+    }
+
+    /// If 1-based terminal `(col, row)` falls inside `self`, returns 1-based pane-local `Pos`.
+    #[inline(always)]
+    pub const fn to_1based_local(self, col: u16, row: u16) -> Option<Pos> {
+        if col > self.x && col <= self.right() && row > self.y && row <= self.bottom() {
+            Some(Pos::new(col - self.x, row - self.y))
+        } else {
+            None
+        }
     }
 
     /// Splits `self` along `axis` with a 1-cell divider between the two halves.

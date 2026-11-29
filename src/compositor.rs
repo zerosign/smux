@@ -1,4 +1,4 @@
-use crate::bsp::{BspArena, BspNode, NodeId, NULL_NODE, SplitAxis};
+use crate::bsp::{BspArena, BspNode, NodeId, NULL_NODE, Rect, SplitAxis};
 use crate::cell::TerminalCell;
 use crate::damage::DamageTracker;
 
@@ -28,6 +28,20 @@ impl Viewport {
             cursor_row: 0,
             damage,
         }
+    }
+
+    #[inline(always)]
+    pub fn rect(&self) -> Rect {
+        Rect::new(self.x, self.y, self.width.max(1), self.height.max(1))
+    }
+
+    #[inline(always)]
+    pub fn set_rect(&mut self, rect: Rect) {
+        self.x = rect.x;
+        self.y = rect.y;
+        self.width = rect.width;
+        self.height = rect.height;
+        self.damage.mark_all(rect.height as usize);
     }
 }
 

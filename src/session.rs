@@ -6,7 +6,7 @@ use rustix::process::{kill_process_group, waitpid, Pid, Signal, WaitOptions};
 use calloop::generic::Generic;
 use calloop::{Interest, LoopHandle, Mode, PostAction, RegistrationToken};
 
-use crate::bsp::{BspArena, Rect, ResizeDirection, SplitAxis};
+use crate::bsp::{BspArena, Pos, Rect, ResizeDirection, SplitAxis};
 use crate::cell::TerminalCell;
 use crate::choose_tree::{get_pane_process_name, ChooseTreeEntry, ChooseTreeState, ChooseTreeTarget};
 use crate::compositor::{Compositor, Viewport};
@@ -78,12 +78,7 @@ impl Pane {
 
     #[inline(always)]
     pub fn content_rect(&self) -> Rect {
-        Rect::new(
-            self.viewport.x,
-            self.viewport.y,
-            self.viewport.width.max(1),
-            self.viewport.height.max(1),
-        )
+        self.viewport.rect()
     }
 
     pub fn scroll_up(&mut self, lines: usize) {
@@ -237,11 +232,7 @@ impl Tab {
     pub fn sync_viewports(&mut self) {
         for (pane_id, rect) in self.bsp_arena.collect_leaf_rects() {
             if let Some(pane) = self.panes.get_mut(&pane_id) {
-                pane.viewport.x = rect.x;
-                pane.viewport.y = rect.y;
-                pane.viewport.width = rect.width;
-                pane.viewport.height = rect.height;
-                pane.viewport.damage.mark_all(rect.height as usize);
+                pane.viewport.set_rect(rect);
             }
         }
     }
@@ -402,6 +393,17 @@ impl Session {
             tab_bar_had_overlay: false,
             last_input_at: None,
         }
+    }
+
+    #[inline(always)]
+    pub fn screen_rect(&self) -> Rect {
+        Rect::new(0, 0, self.screen_cols, self.screen_rows)
+    }
+
+    #[inline(always)]
+    pub fn workspace_rect(&self) -> Rect {
+        let base_y = if self.tab_bar.position == TabBarPosition::Top { 1 } else { 0 };
+        Rect::new(0, base_y, self.screen_cols, self.screen_rows.saturating_sub(1))
     }
 
     pub fn create_new_tab(&mut self, title: Option<&str>) -> io::Result<u32> {
@@ -1596,13 +1598,7 @@ impl Session {
         let pane_rect = pane.content_rect();
 
         if pane.grid.modes().mouse_reporting() {
-            if let Some(sgr_seq) = virtualize_mouse_for_pane(
-                event,
-                pane_rect.x,
-                pane_rect.y,
-                pane_rect.width,
-                pane_rect.height,
-            ) {
+            if let Some(sgr_seq) = virtualize_mouse_for_pane(event, pane_rect) {
                 let _ = rustix::io::write(&pane.pty_master, sgr_seq.as_bytes());
             }
             return;
@@ -1922,8 +1918,8 @@ impl Session {
             extras_ref.as_ref(),
         );
 
-        let (cursor_col, cursor_row, cursor_style) = if self.choose_tree.is_some() {
-            (0, 0, CursorStyle { shape: CursorShape::Default, deccsusr_blink: false, mode12_blink: false, visible: false })
+        let (cursor_pos, cursor_style) = if self.choose_tree.is_some() {
+            (Pos::ZERO, CursorStyle { shape: CursorShape::Default, deccsusr_blink: false, mode12_blink: false, visible: false })
         } else {
             let active_tab = &self.tabs[self.active_tab_idx];
             if let Some(pane) = active_tab.panes.get(&active_tab.active_pane_id) {
@@ -1931,18 +1927,22 @@ impl Session {
                 if pane.viewport.scroll_offset > 0 {
                     let cc = pane.copy_mode.as_ref().map_or(0, |c| c.cursor_col);
                     let cr = pane.copy_mode.as_ref().map_or(0, |c| c.cursor_row);
-                    let (cx, cy) = rect.clamp_local(cc, cr, screen_rect);
-                    (cx, cy, CursorStyle { shape: CursorShape::Block, deccsusr_blink: false, mode12_blink: false, visible: true })
+                    (
+                        rect.clamp_local(cc, cr, screen_rect),
+                        CursorStyle { shape: CursorShape::Block, deccsusr_blink: false, mode12_blink: false, visible: true },
+                    )
                 } else {
-                    let (cx, cy) = rect.clamp_local(pane.grid.cursor_col(), pane.grid.cursor_row(), screen_rect);
-                    (cx, cy, pane.grid.cursor_style())
+                    (
+                        rect.clamp_local(pane.grid.cursor_col(), pane.grid.cursor_row(), screen_rect),
+                        pane.grid.cursor_style(),
+                    )
                 }
             } else {
-                (0, 0, CursorStyle::DEFAULT)
+                (Pos::ZERO, CursorStyle::DEFAULT)
             }
         };
 
-        scope.finish(cursor_col, cursor_row, cursor_style);
+        scope.finish(cursor_pos, cursor_style);
 
         // Forward active-pane host OSC notifications, progress, and Kitty Graphics APCs
         let active_tab = &mut self.tabs[self.active_tab_idx];
@@ -1951,7 +1951,7 @@ impl Session {
                 let seq = format!("\x1b]9;4;{};{}\x07", state, progress);
                 self.frame_buffer.write_str(&seq);
             }
-            let (sx, sy) = pane.content_rect().clamp_local(pane.grid.cursor_col(), pane.grid.cursor_row(), screen_rect);
+            let sixel_pos = pane.content_rect().clamp_local(pane.grid.cursor_col(), pane.grid.cursor_row(), screen_rect);
             for event in pane.grid.host_mut().drain_events() {
                 match event {
                     HostEvent::Notification { title, msg } => {
@@ -1968,7 +1968,7 @@ impl Session {
                         self.frame_buffer.write_str(&seq);
                     }
                     HostEvent::Sixel(sixel) => {
-                        self.frame_buffer.write_cursor_move(sy + 1, sx + 1);
+                        self.frame_buffer.write_cursor_move(sixel_pos.row + 1, sixel_pos.col + 1);
                         self.frame_buffer.extend_from_slice(&sixel);
                     }
                 }

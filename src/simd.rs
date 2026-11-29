@@ -170,7 +170,7 @@ pub fn diff_and_render_rows_with_extras(
             }
 
             frame.ensure_sync_started();
-            frame.cursor.move_to(col as u16, row as u16, frame.buf);
+            frame.cursor.move_to(crate::bsp::Pos::new(col as u16, row as u16), frame.buf);
 
             let run_start = col;
             while col < cols {
@@ -362,7 +362,7 @@ mod tests {
         let scope = FrameScope::begin(&mut buf, &mut cursor, &mut pen);
         let mut scope = scope;
         diff_and_render_rows(&front, &mut back, &damage, cols, &mut scope);
-        scope.finish(0, 0, crate::cursor::CursorStyle::DEFAULT);
+        scope.finish(crate::bsp::Pos::ZERO, crate::cursor::CursorStyle::DEFAULT);
 
         let out = String::from_utf8_lossy(buf.as_bytes());
         assert!(out.contains("\x1b[?2026h"), "Expected sync start when cells changed");
@@ -373,7 +373,7 @@ mod tests {
         let mut buf2 = FrameBuffer::new();
         let mut scope2 = FrameScope::begin(&mut buf2, &mut cursor, &mut pen);
         diff_and_render_rows(&front, &mut back, &damage, cols, &mut scope2);
-        scope2.finish(0, 0, crate::cursor::CursorStyle::DEFAULT);
+        scope2.finish(crate::bsp::Pos::ZERO, crate::cursor::CursorStyle::DEFAULT);
         let out2 = String::from_utf8_lossy(buf2.as_bytes());
         assert!(!out2.contains("\x1b[?2026h"), "Did not expect 2026h on no-op frame: {:?}", out2);
         assert!(!out2.contains("\x1b[?2026l"), "Did not expect 2026l on no-op frame: {:?}", out2);
@@ -416,7 +416,7 @@ mod tests {
         let mut scope = FrameScope::begin(&mut buf, &mut cursor, &mut pen);
 
         diff_and_render_rows_with_extras(&front, &mut back, &damage, cols, &mut scope, Some(&extras));
-        scope.finish(0, 0, crate::cursor::CursorStyle::DEFAULT);
+        scope.finish(crate::bsp::Pos::ZERO, crate::cursor::CursorStyle::DEFAULT);
 
         let out = String::from_utf8_lossy(buf.as_bytes());
         assert!(out.contains("\x1b[4:3m"), "Expected curly underline, got {:?}", out);

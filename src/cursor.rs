@@ -68,11 +68,11 @@ impl PhysicalCursor {
     };
 
     #[inline(always)]
-    pub fn move_to(&mut self, col: u16, row: u16, out: &mut FrameBuffer) {
-        if self.col != col || self.row != row {
-            self.col = col;
-            self.row = row;
-            out.write_cursor_move(row + 1, col + 1);
+    pub fn move_to(&mut self, pos: crate::bsp::Pos, out: &mut FrameBuffer) {
+        if self.col != pos.col || self.row != pos.row {
+            self.col = pos.col;
+            self.row = pos.row;
+            out.write_cursor_move(pos.row + 1, pos.col + 1);
         }
     }
 
