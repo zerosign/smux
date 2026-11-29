@@ -96,6 +96,11 @@ impl Rect {
         self.y.saturating_add(self.height)
     }
 
+    #[inline(always)]
+    pub const fn contains(self, col: u16, row: u16) -> bool {
+        col >= self.x && col < self.right() && row >= self.y && row < self.bottom()
+    }
+
     /// Clips `self` to stay within `bounds`.
     #[inline(always)]
     pub fn clip(self, bounds: Rect) -> Rect {

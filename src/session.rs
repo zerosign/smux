@@ -9,7 +9,7 @@ use calloop::{Interest, LoopHandle, Mode, PostAction, RegistrationToken};
 use crate::bsp::{BspArena, Pos, Rect, ResizeDirection, SplitAxis};
 use crate::cell::TerminalCell;
 use crate::choose_tree::{get_pane_process_name, ChooseTreeEntry, ChooseTreeState, ChooseTreeTarget};
-use crate::compositor::{Compositor, Viewport};
+use crate::compositor::{Compositor, RowCursor, Viewport, Widget};
 use crate::copy_mode::CopyModeState;
 use crate::cursor::{CursorShape, CursorStyle, PhysicalCursor};
 use crate::mouse::{virtualize_mouse_for_pane, MouseButton, MouseEvent, MouseEventKind};
@@ -1651,63 +1651,20 @@ impl Session {
         if self.tab_bar_dirty || has_overlay || self.tab_bar_had_overlay {
             let tabs_meta: Vec<(u32, &str)> = self.tabs.iter().map(|t| (t.id, t.title.as_str())).collect();
             self.tab_bar.layout_tabs(&tabs_meta, self.active_tab_idx, self.screen_cols);
+            self.tab_bar.draw(&mut self.compositor, &self.theme);
 
-            let tab_row = self.tab_bar.row(self.screen_rows) as usize;
-            let front_bar = self.compositor.front_row_mut(tab_row);
-            for cell in front_bar.iter_mut() {
-                *cell = TerminalCell::new(' ', 0xFFFFFFFF, self.theme.tab_bar_bg);
-            }
-
-            if let Some(prompt) = search_prompt {
-                for (i, ch) in prompt.chars().enumerate() {
-                    if i < self.screen_cols as usize {
-                        front_bar[i] = TerminalCell::new(ch, 0xFFFF00FF, 0x00000000);
-                    }
+            if search_prompt.is_some() || self.tab_renaming.is_some() {
+                let tab_row = self.tab_bar.bounds().y as usize;
+                let cols = self.screen_cols as usize;
+                let front_bar = self.compositor.front_row_mut(tab_row);
+                if let Some(prompt) = search_prompt {
+                    RowCursor::new(front_bar, 0, cols).write_str(&prompt, 0xFFFF00FF, 0x00000000, false);
+                }
+                if let Some(ref input) = self.tab_renaming {
+                    let prompt = format!("(rename-tab) {}_", input);
+                    RowCursor::new(front_bar, 0, cols).write_str(&prompt, 0x50FA7BFF, 0x00000000, false);
                 }
             }
-
-            if let Some(ref input) = self.tab_renaming {
-                let prompt = format!("(rename-tab) {}_", input);
-                for (i, ch) in prompt.chars().enumerate() {
-                    if i < self.screen_cols as usize {
-                        front_bar[i] = TerminalCell::new(ch, 0x50FA7BFF, 0x00000000);
-                    }
-                }
-            }
-
-            for item in &self.tab_bar.items {
-                let is_active = item.tab_idx == self.active_tab_idx;
-                let mut curr = item.start_col as usize;
-
-                if is_active {
-                    if curr < self.screen_cols as usize {
-                        let mut bullet = TerminalCell::new('●', self.theme.tab_bullet, self.theme.tab_bar_bg);
-                        bullet.attr = crate::pen::attr::BOLD;
-                        front_bar[curr] = bullet;
-                        curr += 1;
-                    }
-                    if curr < self.screen_cols as usize {
-                        front_bar[curr] = TerminalCell::new(' ', 0xFFFFFFFF, self.theme.tab_bar_bg);
-                        curr += 1;
-                    }
-                    for ch in item.title.chars() {
-                        if curr < self.screen_cols as usize {
-                            let mut c = TerminalCell::new(ch, self.theme.tab_active_fg, self.theme.tab_bar_bg);
-                            c.attr = crate::pen::attr::BOLD;
-                            front_bar[curr] = c;
-                            curr += 1;
-                        }
-                    }
-                } else {
-                    for ch in item.title.chars() {
-                        if curr < self.screen_cols as usize {
-                            front_bar[curr] = TerminalCell::new(ch, self.theme.tab_inactive_fg, self.theme.tab_bar_bg);
-                            curr += 1;
-                        }
-                    }
-                }
-            }
-            self.compositor.damage.mark_row(tab_row);
             self.tab_bar_dirty = false;
             self.tab_bar_had_overlay = has_overlay;
         }
@@ -1809,7 +1766,7 @@ impl Session {
 
         // Render Choose-Tree interactive window/pane selector overlay
         if let Some(ref mut tree) = self.choose_tree {
-            tree.draw(&mut self.compositor, self.screen_cols as usize, self.screen_rows as usize, &self.theme);
+            tree.draw(&mut self.compositor, &self.theme);
         }
 
         // 3. Differential scan and escape sequence emission

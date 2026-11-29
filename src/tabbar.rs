@@ -1,3 +1,8 @@
+use crate::bsp::Rect;
+use crate::cell::TerminalCell;
+use crate::compositor::{Compositor, RowCursor, Widget};
+use crate::theme::Theme;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TabBarPosition {
     Top,
@@ -23,6 +28,8 @@ pub struct TabItem {
 pub struct TabBar {
     pub position: TabBarPosition,
     pub items: Vec<TabItem>,
+    pub active_idx: usize,
+    pub bounds: Rect,
 }
 
 impl TabBar {
@@ -30,6 +37,8 @@ impl TabBar {
         Self {
             position,
             items: Vec::new(),
+            active_idx: 0,
+            bounds: Rect::new(0, 0, 0, 1),
         }
     }
 
@@ -57,6 +66,8 @@ impl TabBar {
         const FALLBACK_START_COL: u16 = 2;
 
         self.items.clear();
+        self.active_idx = active_idx;
+        self.bounds.width = screen_cols;
         if tabs.is_empty() {
             return;
         }
@@ -110,6 +121,39 @@ impl TabBar {
             }
         }
         None
+    }
+}
+
+impl Widget for TabBar {
+    #[inline(always)]
+    fn bounds(&self) -> Rect {
+        self.bounds
+    }
+
+    fn draw(&mut self, compositor: &mut Compositor, theme: &Theme) {
+        let screen = compositor.size();
+        let tab_row = self.row(screen.height as u16) as usize;
+        self.bounds = Rect::new(0, tab_row as u16, screen.width as u16, 1);
+        if tab_row >= screen.height {
+            return;
+        }
+
+        let front_bar = compositor.front_row_mut(tab_row);
+        for cell in front_bar.iter_mut() {
+            *cell = TerminalCell::new(' ', 0xFFFFFFFF, theme.tab_bar_bg);
+        }
+
+        for item in &self.items {
+            let mut cursor = RowCursor::new(front_bar, item.start_col as usize, screen.width);
+            if item.tab_idx == self.active_idx {
+                cursor.write_str("●", theme.tab_bullet, theme.tab_bar_bg, true);
+                cursor.write_str(" ", 0xFFFFFFFF, theme.tab_bar_bg, false);
+                cursor.write_str(&item.title, theme.tab_active_fg, theme.tab_bar_bg, true);
+            } else {
+                cursor.write_str(&item.title, theme.tab_inactive_fg, theme.tab_bar_bg, false);
+            }
+        }
+        compositor.damage.mark_row(tab_row);
     }
 }
 

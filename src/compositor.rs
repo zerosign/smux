@@ -1,4 +1,4 @@
-use crate::bsp::{BspArena, BspNode, NodeId, NULL_NODE, Rect, SplitAxis};
+use crate::bsp::{BspArena, BspNode, GridSize, NodeId, NULL_NODE, Rect, SplitAxis};
 use crate::cell::TerminalCell;
 use crate::damage::DamageTracker;
 
@@ -72,6 +72,11 @@ impl Compositor {
             rows,
             damage,
         }
+    }
+
+    #[inline(always)]
+    pub const fn size(&self) -> GridSize {
+        GridSize::new(self.cols, self.rows)
     }
 
     #[inline(always)]
@@ -178,6 +183,55 @@ impl Compositor {
                 self.draw_split_node(bsp, left_id, active_pane_id, theme);
                 self.draw_split_node(bsp, right_id, active_pane_id, theme);
             }
+        }
+    }
+}
+
+/// Zero-overhead static-dispatch interface for UI widgets rendered onto the compositor.
+pub trait Widget {
+    fn bounds(&self) -> Rect;
+    fn draw(&mut self, compositor: &mut Compositor, theme: &crate::theme::Theme);
+}
+
+/// Clipped horizontal cell cursor for writing styled spans inside a single compositor row.
+pub struct RowCursor<'a> {
+    row: &'a mut [TerminalCell],
+    col: usize,
+    end_col: usize,
+}
+
+impl<'a> RowCursor<'a> {
+    #[inline(always)]
+    pub fn new(row: &'a mut [TerminalCell], start_col: usize, end_col: usize) -> Self {
+        let clamped_end = end_col.min(row.len());
+        Self {
+            row,
+            col: start_col.min(clamped_end),
+            end_col: clamped_end,
+        }
+    }
+
+    #[inline]
+    pub fn write_str(&mut self, text: &str, fg: u32, bg: u32, bold: bool) {
+        for ch in text.chars() {
+            if self.col >= self.end_col {
+                break;
+            }
+            let mut cell = TerminalCell::new(ch, fg, bg);
+            if bold {
+                cell.attr = crate::pen::attr::BOLD;
+            }
+            self.row[self.col] = cell;
+            self.col += 1;
+        }
+    }
+
+    #[inline]
+    pub fn fill(&mut self, bg: u32) {
+        let white = crate::pen::color::rgb(255, 255, 255);
+        while self.col < self.end_col {
+            self.row[self.col] = TerminalCell::new(' ', white, bg);
+            self.col += 1;
         }
     }
 }
