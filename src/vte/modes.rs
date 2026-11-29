@@ -2,7 +2,7 @@ use crate::cell::TerminalCell;
 use crate::compositor::Viewport;
 
 use super::screen::{AltScreenState, CursorState, SavedPrimaryGrid, ScreenBuffer};
-use super::write_pty_response;
+use super::ReplySink;
 
 pub(super) mod mode_bits {
     pub(crate) const MOUSE_REPORTING: u32 = 1 << 0;
@@ -62,10 +62,10 @@ const fn soft_reset_mask() -> u32 {
 /// Grouped DEC / xterm / Kitty terminal mode flags and stacks for a pane.
 pub struct TerminalModes {
     flags: u32,
-    pub(super) modify_other_keys: u8,
+    modify_other_keys: u8,
     /// XTSAVE (`CSI ? P s s`): last saved value per DEC private mode.
-    pub(super) xtsaved_dec: Vec<(u16, bool)>,
-    pub(super) kitty_kbd_stack: Vec<u8>,
+    xtsaved_dec: Vec<(u16, bool)>,
+    kitty_kbd_stack: Vec<u8>,
 }
 
 impl Default for TerminalModes {
@@ -137,6 +137,58 @@ impl TerminalModes {
         self.set_bit(mode_bits::BRACKETED_PASTE, enable);
     }
 
+    #[cfg(test)]
+    pub(crate) fn modify_other_keys(&self) -> u8 {
+        self.modify_other_keys
+    }
+
+    #[inline(always)]
+    pub(super) fn set_modify_other_keys(&mut self, level: u8) {
+        self.modify_other_keys = level;
+    }
+
+    pub(super) fn xtsave(&mut self, mode: u16, value: bool) {
+        match self.xtsaved_dec.iter_mut().find(|(m, _)| *m == mode) {
+            Some(entry) => entry.1 = value,
+            None => self.xtsaved_dec.push((mode, value)),
+        }
+    }
+
+    pub(super) fn xtrestore(&self, mode: u16) -> Option<bool> {
+        self.xtsaved_dec.iter().rev().find(|(m, _)| *m == mode).map(|&(_, v)| v)
+    }
+
+    #[inline(always)]
+    pub(super) fn kitty_query_flags(&self) -> u8 {
+        self.kitty_kbd_stack.last().copied().unwrap_or(0)
+    }
+
+    pub(super) fn kitty_push(&mut self, flags: u8) {
+        if self.kitty_kbd_stack.len() >= 8 {
+            self.kitty_kbd_stack.remove(0);
+        }
+        self.kitty_kbd_stack.push(flags);
+    }
+
+    pub(super) fn kitty_pop(&mut self, count: usize) {
+        let keep = self.kitty_kbd_stack.len().saturating_sub(count);
+        self.kitty_kbd_stack.truncate(keep);
+    }
+
+    pub(super) fn kitty_set(&mut self, flags: u8, mode: u16) {
+        let top = self.kitty_query_flags();
+        let new_flags = match mode {
+            2 => top | flags,
+            3 => top & !flags,
+            _ => flags,
+        };
+        if let Some(last) = self.kitty_kbd_stack.last_mut() {
+            *last = new_flags;
+        } else {
+            self.kitty_kbd_stack.push(new_flags);
+        }
+    }
+
     /// Resets modes affected by `DECSTR` (`CSI ! p`) without touching `alternate_screen` or `xtsaved_dec`.
     pub fn reset_soft(&mut self) {
         const CLEAR_MASK: u32 = soft_reset_mask();
@@ -152,16 +204,16 @@ impl TerminalModes {
 
 /// Short-lived borrowing handler for DEC private modes (`DECSET`/`DECRST`/`DECRQM`/`XTSAVE`)
 /// and alternate screen transitions (`Mode 47/1047/1049`).
-pub(super) struct ModeHandler<'a> {
+pub(super) struct ModeHandler<'a, R: ReplySink> {
     pub(super) modes: &'a mut TerminalModes,
     pub(super) screen: &'a mut ScreenBuffer,
     pub(super) cursor: &'a mut CursorState,
     pub(super) alt: &'a mut AltScreenState,
     pub(super) viewport: &'a mut Viewport,
-    pub(super) pty_master_fd: i32,
+    pub(super) reply: R,
 }
 
-impl<'a> ModeHandler<'a> {
+impl<'a, R: ReplySink> ModeHandler<'a, R> {
     fn clear_active_screen(&mut self) {
         self.screen.cells.fill(TerminalCell::default());
         self.cursor.col = 0;
@@ -245,7 +297,7 @@ impl<'a> ModeHandler<'a> {
             }
             2048 if enable => {
                 let seq = format!("\x1b[48;{};{};0;0t", self.screen.height, self.screen.width);
-                write_pty_response(self.pty_master_fd, seq.as_bytes());
+                self.reply.write_reply(seq.as_bytes());
             }
             _ => {}
         }

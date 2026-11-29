@@ -10,7 +10,7 @@ mod tests;
 
 use std::simd::prelude::SimdUint;
 
-use crate::cell::{FLAG_GRAPHEME, FLAG_HYPERLINK, FLAG_UL_COLOR, FLAG_WIDE_SPACER, TerminalCell};
+use crate::cell::{FLAG_WIDE_SPACER, TerminalCell};
 use crate::compositor::Viewport;
 use crate::cursor::CursorStyle;
 use crate::osc_7501::PaneRecordStore;
@@ -26,14 +26,36 @@ use modes::{ModeHandler, TerminalModes, mode_bits};
 use screen::{AltScreenState, Charset, CharsetState, CursorState, ScreenBuffer, fast_char_width, map_dec_special_graphics};
 use sgr::SgrHandler;
 
-#[inline(always)]
-pub(super) fn write_pty_response(pty_master_fd: i32, data: &[u8]) {
-    if pty_master_fd >= 0 {
-        unsafe {
-            let fd = std::os::fd::BorrowedFd::borrow_raw(pty_master_fd);
-            let _ = rustix::io::write(fd, data);
+/// Zero-overhead static-dispatch sink for terminal query replies (`DSR`, `DA`, `DECRQM`, `OSC 52`, `XTGETTCAP`, Kitty).
+pub trait ReplySink {
+    fn write_reply(&mut self, data: &[u8]);
+}
+
+#[derive(Clone, Copy)]
+pub struct PtyReplyFd(pub i32);
+
+impl ReplySink for PtyReplyFd {
+    #[inline(always)]
+    fn write_reply(&mut self, data: &[u8]) {
+        if self.0 >= 0 {
+            unsafe {
+                let fd = std::os::fd::BorrowedFd::borrow_raw(self.0);
+                let _ = rustix::io::write(fd, data);
+            }
         }
     }
+}
+
+impl ReplySink for Vec<u8> {
+    #[inline(always)]
+    fn write_reply(&mut self, data: &[u8]) {
+        self.extend_from_slice(data);
+    }
+}
+
+#[inline(always)]
+pub(super) fn write_pty_response(pty_master_fd: i32, data: &[u8]) {
+    PtyReplyFd(pty_master_fd).write_reply(data);
 }
 
 pub struct PaneGrid {
@@ -83,31 +105,15 @@ impl PaneGrid {
         screen_ul: &mut std::collections::HashMap<(usize, usize), u32>,
         screen_links: &mut std::collections::HashMap<(usize, usize), &'a str>,
     ) {
-        for (&(phys_r, c), &ul) in &self.extras.ul_colors {
-            if c >= inner_w {
-                continue;
-            }
-            let Some(vis_r) = self.screen.row_map.iter().position(|&pr| pr == phys_r) else {
-                continue;
-            };
-            if vis_r < inner_h {
-                screen_ul.insert((inner_y + vis_r, inner_x + c), ul);
-            }
-        }
-        for (&(phys_r, c), &link_id) in &self.extras.hyperlink_cells {
-            if c >= inner_w {
-                continue;
-            }
-            let Some(vis_r) = self.screen.row_map.iter().position(|&pr| pr == phys_r) else {
-                continue;
-            };
-            if vis_r >= inner_h {
-                continue;
-            }
-            if let Some(url) = self.extras.hyperlinks.get(link_id as usize) {
-                screen_links.insert((inner_y + vis_r, inner_x + c), url.as_str());
-            }
-        }
+        self.extras.collect_visible(
+            &self.screen.row_map,
+            inner_x,
+            inner_y,
+            inner_w,
+            inner_h,
+            screen_ul,
+            screen_links,
+        );
     }
 
     pub fn new(width: usize, height: usize, pty_master_fd: i32) -> Self {
@@ -128,14 +134,7 @@ impl PaneGrid {
     #[inline(always)]
     pub fn sync_pen_flags(&mut self) {
         self.cursor.pen.update_template();
-        let mut flags = 0u8;
-        if self.extras.ul_color != 0 {
-            flags |= FLAG_UL_COLOR;
-        }
-        if self.extras.active_hyperlink.is_some() {
-            flags |= FLAG_HYPERLINK;
-        }
-        self.cursor.pen.ascii_template.flags = flags;
+        self.cursor.pen.ascii_template.flags = self.extras.pen_flags();
     }
 
     #[inline(always)]
@@ -381,14 +380,14 @@ impl<'a> VteDispatcher<'a> {
     }
 
     #[inline(always)]
-    fn mode_handler(&mut self) -> ModeHandler<'_> {
+    fn mode_handler(&mut self) -> ModeHandler<'_, PtyReplyFd> {
         ModeHandler {
             modes: &mut self.grid.modes,
             screen: &mut self.grid.screen,
             cursor: &mut self.grid.cursor,
             alt: &mut self.grid.alt,
             viewport: self.viewport,
-            pty_master_fd: self.grid.pty_master_fd,
+            reply: PtyReplyFd(self.grid.pty_master_fd),
         }
     }
 
@@ -501,13 +500,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                 }
 
                 self.viewport.damage.mark_row(cur_row);
-                if (self.grid.cursor.pen.ascii_template.flags & (FLAG_UL_COLOR | FLAG_HYPERLINK)) != 0 {
-                    let phys_r = self.grid.screen.row_map[cur_row];
-                    let base_col = self.grid.cursor.col;
-                    for offset in 0..to_write {
-                        self.grid.record_cell_extras(phys_r, base_col + offset);
-                    }
-                } else if !self.grid.extras.ul_colors.is_empty() || !self.grid.extras.hyperlink_cells.is_empty() {
+                if self.grid.cursor.pen.ascii_template.flags != 0 || self.grid.extras.has_cell_maps() {
                     let phys_r = self.grid.screen.row_map[cur_row];
                     let base_col = self.grid.cursor.col;
                     for offset in 0..to_write {
@@ -517,9 +510,8 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                 self.grid.cursor.col += to_write;
                 self.grid.last_graphic_char = Some(chunk[to_write - 1] as char);
                 if self.grid.modes.grapheme_clustering() {
-                    let g = self.grid.extras.graphemes_mut();
-                    g.last_cell_pos = Some((self.grid.screen.row_map[cur_row], self.grid.cursor.col.saturating_sub(1)));
-                    g.pending_zwj = false;
+                    let phys_r = self.grid.screen.row_map[cur_row];
+                    self.grid.extras.note_grapheme_anchor(phys_r, self.grid.cursor.col.saturating_sub(1));
                 }
                 self.viewport.cursor_col = self.grid.cursor.col as u16;
                 self.viewport.cursor_row = cur_row as u16;
@@ -571,31 +563,11 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
         let is_extender = c == '\u{200D}'
             || matches!(c, '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}' | '\u{1F3FB}'..='\u{1F3FF}')
             || char_w == 0;
-        let pending_zwj = self.grid.modes.grapheme_clustering()
-            && self.grid.extras.graphemes.as_ref().map_or(false, |g| g.pending_zwj);
+        let pending_zwj = self.grid.modes.grapheme_clustering() && self.grid.extras.has_pending_zwj();
         if self.grid.modes.grapheme_clustering() && (is_extender || pending_zwj) {
-            if let Some((phys_r, col)) = self.grid.extras.graphemes.as_ref().and_then(|g| g.last_cell_pos) {
-                let idx = phys_r * self.grid.screen.width + col;
-                if idx < self.grid.screen.cells.len() {
-                    let existing = &mut self.grid.screen.cells[idx];
-                    let g = self.grid.extras.graphemes_mut();
-                    if (existing.flags & FLAG_GRAPHEME) != 0 {
-                        if let Some(s) = g.pool.get_mut(existing.codepoint as usize) {
-                            s.push(c);
-                        }
-                    } else if let Some(base_ch) = char::from_u32(existing.codepoint) {
-                        let mut cluster = String::with_capacity(8);
-                        cluster.push(base_ch);
-                        cluster.push(c);
-                        let pool_id = g.pool.len() as u32;
-                        g.pool.push(cluster);
-                        existing.codepoint = pool_id;
-                        existing.flags |= FLAG_GRAPHEME;
-                    }
-                    g.pending_zwj = c == '\u{200D}';
-                    self.viewport.damage.mark_row(self.grid.cursor.row.min(self.grid.screen.height.saturating_sub(1)));
-                    return;
-                }
+            if self.grid.extras.try_append_grapheme(&mut self.grid.screen.cells, self.grid.screen.width, c) {
+                self.viewport.damage.mark_row(self.grid.cursor.row.min(self.grid.screen.height.saturating_sub(1)));
+                return;
             }
             if char_w == 0 {
                 return;
@@ -603,9 +575,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
         } else if char_w == 0 {
             return;
         }
-        if let Some(ref mut g) = self.grid.extras.graphemes {
-            g.pending_zwj = false;
-        }
+        self.grid.extras.clear_pending_zwj();
 
         if self.grid.cursor.row >= self.grid.screen.height {
             self.grid.cursor.row = self.grid.screen.height.saturating_sub(1);
@@ -653,7 +623,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             let phys_r = self.grid.screen.row_map[self.grid.cursor.row];
             self.grid.record_cell_extras(phys_r, self.grid.cursor.col);
             if self.grid.modes.grapheme_clustering() {
-                self.grid.extras.graphemes_mut().last_cell_pos = Some((phys_r, self.grid.cursor.col));
+                self.grid.extras.note_grapheme_anchor(phys_r, self.grid.cursor.col);
             }
 
             if char_w == 2 {
@@ -725,7 +695,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             cursor: &mut self.grid.cursor,
             scrollback_head: self.scrollback.head(),
             status_store: self.status_store,
-            pty_master_fd: self.grid.pty_master_fd,
+            reply: PtyReplyFd(self.grid.pty_master_fd),
         }
         .dispatch(osc_num, payload);
         self.sync_cursor();
@@ -734,7 +704,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
     fn apc_dispatch(&mut self, payload: &[u8]) {
         DcsApcHandler {
             host: &mut self.grid.host,
-            pty_master_fd: self.grid.pty_master_fd,
+            reply: PtyReplyFd(self.grid.pty_master_fd),
         }
         .dispatch_apc(payload);
     }
@@ -742,7 +712,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
     fn dcs_dispatch(&mut self, params: &CsiParams, intermediates: &[u8], action: u8, payload: &[u8]) {
         DcsApcHandler {
             host: &mut self.grid.host,
-            pty_master_fd: self.grid.pty_master_fd,
+            reply: PtyReplyFd(self.grid.pty_master_fd),
         }
         .dispatch_dcs(params, intermediates, action, payload);
     }
@@ -1020,7 +990,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             b'm' if params.has_prefix_greater => {
                 // xterm modifyOtherKeys: CSI > 4 ; <mode> m
                 if params.get(0, 0) == 4 {
-                    self.grid.modes.modify_other_keys = params.get(1, 0) as u8;
+                    self.grid.modes.set_modify_other_keys(params.get(1, 0) as u8);
                 }
             }
             b'm' => {
@@ -1055,7 +1025,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             b'n' => {
                 let code = params.get(0, 0);
                 if is_private && code == 996 {
-                    let scheme = if self.grid.host.is_light_theme { 2 } else { 1 };
+                    let scheme = if self.grid.host.is_light_theme() { 2 } else { 1 };
                     let response = format!("\x1b[?997;{}n", scheme);
                     self.write_pty_response(response.as_bytes());
                 } else if code == 5 {
@@ -1082,10 +1052,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                 for idx in 0..params.len() {
                     let mode = params.values[idx];
                     let value = self.dec_mode_value(mode);
-                    match self.grid.modes.xtsaved_dec.iter_mut().find(|(m, _)| *m == mode) {
-                        Some(entry) => entry.1 = value,
-                        None => self.grid.modes.xtsaved_dec.push((mode, value)),
-                    }
+                    self.grid.modes.xtsave(mode, value);
                 }
             }
             // Restore Cursor (ANSI.SYS / SCO: \x1b[u)
@@ -1101,7 +1068,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             }
             // Kitty keyboard protocol query (\x1b[?u — no parameters)
             b'u' if is_private && params.len() == 0 => {
-                let flags = self.grid.modes.kitty_kbd_stack.last().copied().unwrap_or(0);
+                let flags = self.grid.modes.kitty_query_flags();
                 let response = format!("\x1b[?{}u", flags);
                 self.write_pty_response(response.as_bytes());
                 log::trace!("Replied to Kitty keyboard query from PTY fd {}: {}", self.grid.pty_master_fd, response);
@@ -1110,46 +1077,20 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             b'u' if is_private => {
                 for idx in 0..params.len() {
                     let mode = params.values[idx];
-                    if let Some((_, saved)) = self
-                        .grid
-                        .modes
-                        .xtsaved_dec
-                        .iter()
-                        .rev()
-                        .find(|(m, _)| *m == mode)
-                        .copied()
-                    {
+                    if let Some(saved) = self.grid.modes.xtrestore(mode) {
                         self.set_dec_mode(mode, saved);
                     }
                 }
             }
             // Kitty keyboard protocol stack push/pop/set (CSI > flags u | CSI < n u | CSI = flags ; mode u)
             b'u' if params.has_prefix_greater || intermediates.first() == Some(&b'>') => {
-                let flags = params.get(0, 0) as u8;
-                if self.grid.modes.kitty_kbd_stack.len() >= 8 {
-                    self.grid.modes.kitty_kbd_stack.remove(0);
-                }
-                self.grid.modes.kitty_kbd_stack.push(flags);
+                self.grid.modes.kitty_push(params.get(0, 0) as u8);
             }
             b'u' if params.has_prefix_less || intermediates.first() == Some(&b'<') => {
-                let count = params.get(0, 1).max(1) as usize;
-                let keep = self.grid.modes.kitty_kbd_stack.len().saturating_sub(count);
-                self.grid.modes.kitty_kbd_stack.truncate(keep);
+                self.grid.modes.kitty_pop(params.get(0, 1).max(1) as usize);
             }
             b'u' if params.has_prefix_equals || intermediates.first() == Some(&b'=') => {
-                let flags = params.get(0, 0) as u8;
-                let mode = params.get(1, 1);
-                let top = self.grid.modes.kitty_kbd_stack.last().copied().unwrap_or(0);
-                let new_flags = match mode {
-                    2 => top | flags,
-                    3 => top & !flags,
-                    _ => flags,
-                };
-                if let Some(last) = self.grid.modes.kitty_kbd_stack.last_mut() {
-                    *last = new_flags;
-                } else {
-                    self.grid.modes.kitty_kbd_stack.push(new_flags);
-                }
+                self.grid.modes.kitty_set(params.get(0, 0) as u8, params.get(1, 1));
             }
             // Mode Set/Reset (DECSET / DECRST)
             b'h' if is_private => {

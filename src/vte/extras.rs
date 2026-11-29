@@ -1,22 +1,24 @@
 use std::collections::HashMap;
 
+use crate::cell::{FLAG_GRAPHEME, FLAG_HYPERLINK, FLAG_UL_COLOR, TerminalCell};
+
 /// Lazy state for `Mode 2027` grapheme clustering (only allocated when Mode 2027 is active).
 #[derive(Default)]
-pub(super) struct GraphemeState {
-    pub(super) pool: Vec<String>,
-    pub(super) last_cell_pos: Option<(usize, usize)>,
-    pub(super) pending_zwj: bool,
+struct GraphemeState {
+    pool: Vec<String>,
+    last_cell_pos: Option<(usize, usize)>,
+    pending_zwj: bool,
 }
 
 /// Sparse sidecar storage for `SGR 58`, `OSC 8` hyperlinks, and `Mode 2027` grapheme clusters.
 #[derive(Default)]
 pub struct CellExtras {
-    pub(super) ul_color: u32,
-    pub(super) ul_colors: HashMap<(usize, usize), u32>,
-    pub(super) hyperlinks: Vec<String>,
-    pub(super) active_hyperlink: Option<u16>,
-    pub(super) hyperlink_cells: HashMap<(usize, usize), u16>,
-    pub(super) graphemes: Option<Box<GraphemeState>>,
+    ul_color: u32,
+    ul_colors: HashMap<(usize, usize), u32>,
+    hyperlinks: Vec<String>,
+    active_hyperlink: Option<u16>,
+    hyperlink_cells: HashMap<(usize, usize), u16>,
+    graphemes: Option<Box<GraphemeState>>,
 }
 
 impl CellExtras {
@@ -33,9 +35,132 @@ impl CellExtras {
     }
 
     #[inline(always)]
-    pub(super) fn graphemes_mut(&mut self) -> &mut GraphemeState {
-        self.graphemes.get_or_insert_with(Default::default)
+    pub(super) fn pen_flags(&self) -> u8 {
+        let mut flags = 0u8;
+        if self.ul_color != 0 {
+            flags |= FLAG_UL_COLOR;
+        }
+        if self.active_hyperlink.is_some() {
+            flags |= FLAG_HYPERLINK;
+        }
+        flags
     }
+
+    #[inline(always)]
+    pub(super) fn set_ul_color(&mut self, color: u32) {
+        self.ul_color = color;
+    }
+
+    #[inline(always)]
+    pub(super) fn has_cell_maps(&self) -> bool {
+        !self.ul_colors.is_empty() || !self.hyperlink_cells.is_empty()
+    }
+
+    pub(super) fn set_hyperlink(&mut self, uri: &str) {
+        if uri.is_empty() {
+            self.active_hyperlink = None;
+        } else if let Some(idx) = self.hyperlinks.iter().position(|u| u == uri) {
+            self.active_hyperlink = Some(idx as u16);
+        } else if self.hyperlinks.len() < u16::MAX as usize {
+            let idx = self.hyperlinks.len() as u16;
+            self.hyperlinks.push(uri.to_string());
+            self.active_hyperlink = Some(idx);
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn note_grapheme_anchor(&mut self, phys_r: usize, col: usize) {
+        let g = self.graphemes.get_or_insert_with(Default::default);
+        g.last_cell_pos = Some((phys_r, col));
+        g.pending_zwj = false;
+    }
+
+    #[inline(always)]
+    pub(super) fn clear_pending_zwj(&mut self) {
+        if let Some(ref mut g) = self.graphemes {
+            g.pending_zwj = false;
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn has_pending_zwj(&self) -> bool {
+        self.graphemes.as_ref().is_some_and(|g| g.pending_zwj)
+    }
+
+    pub(super) fn try_append_grapheme(
+        &mut self,
+        cells: &mut [TerminalCell],
+        width: usize,
+        c: char,
+    ) -> bool {
+        let Some((phys_r, col)) = self.graphemes.as_ref().and_then(|g| g.last_cell_pos) else {
+            return false;
+        };
+        let idx = phys_r * width + col;
+        let Some(existing) = cells.get_mut(idx) else {
+            return false;
+        };
+        let g = self.graphemes.get_or_insert_with(Default::default);
+        if (existing.flags & FLAG_GRAPHEME) != 0 {
+            if let Some(s) = g.pool.get_mut(existing.codepoint as usize) {
+                s.push(c);
+            }
+        } else if let Some(base_ch) = char::from_u32(existing.codepoint) {
+            let mut cluster = String::with_capacity(8);
+            cluster.push(base_ch);
+            cluster.push(c);
+            let pool_id = g.pool.len() as u32;
+            g.pool.push(cluster);
+            existing.codepoint = pool_id;
+            existing.flags |= FLAG_GRAPHEME;
+        }
+        g.pending_zwj = c == '\u{200D}';
+        true
+    }
+
+    pub(super) fn collect_visible<'a>(
+        &'a self,
+        row_map: &[usize],
+        inner_x: usize,
+        inner_y: usize,
+        inner_w: usize,
+        inner_h: usize,
+        screen_ul: &mut HashMap<(usize, usize), u32>,
+        screen_links: &mut HashMap<(usize, usize), &'a str>,
+    ) {
+        for (&(phys_r, c), &ul) in &self.ul_colors {
+            if c >= inner_w {
+                continue;
+            }
+            let Some(vis_r) = row_map.iter().position(|&pr| pr == phys_r) else {
+                continue;
+            };
+            if vis_r < inner_h {
+                screen_ul.insert((inner_y + vis_r, inner_x + c), ul);
+            }
+        }
+        for (&(phys_r, c), &link_id) in &self.hyperlink_cells {
+            if c >= inner_w {
+                continue;
+            }
+            let Some(vis_r) = row_map.iter().position(|&pr| pr == phys_r) else {
+                continue;
+            };
+            if vis_r >= inner_h {
+                continue;
+            }
+            if let Some(url) = self.hyperlinks.get(link_id as usize) {
+                screen_links.insert((inner_y + vis_r, inner_x + c), url.as_str());
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ul_color(&self) -> u32 { self.ul_color }
+    #[cfg(test)]
+    pub(crate) fn active_hyperlink(&self) -> Option<u16> { self.active_hyperlink }
+    #[cfg(test)]
+    pub(crate) fn hyperlinks(&self) -> &[String] { &self.hyperlinks }
 
     #[inline(always)]
     pub fn clear_row(&mut self, phys_r: usize) {

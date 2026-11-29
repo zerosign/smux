@@ -558,11 +558,11 @@ use super::sgr::xterm_256_to_rgb;
 
         // 1. Emit OSC 7 with hostname and URL-encoded spaces: file://myhost/home/user/my%20project
         parser.advance(&mut dispatcher, b"\x1b]7;file://myhost/home/user/my%20project\x1b\\");
-        assert_eq!(dispatcher.grid.host.cwd, Some(std::path::PathBuf::from("/home/user/my project")));
+        assert_eq!(dispatcher.grid.host.cwd().cloned(), Some(std::path::PathBuf::from("/home/user/my project")));
 
         // 2. Emit OSC 7 with file:///path
         parser.advance(&mut dispatcher, b"\x1b]7;file:///var/log\x07");
-        assert_eq!(dispatcher.grid.host.cwd, Some(std::path::PathBuf::from("/var/log")));
+        assert_eq!(dispatcher.grid.host.cwd().cloned(), Some(std::path::PathBuf::from("/var/log")));
     }
 
     #[test]
@@ -677,27 +677,27 @@ use super::sgr::xterm_256_to_rgb;
         let c = dispatcher.grid.cell(0, 5);
         assert_eq!((c.attr >> 8) & 0x7, 3);
         assert_ne!(c.attr & 2, 0);
-        assert_eq!(dispatcher.grid.extras.ul_color, 0);
+        assert_eq!(dispatcher.grid.extras.ul_color(), 0);
 
         // OSC 8, OSC 9;4, OSC 133, OSC 777
         parser.advance(&mut dispatcher, b"\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\");
-        assert_eq!(dispatcher.grid.extras.hyperlinks, vec!["https://example.com".to_string()]);
-        assert_eq!(dispatcher.grid.extras.active_hyperlink, None);
+        assert_eq!(dispatcher.grid.extras.hyperlinks(), &["https://example.com".to_string()]);
+        assert_eq!(dispatcher.grid.extras.active_hyperlink(), None);
 
         parser.advance(&mut dispatcher, b"\x1b]9;4;1;42\x07");
-        assert_eq!(dispatcher.grid.host.osc9_progress, Some((1, 42)));
+        assert_eq!(dispatcher.grid.host.osc9_progress(), Some((1, 42)));
         parser.advance(&mut dispatcher, b"\x1b]9;4;0\x07");
-        assert_eq!(dispatcher.grid.host.osc9_progress, None);
+        assert_eq!(dispatcher.grid.host.osc9_progress(), None);
 
         parser.advance(&mut dispatcher, b"\x1b]133;A\x07\x1b]133;D;0\x07");
-        assert_eq!(dispatcher.grid.host.semantic_prompts.len(), 2);
-        assert_eq!(dispatcher.grid.host.semantic_prompts[1].1, b'D');
-        assert_eq!(dispatcher.grid.host.semantic_prompts[1].2, Some(0));
+        assert_eq!(dispatcher.grid.host.semantic_prompts().len(), 2);
+        assert_eq!(dispatcher.grid.host.semantic_prompts()[1].1, b'D');
+        assert_eq!(dispatcher.grid.host.semantic_prompts()[1].2, Some(0));
 
         parser.advance(&mut dispatcher, b"\x1b]777;notify;Build;Done\x07");
         assert_eq!(
-            dispatcher.grid.host.pending_events,
-            vec![HostEvent::Notification { title: "Build".into(), msg: "Done".into() }]
+            dispatcher.grid.host.pending_events(),
+            &[HostEvent::Notification { title: "Build".into(), msg: "Done".into() }]
         );
     }
 
@@ -764,16 +764,16 @@ use super::sgr::xterm_256_to_rgb;
         let n3 = rustix::io::read(&pipe_r, &mut buf).unwrap();
         assert_eq!(&buf[..n3], b"\x1b[?997;1n");
 
-        dispatcher.grid.host.is_light_theme = true;
+        dispatcher.grid.host.set_light_theme(true);
         parser.advance(&mut dispatcher, b"\x1b[?996n");
         let n4 = rustix::io::read(&pipe_r, &mut buf).unwrap();
         assert_eq!(&buf[..n4], b"\x1b[?997;2n");
 
         // OSC 22 pointer shape & modifyOtherKeys (must not alter Pen)
         parser.advance(&mut dispatcher, b"\x1b]22;pointer\x1b\\\x1b[>4;2m");
-        assert_eq!(dispatcher.grid.host.pointer_shape.as_deref(), Some("pointer"));
-        assert_eq!(dispatcher.grid.host.pending_events, vec![HostEvent::PointerShape("pointer".into())]);
-        assert_eq!(dispatcher.grid.modes.modify_other_keys, 2);
+        assert_eq!(dispatcher.grid.host.pointer_shape(), Some("pointer"));
+        assert_eq!(dispatcher.grid.host.pending_events(), &[HostEvent::PointerShape("pointer".into())]);
+        assert_eq!(dispatcher.grid.modes.modify_other_keys(), 2);
         assert_eq!(dispatcher.grid.cursor.pen, Pen::DEFAULT);
     }
 
@@ -794,14 +794,14 @@ use super::sgr::xterm_256_to_rgb;
 
         // Sixel DCS
         parser.advance(&mut dispatcher, b"\x1bP0;1q\"1;1;10;10#0~-\x1b\\");
-        assert_eq!(dispatcher.grid.host.pending_events.len(), 1);
-        assert!(matches!(&dispatcher.grid.host.pending_events[0], HostEvent::Sixel(seq) if seq.starts_with(b"\x1bP0;1q")));
+        assert_eq!(dispatcher.grid.host.pending_events().len(), 1);
+        assert!(matches!(&dispatcher.grid.host.pending_events()[0], HostEvent::Sixel(seq) if seq.starts_with(b"\x1bP0;1q")));
 
         // Mode 2027 grapheme clustering: ZWJ family/coder emoji stays in 1 cell
         parser.advance(&mut dispatcher, "\x1b[?2027h👨\u{200D}💻".as_bytes());
         assert!(dispatcher.grid.modes.grapheme_clustering());
         let c = dispatcher.grid.cell(0, 0);
-        assert_ne!(c.flags & FLAG_GRAPHEME, 0);
+        assert_ne!(c.flags & crate::cell::FLAG_GRAPHEME, 0);
         assert_eq!(dispatcher.grid.extras.grapheme_pool()[c.codepoint as usize], "👨\u{200D}💻");
         assert_eq!(dispatcher.grid.cursor.col, 2); // Wide emoji = 2 cols, NOT 4
     }

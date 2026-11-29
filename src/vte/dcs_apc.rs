@@ -1,7 +1,7 @@
 use crate::parser::CsiParams;
 
 use super::host::{HostBridge, HostEvent};
-use super::write_pty_response;
+use super::ReplySink;
 
 fn decode_hex_bytes(hex: &[u8]) -> Option<Vec<u8>> {
     if hex.len() % 2 != 0 {
@@ -27,12 +27,12 @@ fn encode_hex_bytes(bytes: &[u8]) -> String {
 }
 
 /// Short-lived borrowing handler for DCS (Sixel, XTGETTCAP) and APC (Kitty Graphics) sequences.
-pub(super) struct DcsApcHandler<'a> {
+pub(super) struct DcsApcHandler<'a, R: ReplySink> {
     pub(super) host: &'a mut HostBridge,
-    pub(super) pty_master_fd: i32,
+    pub(super) reply: R,
 }
 
-impl<'a> DcsApcHandler<'a> {
+impl<'a, R: ReplySink> DcsApcHandler<'a, R> {
     pub(super) fn dispatch_apc(&mut self, payload: &[u8]) {
         if payload.first() == Some(&b'G') {
             let header = payload[1..].split(|&b| b == b';').next().unwrap_or(b"");
@@ -54,7 +54,7 @@ impl<'a> DcsApcHandler<'a> {
             if action == b'q' {
                 if quiet < 2 {
                     let resp = format!("\x1b_Gi={};OK\x1b\\", id);
-                    write_pty_response(self.pty_master_fd, resp.as_bytes());
+                    self.reply.write_reply(resp.as_bytes());
                 }
             } else {
                 self.host.push_event(HostEvent::ApcForward(payload.to_vec()));
@@ -102,7 +102,7 @@ impl<'a> DcsApcHandler<'a> {
                     Some(v) => format!("\x1bP1+r{}={}\x1b\\", hex_key, encode_hex_bytes(v)),
                     None => format!("\x1bP0+r{}\x1b\\", hex_key),
                 };
-                write_pty_response(self.pty_master_fd, resp.as_bytes());
+                self.reply.write_reply(resp.as_bytes());
             }
         }
     }

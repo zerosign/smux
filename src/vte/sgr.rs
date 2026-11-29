@@ -1,4 +1,3 @@
-use crate::cell::{FLAG_HYPERLINK, FLAG_UL_COLOR};
 use crate::parser::CsiParams;
 use crate::pen::Pen;
 
@@ -82,7 +81,7 @@ impl<'a> SgrHandler<'a> {
             match code {
                 0 => {
                     *self.pen = Pen::DEFAULT;
-                    self.extras.ul_color = 0;
+                    self.extras.set_ul_color(0);
                 }
                 1 => self.pen.attr |= 1,
                 4 => {
@@ -107,11 +106,11 @@ impl<'a> SgrHandler<'a> {
                 27 => self.pen.attr &= !4,
                 58 => {
                     if let Some((color, consumed)) = parse_sgr_color(params, i) {
-                        self.extras.ul_color = color;
+                        self.extras.set_ul_color(color);
                         i += consumed;
                     }
                 }
-                59 => self.extras.ul_color = 0,
+                59 => self.extras.set_ul_color(0),
                 30..=37 => self.pen.fg = crate::pen::color::ansi((code - 30) as u8),
                 39 => self.pen.fg = crate::pen::color::DEFAULT_FG,
                 40..=47 => self.pen.bg = crate::pen::color::ansi((code - 40) as u8),
@@ -138,13 +137,6 @@ impl<'a> SgrHandler<'a> {
             *self.pen = Pen::DEFAULT;
         }
         self.pen.update_template();
-        let mut flags = 0u8;
-        if self.extras.ul_color != 0 {
-            flags |= FLAG_UL_COLOR;
-        }
-        if self.extras.active_hyperlink.is_some() {
-            flags |= FLAG_HYPERLINK;
-        }
-        self.pen.ascii_template.flags = flags;
+        self.pen.ascii_template.flags = self.extras.pen_flags();
     }
 }

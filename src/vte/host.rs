@@ -1,11 +1,10 @@
 use std::path::PathBuf;
 
-use crate::cell::{FLAG_HYPERLINK, FLAG_UL_COLOR};
 use crate::osc_7501::{parse_osc_7501, PaneRecordStore};
 
 use super::extras::CellExtras;
 use super::screen::CursorState;
-use super::write_pty_response;
+use super::ReplySink;
 
 /// Frame-transient host-terminal output event emitted during PTY parsing and drained on render.
 #[derive(Debug, PartialEq, Eq)]
@@ -19,13 +18,13 @@ pub enum HostEvent {
 /// Host-terminal & UI metadata emitted/tracked per pane (OSC titles, CWD, progress, Sixel, APC).
 #[derive(Default)]
 pub struct HostBridge {
-    pub(super) title: String,
-    pub(super) cwd: Option<PathBuf>,
-    pub(super) semantic_prompts: Vec<(usize, u8, Option<i32>)>,
-    pub(super) osc9_progress: Option<(u8, u8)>,
-    pub(super) pointer_shape: Option<String>,
-    pub(super) pending_events: Vec<HostEvent>,
-    pub(super) is_light_theme: bool,
+    title: String,
+    cwd: Option<PathBuf>,
+    semantic_prompts: Vec<(usize, u8, Option<i32>)>,
+    osc9_progress: Option<(u8, u8)>,
+    pointer_shape: Option<String>,
+    pending_events: Vec<HostEvent>,
+    is_light_theme: bool,
 }
 
 impl HostBridge {
@@ -33,6 +32,8 @@ impl HostBridge {
     pub fn cwd(&self) -> Option<&PathBuf> { self.cwd.as_ref() }
     #[inline(always)]
     pub fn osc9_progress(&self) -> Option<(u8, u8)> { self.osc9_progress }
+    #[inline(always)]
+    pub fn is_light_theme(&self) -> bool { self.is_light_theme }
     #[inline(always)]
     pub fn set_light_theme(&mut self, is_light: bool) { self.is_light_theme = is_light; }
     #[inline(always)]
@@ -51,6 +52,13 @@ impl HostBridge {
         self.cwd = cwd;
     }
 
+    #[cfg(test)]
+    pub(crate) fn semantic_prompts(&self) -> &[(usize, u8, Option<i32>)] { &self.semantic_prompts }
+    #[cfg(test)]
+    pub(crate) fn pointer_shape(&self) -> Option<&str> { self.pointer_shape.as_deref() }
+    #[cfg(test)]
+    pub(crate) fn pending_events(&self) -> &[HostEvent] { &self.pending_events }
+
     pub fn clear_on_reset(&mut self) {
         let is_light = self.is_light_theme;
         *self = Self::default();
@@ -59,26 +67,19 @@ impl HostBridge {
 }
 
 /// Short-lived borrowing handler for OSC sequences (titles, CWD, hyperlinks, progress, clipboard, prompts).
-pub(super) struct OscHandler<'a> {
+pub(super) struct OscHandler<'a, R: ReplySink> {
     pub(super) host: &'a mut HostBridge,
     pub(super) extras: &'a mut CellExtras,
     pub(super) cursor: &'a mut CursorState,
     pub(super) scrollback_head: usize,
     pub(super) status_store: &'a mut PaneRecordStore,
-    pub(super) pty_master_fd: i32,
+    pub(super) reply: R,
 }
 
-impl<'a> OscHandler<'a> {
+impl<'a, R: ReplySink> OscHandler<'a, R> {
     fn sync_pen_flags(&mut self) {
         self.cursor.pen.update_template();
-        let mut flags = 0u8;
-        if self.extras.ul_color != 0 {
-            flags |= FLAG_UL_COLOR;
-        }
-        if self.extras.active_hyperlink.is_some() {
-            flags |= FLAG_HYPERLINK;
-        }
-        self.cursor.pen.ascii_template.flags = flags;
+        self.cursor.pen.ascii_template.flags = self.extras.pen_flags();
     }
 
     pub(super) fn dispatch(&mut self, osc_num: u32, payload: &[u8]) {
@@ -100,15 +101,7 @@ impl<'a> OscHandler<'a> {
                 // OSC 8: Hyperlinks (\x1b]8;<params>;<uri>\x1b\)
                 let Ok(s) = std::str::from_utf8(payload) else { return; };
                 let Some((_params, uri)) = s.split_once(';') else { return; };
-                if uri.is_empty() {
-                    self.extras.active_hyperlink = None;
-                } else if let Some(idx) = self.extras.hyperlinks.iter().position(|u| u == uri) {
-                    self.extras.active_hyperlink = Some(idx as u16);
-                } else if self.extras.hyperlinks.len() < u16::MAX as usize {
-                    let idx = self.extras.hyperlinks.len() as u16;
-                    self.extras.hyperlinks.push(uri.to_string());
-                    self.extras.active_hyperlink = Some(idx);
-                }
+                self.extras.set_hyperlink(uri);
                 self.sync_pen_flags();
             }
             9 => {
@@ -156,7 +149,7 @@ impl<'a> OscHandler<'a> {
                 let Some((target, data)) = s.split_once(';') else { return; };
                 if data == "?" {
                     let response = format!("\x1b]52;{};\x1b\\", target);
-                    write_pty_response(self.pty_master_fd, response.as_bytes());
+                    self.reply.write_reply(response.as_bytes());
                 }
             }
             0 | 2 => {
@@ -174,7 +167,7 @@ impl<'a> OscHandler<'a> {
             }
             10 => {
                 if payload == b"?" {
-                    write_pty_response(self.pty_master_fd, b"\x1b]10;rgb:ffff/ffff/ffff\x1b\\");
+                    self.reply.write_reply(b"\x1b]10;rgb:ffff/ffff/ffff\x1b\\");
                 }
             }
             11 => {
@@ -192,7 +185,7 @@ impl<'a> OscHandler<'a> {
                         "\x1b]11;rgb:{:02x}{:02x}/{:02x}{:02x}/{:02x}{:02x}\x1b\\",
                         r, r, g, g, b, b
                     );
-                    write_pty_response(self.pty_master_fd, response.as_bytes());
+                    self.reply.write_reply(response.as_bytes());
                 }
             }
             _ => {}
