@@ -18,6 +18,7 @@ use crate::parser::{CsiParams, TerminalHandler};
 use crate::pen::Pen;
 use crate::ring::Buffer;
 
+pub use host::HostEvent;
 use dcs_apc::DcsApcHandler;
 use extras::CellExtras;
 use host::{HostBridge, OscHandler};
@@ -68,7 +69,7 @@ impl PaneGrid {
     #[inline(always)]
     pub fn has_extras(&self) -> bool { !self.extras.is_empty() }
     #[inline(always)]
-    pub fn grapheme_pool(&self) -> &[String] { self.extras.grapheme_pool.as_slice() }
+    pub fn grapheme_pool(&self) -> &[String] { self.extras.grapheme_pool() }
 
     #[cfg(test)]
     pub(crate) fn modes_mut(&mut self) -> &mut TerminalModes { &mut self.modes }
@@ -145,7 +146,6 @@ impl PaneGrid {
     #[inline(always)]
     pub fn update_fast_ascii_flag(&mut self) {
         let is_ascii_cs = self.charset.is_ascii();
-        self.charset.is_ascii_active = is_ascii_cs;
         self.fast_ascii_eligible = is_ascii_cs && !self.modes.insert_mode;
     }
 
@@ -529,8 +529,11 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                 }
                 self.grid.cursor.col += to_write;
                 self.grid.last_graphic_char = Some(chunk[to_write - 1] as char);
-                self.grid.extras.last_cell_pos = Some((self.grid.screen.row_map[cur_row], self.grid.cursor.col.saturating_sub(1)));
-                self.grid.extras.pending_zwj = false;
+                if self.grid.modes.grapheme_clustering {
+                    let g = self.grid.extras.graphemes_mut();
+                    g.last_cell_pos = Some((self.grid.screen.row_map[cur_row], self.grid.cursor.col.saturating_sub(1)));
+                    g.pending_zwj = false;
+                }
                 self.viewport.cursor_col = self.grid.cursor.col as u16;
                 self.viewport.cursor_row = cur_row as u16;
             }
@@ -581,25 +584,28 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
         let is_extender = c == '\u{200D}'
             || matches!(c, '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}' | '\u{1F3FB}'..='\u{1F3FF}')
             || char_w == 0;
-        if self.grid.modes.grapheme_clustering && (is_extender || self.grid.extras.pending_zwj) {
-            if let Some((phys_r, col)) = self.grid.extras.last_cell_pos {
+        let pending_zwj = self.grid.modes.grapheme_clustering
+            && self.grid.extras.graphemes.as_ref().map_or(false, |g| g.pending_zwj);
+        if self.grid.modes.grapheme_clustering && (is_extender || pending_zwj) {
+            if let Some((phys_r, col)) = self.grid.extras.graphemes.as_ref().and_then(|g| g.last_cell_pos) {
                 let idx = phys_r * self.grid.screen.width + col;
                 if idx < self.grid.screen.cells.len() {
                     let existing = &mut self.grid.screen.cells[idx];
+                    let g = self.grid.extras.graphemes_mut();
                     if (existing.flags & FLAG_GRAPHEME) != 0 {
-                        if let Some(s) = self.grid.extras.grapheme_pool.get_mut(existing.codepoint as usize) {
+                        if let Some(s) = g.pool.get_mut(existing.codepoint as usize) {
                             s.push(c);
                         }
                     } else if let Some(base_ch) = char::from_u32(existing.codepoint) {
                         let mut cluster = String::with_capacity(8);
                         cluster.push(base_ch);
                         cluster.push(c);
-                        let pool_id = self.grid.extras.grapheme_pool.len() as u32;
-                        self.grid.extras.grapheme_pool.push(cluster);
+                        let pool_id = g.pool.len() as u32;
+                        g.pool.push(cluster);
                         existing.codepoint = pool_id;
                         existing.flags |= FLAG_GRAPHEME;
                     }
-                    self.grid.extras.pending_zwj = c == '\u{200D}';
+                    g.pending_zwj = c == '\u{200D}';
                     self.viewport.damage.mark_row(self.grid.cursor.row.min(self.grid.screen.height.saturating_sub(1)));
                     return;
                 }
@@ -610,7 +616,9 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
         } else if char_w == 0 {
             return;
         }
-        self.grid.extras.pending_zwj = false;
+        if let Some(ref mut g) = self.grid.extras.graphemes {
+            g.pending_zwj = false;
+        }
 
         if self.grid.cursor.row >= self.grid.screen.height {
             self.grid.cursor.row = self.grid.screen.height.saturating_sub(1);
@@ -657,7 +665,9 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             self.grid.screen.cells[idx] = cell;
             let phys_r = self.grid.screen.row_map[self.grid.cursor.row];
             self.grid.record_cell_extras(phys_r, self.grid.cursor.col);
-            self.grid.extras.last_cell_pos = Some((phys_r, self.grid.cursor.col));
+            if self.grid.modes.grapheme_clustering {
+                self.grid.extras.graphemes_mut().last_cell_pos = Some((phys_r, self.grid.cursor.col));
+            }
 
             if char_w == 2 {
                 self.grid.mark_row_wide(self.grid.cursor.row);

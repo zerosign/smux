@@ -19,7 +19,7 @@ use crate::ring::Buffer;
 use crate::simd::{RenderExtras, diff_and_render_rows_with_extras};
 use crate::sink::{FrameBuffer, FrameScope, HostStdout};
 use crate::tabbar::{TabBar, TabBarAction, TabBarPosition};
-use crate::vte::{PaneGrid, VteDispatcher};
+use crate::vte::{HostEvent, PaneGrid, VteDispatcher};
 use crate::render_policy::RenderGovernor;
 use crate::theme::Theme;
 
@@ -2115,31 +2115,33 @@ impl Session {
         // Forward active-pane host OSC notifications, progress, and Kitty Graphics APCs
         let active_tab = &mut self.tabs[self.active_tab_idx];
         if let Some(pane) = active_tab.panes.get_mut(&active_tab.active_pane_id) {
-            for (title, msg) in pane.grid.host_mut().drain_notifications() {
-                let seq = format!("\x1b]777;notify;{};{}\x07", title, msg);
-                self.frame_buffer.write_str(&seq);
-            }
             if let Some((state, progress)) = pane.grid.host().osc9_progress() {
                 let seq = format!("\x1b]9;4;{};{}\x07", state, progress);
                 self.frame_buffer.write_str(&seq);
             }
-            for apc in pane.grid.host_mut().drain_apc_forwards() {
-                self.frame_buffer.extend_from_slice(b"\x1b_");
-                self.frame_buffer.extend_from_slice(&apc);
-                self.frame_buffer.extend_from_slice(b"\x1b\\");
-            }
-            if let Some(shape) = pane.grid.host_mut().take_pointer_shape() {
-                let seq = format!("\x1b]22;{}\x1b\\", shape);
-                self.frame_buffer.write_str(&seq);
-            }
-            if pane.grid.host().has_pending_sixels() {
-                let (base_x, base_y) = pane.content_origin(is_single_pane);
-                let (cw, ch) = pane.content_size(is_single_pane);
-                let sx = base_x + (pane.grid.cursor_col() as u16).min(cw.saturating_sub(1));
-                let sy = base_y + (pane.grid.cursor_row() as u16).min(ch.saturating_sub(1));
-                for sixel in pane.grid.host_mut().drain_sixels() {
-                    self.frame_buffer.write_cursor_move(sy + 1, sx + 1);
-                    self.frame_buffer.extend_from_slice(&sixel);
+            let (base_x, base_y) = pane.content_origin(is_single_pane);
+            let (cw, ch) = pane.content_size(is_single_pane);
+            let sx = base_x + (pane.grid.cursor_col() as u16).min(cw.saturating_sub(1));
+            let sy = base_y + (pane.grid.cursor_row() as u16).min(ch.saturating_sub(1));
+            for event in pane.grid.host_mut().drain_events() {
+                match event {
+                    HostEvent::Notification { title, msg } => {
+                        let seq = format!("\x1b]777;notify;{};{}\x07", title, msg);
+                        self.frame_buffer.write_str(&seq);
+                    }
+                    HostEvent::ApcForward(apc) => {
+                        self.frame_buffer.extend_from_slice(b"\x1b_");
+                        self.frame_buffer.extend_from_slice(&apc);
+                        self.frame_buffer.extend_from_slice(b"\x1b\\");
+                    }
+                    HostEvent::PointerShape(shape) => {
+                        let seq = format!("\x1b]22;{}\x1b\\", shape);
+                        self.frame_buffer.write_str(&seq);
+                    }
+                    HostEvent::Sixel(sixel) => {
+                        self.frame_buffer.write_cursor_move(sy + 1, sx + 1);
+                        self.frame_buffer.extend_from_slice(&sixel);
+                    }
                 }
             }
         }

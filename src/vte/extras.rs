@@ -1,5 +1,13 @@
 use std::collections::HashMap;
 
+/// Lazy state for `Mode 2027` grapheme clustering (only allocated when Mode 2027 is active).
+#[derive(Default)]
+pub(super) struct GraphemeState {
+    pub(super) pool: Vec<String>,
+    pub(super) last_cell_pos: Option<(usize, usize)>,
+    pub(super) pending_zwj: bool,
+}
+
 /// Sparse sidecar storage for `SGR 58`, `OSC 8` hyperlinks, and `Mode 2027` grapheme clusters.
 #[derive(Default)]
 pub struct CellExtras {
@@ -8,15 +16,25 @@ pub struct CellExtras {
     pub(super) hyperlinks: Vec<String>,
     pub(super) active_hyperlink: Option<u16>,
     pub(super) hyperlink_cells: HashMap<(usize, usize), u16>,
-    pub(super) grapheme_pool: Vec<String>,
-    pub(super) last_cell_pos: Option<(usize, usize)>,
-    pub(super) pending_zwj: bool,
+    pub(super) graphemes: Option<Box<GraphemeState>>,
 }
 
 impl CellExtras {
     #[inline(always)]
     pub fn is_empty(&self) -> bool {
-        self.ul_colors.is_empty() && self.hyperlink_cells.is_empty() && self.grapheme_pool.is_empty()
+        self.ul_colors.is_empty()
+            && self.hyperlink_cells.is_empty()
+            && self.graphemes.as_ref().map_or(true, |g| g.pool.is_empty())
+    }
+
+    #[inline(always)]
+    pub fn grapheme_pool(&self) -> &[String] {
+        self.graphemes.as_deref().map_or(&[], |g| g.pool.as_slice())
+    }
+
+    #[inline(always)]
+    pub(super) fn graphemes_mut(&mut self) -> &mut GraphemeState {
+        self.graphemes.get_or_insert_with(Default::default)
     }
 
     #[inline(always)]
@@ -49,8 +67,6 @@ impl CellExtras {
         self.hyperlinks.clear();
         self.active_hyperlink = None;
         self.hyperlink_cells.clear();
-        self.grapheme_pool.clear();
-        self.last_cell_pos = None;
-        self.pending_zwj = false;
+        self.graphemes = None;
     }
 }

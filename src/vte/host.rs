@@ -7,6 +7,15 @@ use super::extras::CellExtras;
 use super::screen::CursorState;
 use super::write_pty_response;
 
+/// Frame-transient host-terminal output event emitted during PTY parsing and drained on render.
+#[derive(Debug, PartialEq, Eq)]
+pub enum HostEvent {
+    Notification { title: String, msg: String },
+    ApcForward(Vec<u8>),
+    PointerShape(String),
+    Sixel(Vec<u8>),
+}
+
 /// Host-terminal & UI metadata emitted/tracked per pane (OSC titles, CWD, progress, Sixel, APC).
 #[derive(Default)]
 pub struct HostBridge {
@@ -14,11 +23,8 @@ pub struct HostBridge {
     pub(super) cwd: Option<PathBuf>,
     pub(super) semantic_prompts: Vec<(usize, u8, Option<i32>)>,
     pub(super) osc9_progress: Option<(u8, u8)>,
-    pub(super) pending_notifications: Vec<(String, String)>,
-    pub(super) pending_apc_forwards: Vec<Vec<u8>>,
     pub(super) pointer_shape: Option<String>,
-    pub(super) pending_pointer_shape: Option<String>,
-    pub(super) pending_sixels: Vec<Vec<u8>>,
+    pub(super) pending_events: Vec<HostEvent>,
     pub(super) is_light_theme: bool,
 }
 
@@ -30,22 +36,14 @@ impl HostBridge {
     #[inline(always)]
     pub fn set_light_theme(&mut self, is_light: bool) { self.is_light_theme = is_light; }
     #[inline(always)]
-    pub fn drain_notifications(&mut self) -> std::vec::Drain<'_, (String, String)> {
-        self.pending_notifications.drain(..)
+    pub fn drain_events(&mut self) -> std::vec::Drain<'_, HostEvent> {
+        self.pending_events.drain(..)
     }
-    #[inline(always)]
-    pub fn drain_apc_forwards(&mut self) -> std::vec::Drain<'_, Vec<u8>> {
-        self.pending_apc_forwards.drain(..)
-    }
-    #[inline(always)]
-    pub fn take_pointer_shape(&mut self) -> Option<String> {
-        self.pending_pointer_shape.take()
-    }
-    #[inline(always)]
-    pub fn has_pending_sixels(&self) -> bool { !self.pending_sixels.is_empty() }
-    #[inline(always)]
-    pub fn drain_sixels(&mut self) -> std::vec::Drain<'_, Vec<u8>> {
-        self.pending_sixels.drain(..)
+
+    pub(super) fn push_event(&mut self, event: HostEvent) {
+        if self.pending_events.len() < 96 {
+            self.pending_events.push(event);
+        }
     }
 
     #[cfg(test)]
@@ -154,10 +152,7 @@ impl<'a> OscHandler<'a> {
                     if parts.next() == Some("notify") {
                         let title = parts.next().unwrap_or("").to_string();
                         let msg = parts.next().unwrap_or("").to_string();
-                        if self.host.pending_notifications.len() >= 16 {
-                            self.host.pending_notifications.remove(0);
-                        }
-                        self.host.pending_notifications.push((title, msg));
+                        self.host.push_event(HostEvent::Notification { title, msg });
                     }
                 }
             }
@@ -182,7 +177,7 @@ impl<'a> OscHandler<'a> {
                 if let Ok(shape) = std::str::from_utf8(payload) {
                     let shape_s = shape.to_string();
                     self.host.pointer_shape = if shape_s.is_empty() { None } else { Some(shape_s.clone()) };
-                    self.host.pending_pointer_shape = Some(shape_s);
+                    self.host.push_event(HostEvent::PointerShape(shape_s));
                 }
             }
             10 => {

@@ -1,6 +1,6 @@
 use crate::parser::CsiParams;
 
-use super::host::HostBridge;
+use super::host::{HostBridge, HostEvent};
 use super::write_pty_response;
 
 fn decode_hex_bytes(hex: &[u8]) -> Option<Vec<u8>> {
@@ -56,8 +56,8 @@ impl<'a> DcsApcHandler<'a> {
                     let resp = format!("\x1b_Gi={};OK\x1b\\", id);
                     write_pty_response(self.pty_master_fd, resp.as_bytes());
                 }
-            } else if self.host.pending_apc_forwards.len() < 64 {
-                self.host.pending_apc_forwards.push(payload.to_vec());
+            } else {
+                self.host.push_event(HostEvent::ApcForward(payload.to_vec()));
             }
             log::trace!("Kitty Graphics APC action={} id={} ({} bytes)", action as char, id, payload.len());
         }
@@ -66,20 +66,18 @@ impl<'a> DcsApcHandler<'a> {
     pub(super) fn dispatch_dcs(&mut self, params: &CsiParams, intermediates: &[u8], action: u8, payload: &[u8]) {
         // Sixel Graphics: DCS P1 ; P2 ; P3 q <sixel_data> ST
         if intermediates.is_empty() && action == b'q' {
-            if self.host.pending_sixels.len() < 16 {
-                let mut seq = Vec::with_capacity(payload.len() + 24);
-                seq.extend_from_slice(b"\x1bP");
-                for idx in 0..params.len() {
-                    if idx > 0 {
-                        seq.push(b';');
-                    }
-                    seq.extend_from_slice(params.values[idx].to_string().as_bytes());
+            let mut seq = Vec::with_capacity(payload.len() + 24);
+            seq.extend_from_slice(b"\x1bP");
+            for idx in 0..params.len() {
+                if idx > 0 {
+                    seq.push(b';');
                 }
-                seq.push(b'q');
-                seq.extend_from_slice(payload);
-                seq.extend_from_slice(b"\x1b\\");
-                self.host.pending_sixels.push(seq);
+                seq.extend_from_slice(params.values[idx].to_string().as_bytes());
             }
+            seq.push(b'q');
+            seq.extend_from_slice(payload);
+            seq.extend_from_slice(b"\x1b\\");
+            self.host.push_event(HostEvent::Sixel(seq));
             return;
         }
         // XTGETTCAP: DCS + q <hex-cap>[;<hex-cap>...] ST

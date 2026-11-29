@@ -234,7 +234,6 @@ pub struct CharsetState {
     pub(super) g0: Charset,
     pub(super) g1: Charset,
     pub(super) active: u8,
-    pub(super) is_ascii_active: bool,
 }
 
 impl Default for CharsetState {
@@ -243,7 +242,6 @@ impl Default for CharsetState {
             g0: Charset::Ascii,
             g1: Charset::Ascii,
             active: 0,
-            is_ascii_active: true,
         }
     }
 }

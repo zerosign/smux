@@ -695,7 +695,10 @@ use super::sgr::xterm_256_to_rgb;
         assert_eq!(dispatcher.grid.host.semantic_prompts[1].2, Some(0));
 
         parser.advance(&mut dispatcher, b"\x1b]777;notify;Build;Done\x07");
-        assert_eq!(dispatcher.grid.host.pending_notifications, vec![("Build".into(), "Done".into())]);
+        assert_eq!(
+            dispatcher.grid.host.pending_events,
+            vec![HostEvent::Notification { title: "Build".into(), msg: "Done".into() }]
+        );
     }
 
     #[test]
@@ -769,7 +772,7 @@ use super::sgr::xterm_256_to_rgb;
         // OSC 22 pointer shape & modifyOtherKeys (must not alter Pen)
         parser.advance(&mut dispatcher, b"\x1b]22;pointer\x1b\\\x1b[>4;2m");
         assert_eq!(dispatcher.grid.host.pointer_shape.as_deref(), Some("pointer"));
-        assert_eq!(dispatcher.grid.host.pending_pointer_shape.as_deref(), Some("pointer"));
+        assert_eq!(dispatcher.grid.host.pending_events, vec![HostEvent::PointerShape("pointer".into())]);
         assert_eq!(dispatcher.grid.modes.modify_other_keys, 2);
         assert_eq!(dispatcher.grid.cursor.pen, Pen::DEFAULT);
     }
@@ -791,14 +794,14 @@ use super::sgr::xterm_256_to_rgb;
 
         // Sixel DCS
         parser.advance(&mut dispatcher, b"\x1bP0;1q\"1;1;10;10#0~-\x1b\\");
-        assert_eq!(dispatcher.grid.host.pending_sixels.len(), 1);
-        assert!(dispatcher.grid.host.pending_sixels[0].starts_with(b"\x1bP0;1q"));
+        assert_eq!(dispatcher.grid.host.pending_events.len(), 1);
+        assert!(matches!(&dispatcher.grid.host.pending_events[0], HostEvent::Sixel(seq) if seq.starts_with(b"\x1bP0;1q")));
 
         // Mode 2027 grapheme clustering: ZWJ family/coder emoji stays in 1 cell
         parser.advance(&mut dispatcher, "\x1b[?2027h👨\u{200D}💻".as_bytes());
         assert!(dispatcher.grid.modes.grapheme_clustering);
         let c = dispatcher.grid.cell(0, 0);
         assert_ne!(c.flags & FLAG_GRAPHEME, 0);
-        assert_eq!(dispatcher.grid.extras.grapheme_pool[c.codepoint as usize], "👨\u{200D}💻");
+        assert_eq!(dispatcher.grid.extras.grapheme_pool()[c.codepoint as usize], "👨\u{200D}💻");
         assert_eq!(dispatcher.grid.cursor.col, 2); // Wide emoji = 2 cols, NOT 4
     }
