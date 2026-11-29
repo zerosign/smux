@@ -104,6 +104,148 @@ pub struct SavedPrimaryGrid {
     pub cursor_row: usize,
 }
 
+/// Grouped DEC / xterm / Kitty terminal mode flags and stacks for a pane.
+pub struct TerminalModes {
+    pub mouse_reporting: bool,
+    pub alternate_screen: bool,
+    pub cursor_key_mode: bool,
+    pub auto_wrap: bool,
+    pub bracketed_paste: bool,
+    pub focus_reporting: bool,
+    pub insert_mode: bool,
+    pub origin_mode: bool,
+    pub sync_output: bool,
+    pub in_band_resize: bool,
+    pub color_scheme_reporting: bool,
+    pub grapheme_clustering: bool,
+    pub modify_other_keys: u8,
+    /// XTSAVE (`CSI ? P s s`): last saved value per DEC private mode.
+    pub xtsaved_dec: Vec<(u16, bool)>,
+    pub kitty_kbd_stack: Vec<u8>,
+}
+
+impl Default for TerminalModes {
+    fn default() -> Self {
+        Self {
+            mouse_reporting: false,
+            alternate_screen: false,
+            cursor_key_mode: false,
+            auto_wrap: true,
+            bracketed_paste: false,
+            focus_reporting: false,
+            insert_mode: false,
+            origin_mode: false,
+            sync_output: false,
+            in_band_resize: false,
+            color_scheme_reporting: false,
+            grapheme_clustering: false,
+            modify_other_keys: 0,
+            xtsaved_dec: Vec::new(),
+            kitty_kbd_stack: Vec::new(),
+        }
+    }
+}
+
+impl TerminalModes {
+    /// Resets modes affected by `DECSTR` (`CSI ! p`) without touching `alternate_screen` or `xtsaved_dec`.
+    pub fn reset_soft(&mut self) {
+        self.mouse_reporting = false;
+        self.cursor_key_mode = false;
+        self.auto_wrap = true;
+        self.bracketed_paste = false;
+        self.focus_reporting = false;
+        self.insert_mode = false;
+        self.origin_mode = false;
+        self.in_band_resize = false;
+        self.color_scheme_reporting = false;
+        self.grapheme_clustering = false;
+        self.modify_other_keys = 0;
+    }
+
+    /// Full reset for `RIS` (`ESC c`).
+    pub fn reset_hard(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// Sparse sidecar storage for `SGR 58`, `OSC 8` hyperlinks, and `Mode 2027` grapheme clusters.
+#[derive(Default)]
+pub struct CellExtras {
+    pub ul_color: u32,
+    pub ul_colors: std::collections::HashMap<(usize, usize), u32>,
+    pub hyperlinks: Vec<String>,
+    pub active_hyperlink: Option<u16>,
+    pub hyperlink_cells: std::collections::HashMap<(usize, usize), u16>,
+    pub grapheme_pool: Vec<String>,
+    pub last_cell_pos: Option<(usize, usize)>,
+    pub pending_zwj: bool,
+}
+
+impl CellExtras {
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.ul_colors.is_empty() && self.hyperlink_cells.is_empty() && self.grapheme_pool.is_empty()
+    }
+
+    #[inline(always)]
+    pub fn clear_row(&mut self, phys_r: usize) {
+        if !self.ul_colors.is_empty() {
+            self.ul_colors.retain(|&(r, _), _| r != phys_r);
+        }
+        if !self.hyperlink_cells.is_empty() {
+            self.hyperlink_cells.retain(|&(r, _), _| r != phys_r);
+        }
+    }
+
+    #[inline(always)]
+    pub fn record_cell(&mut self, phys_r: usize, col: usize) {
+        if self.ul_color != 0 {
+            self.ul_colors.insert((phys_r, col), self.ul_color);
+        } else if !self.ul_colors.is_empty() {
+            self.ul_colors.remove(&(phys_r, col));
+        }
+        if let Some(id) = self.active_hyperlink {
+            self.hyperlink_cells.insert((phys_r, col), id);
+        } else if !self.hyperlink_cells.is_empty() {
+            self.hyperlink_cells.remove(&(phys_r, col));
+        }
+    }
+
+    pub fn clear_all(&mut self) {
+        self.ul_color = 0;
+        self.ul_colors.clear();
+        self.hyperlinks.clear();
+        self.active_hyperlink = None;
+        self.hyperlink_cells.clear();
+        self.grapheme_pool.clear();
+        self.last_cell_pos = None;
+        self.pending_zwj = false;
+    }
+}
+
+/// Host-terminal & UI metadata emitted/tracked per pane (OSC titles, CWD, progress, Sixel, APC).
+#[derive(Default)]
+pub struct HostBridge {
+    pub title: String,
+    pub cwd: Option<std::path::PathBuf>,
+    pub semantic_prompts: Vec<(usize, u8, Option<i32>)>,
+    pub osc9_progress: Option<(u8, u8)>,
+    pub pending_notifications: Vec<(String, String)>,
+    pub pending_apc_forwards: Vec<Vec<u8>>,
+    pub pointer_shape: Option<String>,
+    pub pending_pointer_shape: Option<String>,
+    pub pending_sixels: Vec<Vec<u8>>,
+    pub is_light_theme: bool,
+}
+
+impl HostBridge {
+    pub fn clear_on_reset(&mut self) {
+        let is_light = self.is_light_theme;
+        *self = Self::default();
+        self.is_light_theme = is_light;
+    }
+}
+
 pub struct PaneGrid {
     pub cells: Vec<TerminalCell>,
     pub width: usize,
@@ -114,53 +256,22 @@ pub struct PaneGrid {
     pub scroll_bottom: usize,
     pub pen: Pen,
     pub cursor_style: CursorStyle,
-    pub mouse_reporting: bool,
-    pub alternate_screen: bool,
-    pub title: String,
-    pub cwd: Option<std::path::PathBuf>,
     pub pty_master_fd: i32,
     pub g0_charset: Charset,
     pub g1_charset: Charset,
     pub active_charset: u8,
-    pub cursor_key_mode: bool,
-    pub auto_wrap: bool,
-    pub bracketed_paste: bool,
-    pub focus_reporting: bool,
-    pub insert_mode: bool,
-    pub origin_mode: bool,
     pub saved_primary: Option<SavedPrimaryGrid>,
     pub saved_cursor_pos: (usize, usize),
     pub saved_pen: Pen,
     pub row_map: Vec<usize>,
-    pub sync_output: bool,
     pub is_ascii_active: bool,
     pub fast_ascii_eligible: bool,
     pub has_wide_chars: bool,
     pub wide_row_mask: [u64; 4],
-    /// XTSAVE (`CSI ? P s s`): last saved value per DEC private mode.
-    pub xtsaved_dec: Vec<(u16, bool)>,
     pub last_graphic_char: Option<char>,
-    pub ul_color: u32,
-    pub ul_colors: std::collections::HashMap<(usize, usize), u32>,
-    pub hyperlinks: Vec<String>,
-    pub active_hyperlink: Option<u16>,
-    pub hyperlink_cells: std::collections::HashMap<(usize, usize), u16>,
-    pub semantic_prompts: Vec<(usize, u8, Option<i32>)>,
-    pub osc9_progress: Option<(u8, u8)>,
-    pub pending_notifications: Vec<(String, String)>,
-    pub kitty_kbd_stack: Vec<u8>,
-    pub pending_apc_forwards: Vec<Vec<u8>>,
-    pub in_band_resize: bool,
-    pub color_scheme_reporting: bool,
-    pub is_light_theme: bool,
-    pub modify_other_keys: u8,
-    pub pointer_shape: Option<String>,
-    pub pending_pointer_shape: Option<String>,
-    pub pending_sixels: Vec<Vec<u8>>,
-    pub grapheme_clustering: bool,
-    pub grapheme_pool: Vec<String>,
-    pub last_cell_pos: Option<(usize, usize)>,
-    pub pending_zwj: bool,
+    pub modes: TerminalModes,
+    pub extras: CellExtras,
+    pub host: HostBridge,
 }
 
 impl PaneGrid {
@@ -176,52 +287,22 @@ impl PaneGrid {
             scroll_bottom: height.saturating_sub(1),
             pen: Pen::DEFAULT,
             cursor_style: CursorStyle::DEFAULT,
-            mouse_reporting: false,
-            alternate_screen: false,
-            title: String::new(),
-            cwd: None,
             pty_master_fd,
             g0_charset: Charset::Ascii,
             g1_charset: Charset::Ascii,
             active_charset: 0,
-            cursor_key_mode: false,
-            auto_wrap: true,
-            bracketed_paste: false,
-            focus_reporting: false,
-            insert_mode: false,
-            origin_mode: false,
             saved_primary: None,
             saved_cursor_pos: (0, 0),
             saved_pen: Pen::DEFAULT,
             row_map: (0..height).collect(),
-            sync_output: false,
             is_ascii_active: true,
             fast_ascii_eligible: true,
             has_wide_chars: false,
             wide_row_mask: [0; 4],
-            xtsaved_dec: Vec::new(),
             last_graphic_char: None,
-            ul_color: 0,
-            ul_colors: std::collections::HashMap::new(),
-            hyperlinks: Vec::new(),
-            active_hyperlink: None,
-            hyperlink_cells: std::collections::HashMap::new(),
-            semantic_prompts: Vec::new(),
-            osc9_progress: None,
-            pending_notifications: Vec::new(),
-            kitty_kbd_stack: Vec::new(),
-            pending_apc_forwards: Vec::new(),
-            in_band_resize: false,
-            color_scheme_reporting: false,
-            is_light_theme: false,
-            modify_other_keys: 0,
-            pointer_shape: None,
-            pending_pointer_shape: None,
-            pending_sixels: Vec::new(),
-            grapheme_clustering: false,
-            grapheme_pool: Vec::new(),
-            last_cell_pos: None,
-            pending_zwj: false,
+            modes: TerminalModes::default(),
+            extras: CellExtras::default(),
+            host: HostBridge::default(),
         }
     }
 
@@ -229,10 +310,10 @@ impl PaneGrid {
     pub fn sync_pen_flags(&mut self) {
         self.pen.update_template();
         let mut flags = 0u8;
-        if self.ul_color != 0 {
+        if self.extras.ul_color != 0 {
             flags |= FLAG_UL_COLOR;
         }
-        if self.active_hyperlink.is_some() {
+        if self.extras.active_hyperlink.is_some() {
             flags |= FLAG_HYPERLINK;
         }
         self.pen.ascii_template.flags = flags;
@@ -240,26 +321,12 @@ impl PaneGrid {
 
     #[inline(always)]
     pub fn clear_row_extras(&mut self, phys_r: usize) {
-        if !self.ul_colors.is_empty() {
-            self.ul_colors.retain(|&(r, _), _| r != phys_r);
-        }
-        if !self.hyperlink_cells.is_empty() {
-            self.hyperlink_cells.retain(|&(r, _), _| r != phys_r);
-        }
+        self.extras.clear_row(phys_r);
     }
 
     #[inline(always)]
     pub fn record_cell_extras(&mut self, phys_r: usize, col: usize) {
-        if self.ul_color != 0 {
-            self.ul_colors.insert((phys_r, col), self.ul_color);
-        } else if !self.ul_colors.is_empty() {
-            self.ul_colors.remove(&(phys_r, col));
-        }
-        if let Some(id) = self.active_hyperlink {
-            self.hyperlink_cells.insert((phys_r, col), id);
-        } else if !self.hyperlink_cells.is_empty() {
-            self.hyperlink_cells.remove(&(phys_r, col));
-        }
+        self.extras.record_cell(phys_r, col);
     }
 
     #[inline(always)]
@@ -270,7 +337,7 @@ impl PaneGrid {
             self.g1_charset == Charset::Ascii
         };
         self.is_ascii_active = is_ascii_cs;
-        self.fast_ascii_eligible = is_ascii_cs && !self.insert_mode;
+        self.fast_ascii_eligible = is_ascii_cs && !self.modes.insert_mode;
     }
 
     #[inline(always)]
@@ -377,7 +444,7 @@ impl PaneGrid {
         self.clear_all_wide();
 
         // Also resize saved primary buffer if currently in alternate screen
-        if self.in_band_resize && self.pty_master_fd >= 0 {
+        if self.modes.in_band_resize && self.pty_master_fd >= 0 {
             let seq = format!("\x1b[48;{};{};0;0t", new_h, new_w);
             let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(self.pty_master_fd) };
             let _ = rustix::io::write(fd, seq.as_bytes());
@@ -412,48 +479,48 @@ impl PaneGrid {
         viewport.cursor_row = 0;
         self.saved_cursor_pos = (0, 0);
         self.saved_pen = Pen::DEFAULT;
-        self.alternate_screen = false;
+        self.modes.alternate_screen = false;
         self.saved_primary = None;
         self.reset_row_map();
-        self.sync_output = false;
+        self.modes.sync_output = false;
         for c in &mut self.cells {
             *c = TerminalCell::default();
         }
         self.pen = Pen::DEFAULT;
         self.cursor_style = CursorStyle::DEFAULT;
-        self.mouse_reporting = false;
+        self.modes.mouse_reporting = false;
         self.g0_charset = Charset::Ascii;
         self.g1_charset = Charset::Ascii;
         self.active_charset = 0;
-        self.cursor_key_mode = false;
-        self.auto_wrap = true;
-        self.bracketed_paste = false;
-        self.focus_reporting = false;
-        self.insert_mode = false;
-        self.origin_mode = false;
-        self.cwd = None;
-        self.xtsaved_dec.clear();
+        self.modes.cursor_key_mode = false;
+        self.modes.auto_wrap = true;
+        self.modes.bracketed_paste = false;
+        self.modes.focus_reporting = false;
+        self.modes.insert_mode = false;
+        self.modes.origin_mode = false;
+        self.host.cwd = None;
+        self.modes.xtsaved_dec.clear();
         self.last_graphic_char = None;
-        self.ul_color = 0;
-        self.ul_colors.clear();
-        self.hyperlinks.clear();
-        self.active_hyperlink = None;
-        self.hyperlink_cells.clear();
-        self.semantic_prompts.clear();
-        self.osc9_progress = None;
-        self.pending_notifications.clear();
-        self.kitty_kbd_stack.clear();
-        self.pending_apc_forwards.clear();
-        self.in_band_resize = false;
-        self.color_scheme_reporting = false;
-        self.modify_other_keys = 0;
-        self.pointer_shape = None;
-        self.pending_pointer_shape = None;
-        self.pending_sixels.clear();
-        self.grapheme_clustering = false;
-        self.grapheme_pool.clear();
-        self.last_cell_pos = None;
-        self.pending_zwj = false;
+        self.extras.ul_color = 0;
+        self.extras.ul_colors.clear();
+        self.extras.hyperlinks.clear();
+        self.extras.active_hyperlink = None;
+        self.extras.hyperlink_cells.clear();
+        self.host.semantic_prompts.clear();
+        self.host.osc9_progress = None;
+        self.host.pending_notifications.clear();
+        self.modes.kitty_kbd_stack.clear();
+        self.host.pending_apc_forwards.clear();
+        self.modes.in_band_resize = false;
+        self.modes.color_scheme_reporting = false;
+        self.modes.modify_other_keys = 0;
+        self.host.pointer_shape = None;
+        self.host.pending_pointer_shape = None;
+        self.host.pending_sixels.clear();
+        self.modes.grapheme_clustering = false;
+        self.extras.grapheme_pool.clear();
+        self.extras.last_cell_pos = None;
+        self.extras.pending_zwj = false;
         self.update_fast_ascii_flag();
         self.clear_all_wide();
         viewport.damage.mark_all(self.height);
@@ -485,7 +552,7 @@ impl PaneGrid {
         }
         let n = n.min(bottom - top + 1);
 
-        if top == 0 && bottom == self.height.saturating_sub(1) && !self.alternate_screen {
+        if top == 0 && bottom == self.height.saturating_sub(1) && !self.modes.alternate_screen {
             for i in 0..n {
                 let r_start = self.row_start(i);
                 let row_cells = &self.cells[r_start..r_start + self.width];
@@ -668,40 +735,40 @@ impl<'a> VteDispatcher<'a> {
     /// Current value of a tracked DEC private mode (XTSAVE reads this).
     pub fn dec_mode_value(&self, mode: u16) -> bool {
         match mode {
-            1 => self.grid.cursor_key_mode,
-            6 => self.grid.origin_mode,
-            7 => self.grid.auto_wrap,
+            1 => self.grid.modes.cursor_key_mode,
+            6 => self.grid.modes.origin_mode,
+            7 => self.grid.modes.auto_wrap,
             25 => self.grid.cursor_style.visible,
-            1000 | 1002 | 1003 | 1006 => self.grid.mouse_reporting,
-            1004 => self.grid.focus_reporting,
-            2004 => self.grid.bracketed_paste,
-            2026 => self.grid.sync_output,
-            2031 => self.grid.color_scheme_reporting,
-            2048 => self.grid.in_band_resize,
-            2027 => self.grid.grapheme_clustering,
-            1049 | 1047 | 47 => self.grid.alternate_screen,
+            1000 | 1002 | 1003 | 1006 => self.grid.modes.mouse_reporting,
+            1004 => self.grid.modes.focus_reporting,
+            2004 => self.grid.modes.bracketed_paste,
+            2026 => self.grid.modes.sync_output,
+            2031 => self.grid.modes.color_scheme_reporting,
+            2048 => self.grid.modes.in_band_resize,
+            2027 => self.grid.modes.grapheme_clustering,
+            1049 | 1047 | 47 => self.grid.modes.alternate_screen,
             _ => false,
         }
     }
 
     pub fn set_dec_mode(&mut self, mode: u16, enable: bool) {
         match mode {
-            1 => self.grid.cursor_key_mode = enable,
+            1 => self.grid.modes.cursor_key_mode = enable,
             6 => {
-                self.grid.origin_mode = enable;
+                self.grid.modes.origin_mode = enable;
                 self.grid.cursor_col = 0;
                 self.grid.cursor_row = if enable { self.grid.scroll_top } else { 0 };
             }
-            7 => self.grid.auto_wrap = enable,
+            7 => self.grid.modes.auto_wrap = enable,
             25 => self.grid.cursor_style.visible = enable,
-            1000 | 1002 | 1003 | 1006 => self.grid.mouse_reporting = enable,
-            1004 => self.grid.focus_reporting = enable,
-            2004 => self.grid.bracketed_paste = enable,
-            2026 => self.grid.sync_output = enable,
-            2027 => self.grid.grapheme_clustering = enable,
-            2031 => self.grid.color_scheme_reporting = enable,
+            1000 | 1002 | 1003 | 1006 => self.grid.modes.mouse_reporting = enable,
+            1004 => self.grid.modes.focus_reporting = enable,
+            2004 => self.grid.modes.bracketed_paste = enable,
+            2026 => self.grid.modes.sync_output = enable,
+            2027 => self.grid.modes.grapheme_clustering = enable,
+            2031 => self.grid.modes.color_scheme_reporting = enable,
             2048 => {
-                self.grid.in_band_resize = enable;
+                self.grid.modes.in_band_resize = enable;
                 if enable {
                     let seq = format!("\x1b[48;{};{};0;0t", self.grid.height, self.grid.width);
                     self.write_pty_response(seq.as_bytes());
@@ -709,7 +776,7 @@ impl<'a> VteDispatcher<'a> {
             }
             1049 | 1047 | 47 => {
                 if enable {
-                    if !self.grid.alternate_screen {
+                    if !self.grid.modes.alternate_screen {
                         self.grid.normalize_rows();
                         self.grid.saved_primary = Some(SavedPrimaryGrid {
                             cells: self.grid.cells.clone(),
@@ -724,7 +791,7 @@ impl<'a> VteDispatcher<'a> {
                         self.grid.cursor_col = 0;
                         self.grid.cursor_row = 0;
                         self.grid.reset_row_map();
-                        self.grid.alternate_screen = true;
+                        self.grid.modes.alternate_screen = true;
                         self.grid.clear_all_wide();
                         self.viewport.damage.mark_all(self.grid.height);
                     } else if mode == 1049 {
@@ -737,7 +804,7 @@ impl<'a> VteDispatcher<'a> {
                         self.grid.clear_all_wide();
                         self.viewport.damage.mark_all(self.grid.height);
                     }
-                } else if self.grid.alternate_screen {
+                } else if self.grid.modes.alternate_screen {
                     if let Some(primary) = self.grid.saved_primary.take() {
                         let target_w = self.grid.width;
                         let target_h = self.grid.height;
@@ -757,7 +824,7 @@ impl<'a> VteDispatcher<'a> {
                         self.sync_cursor();
                     }
                     self.grid.reset_row_map();
-                    self.grid.alternate_screen = false;
+                    self.grid.modes.alternate_screen = false;
                     self.grid.clear_all_wide();
                     self.viewport.damage.mark_all(self.grid.height);
                 }
@@ -869,7 +936,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                     for offset in 0..to_write {
                         self.grid.record_cell_extras(phys_r, base_col + offset);
                     }
-                } else if !self.grid.ul_colors.is_empty() || !self.grid.hyperlink_cells.is_empty() {
+                } else if !self.grid.extras.ul_colors.is_empty() || !self.grid.extras.hyperlink_cells.is_empty() {
                     let phys_r = self.grid.row_map[cur_row];
                     let base_col = self.grid.cursor_col;
                     for offset in 0..to_write {
@@ -878,8 +945,8 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                 }
                 self.grid.cursor_col += to_write;
                 self.grid.last_graphic_char = Some(chunk[to_write - 1] as char);
-                self.grid.last_cell_pos = Some((self.grid.row_map[cur_row], self.grid.cursor_col.saturating_sub(1)));
-                self.grid.pending_zwj = false;
+                self.grid.extras.last_cell_pos = Some((self.grid.row_map[cur_row], self.grid.cursor_col.saturating_sub(1)));
+                self.grid.extras.pending_zwj = false;
                 self.viewport.cursor_col = self.grid.cursor_col as u16;
                 self.viewport.cursor_row = cur_row as u16;
             }
@@ -930,25 +997,25 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
         let is_extender = c == '\u{200D}'
             || matches!(c, '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}' | '\u{1F3FB}'..='\u{1F3FF}')
             || char_w == 0;
-        if self.grid.grapheme_clustering && (is_extender || self.grid.pending_zwj) {
-            if let Some((phys_r, col)) = self.grid.last_cell_pos {
+        if self.grid.modes.grapheme_clustering && (is_extender || self.grid.extras.pending_zwj) {
+            if let Some((phys_r, col)) = self.grid.extras.last_cell_pos {
                 let idx = phys_r * self.grid.width + col;
                 if idx < self.grid.cells.len() {
                     let existing = &mut self.grid.cells[idx];
                     if (existing.flags & FLAG_GRAPHEME) != 0 {
-                        if let Some(s) = self.grid.grapheme_pool.get_mut(existing.codepoint as usize) {
+                        if let Some(s) = self.grid.extras.grapheme_pool.get_mut(existing.codepoint as usize) {
                             s.push(c);
                         }
                     } else if let Some(base_ch) = char::from_u32(existing.codepoint) {
                         let mut cluster = String::with_capacity(8);
                         cluster.push(base_ch);
                         cluster.push(c);
-                        let pool_id = self.grid.grapheme_pool.len() as u32;
-                        self.grid.grapheme_pool.push(cluster);
+                        let pool_id = self.grid.extras.grapheme_pool.len() as u32;
+                        self.grid.extras.grapheme_pool.push(cluster);
                         existing.codepoint = pool_id;
                         existing.flags |= FLAG_GRAPHEME;
                     }
-                    self.grid.pending_zwj = c == '\u{200D}';
+                    self.grid.extras.pending_zwj = c == '\u{200D}';
                     self.viewport.damage.mark_row(self.grid.cursor_row.min(self.grid.height.saturating_sub(1)));
                     return;
                 }
@@ -959,7 +1026,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
         } else if char_w == 0 {
             return;
         }
-        self.grid.pending_zwj = false;
+        self.grid.extras.pending_zwj = false;
 
         if self.grid.cursor_row >= self.grid.height {
             self.grid.cursor_row = self.grid.height.saturating_sub(1);
@@ -975,7 +1042,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                     self.viewport.damage.mark_row(self.grid.cursor_row);
                 }
             }
-            if self.grid.auto_wrap {
+            if self.grid.modes.auto_wrap {
                 // Auto-wrap to next line
                 self.grid.cursor_col = 0;
                 if self.grid.cursor_row == self.grid.scroll_bottom {
@@ -1006,7 +1073,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             self.grid.cells[idx] = cell;
             let phys_r = self.grid.row_map[self.grid.cursor_row];
             self.grid.record_cell_extras(phys_r, self.grid.cursor_col);
-            self.grid.last_cell_pos = Some((phys_r, self.grid.cursor_col));
+            self.grid.extras.last_cell_pos = Some((phys_r, self.grid.cursor_col));
 
             if char_w == 2 {
                 self.grid.mark_row_wide(self.grid.cursor_row);
@@ -1081,7 +1148,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                 // OSC 7: Current Working Directory (\x1b]7;file://hostname/path\x1b\)
                 if let Ok(uri) = std::str::from_utf8(payload) {
                     if let Some(path) = parse_osc_7_path(uri) {
-                        self.grid.cwd = Some(path);
+                        self.grid.host.cwd = Some(path);
                     }
                 }
             }
@@ -1090,13 +1157,13 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                 if let Ok(s) = std::str::from_utf8(payload) {
                     if let Some((_params, uri)) = s.split_once(';') {
                         if uri.is_empty() {
-                            self.grid.active_hyperlink = None;
-                        } else if let Some(idx) = self.grid.hyperlinks.iter().position(|u| u == uri) {
-                            self.grid.active_hyperlink = Some(idx as u16);
-                        } else if self.grid.hyperlinks.len() < u16::MAX as usize {
-                            let idx = self.grid.hyperlinks.len() as u16;
-                            self.grid.hyperlinks.push(uri.to_string());
-                            self.grid.active_hyperlink = Some(idx);
+                            self.grid.extras.active_hyperlink = None;
+                        } else if let Some(idx) = self.grid.extras.hyperlinks.iter().position(|u| u == uri) {
+                            self.grid.extras.active_hyperlink = Some(idx as u16);
+                        } else if self.grid.extras.hyperlinks.len() < u16::MAX as usize {
+                            let idx = self.grid.extras.hyperlinks.len() as u16;
+                            self.grid.extras.hyperlinks.push(uri.to_string());
+                            self.grid.extras.active_hyperlink = Some(idx);
                         }
                         self.grid.sync_pen_flags();
                     }
@@ -1109,7 +1176,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                     if parts.next() == Some("4") {
                         if let Some(state) = parts.next().and_then(|v| v.parse::<u8>().ok()) {
                             let progress = parts.next().and_then(|v| v.parse::<u8>().ok()).unwrap_or(0).min(100);
-                            self.grid.osc9_progress = if state == 0 { None } else { Some((state, progress)) };
+                            self.grid.host.osc9_progress = if state == 0 { None } else { Some((state, progress)) };
                         }
                     }
                 }
@@ -1125,11 +1192,11 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                             } else {
                                 None
                             };
-                            if self.grid.semantic_prompts.len() >= 256 {
-                                self.grid.semantic_prompts.remove(0);
+                            if self.grid.host.semantic_prompts.len() >= 256 {
+                                self.grid.host.semantic_prompts.remove(0);
                             }
                             let abs_row = self.scrollback.head() + self.grid.cursor_row;
-                            self.grid.semantic_prompts.push((abs_row, kind, exit_code));
+                            self.grid.host.semantic_prompts.push((abs_row, kind, exit_code));
                         }
                     }
                 }
@@ -1141,10 +1208,10 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                     if parts.next() == Some("notify") {
                         let title = parts.next().unwrap_or("").to_string();
                         let msg = parts.next().unwrap_or("").to_string();
-                        if self.grid.pending_notifications.len() >= 16 {
-                            self.grid.pending_notifications.remove(0);
+                        if self.grid.host.pending_notifications.len() >= 16 {
+                            self.grid.host.pending_notifications.remove(0);
                         }
-                        self.grid.pending_notifications.push((title, msg));
+                        self.grid.host.pending_notifications.push((title, msg));
                     }
                 }
             }
@@ -1163,15 +1230,15 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             }
             0 | 2 => {
                 if let Ok(title) = std::str::from_utf8(payload) {
-                    self.grid.title = title.to_string();
+                    self.grid.host.title = title.to_string();
                 }
             }
             22 => {
                 // OSC 22: Pointer shape (Foot / Kitty / Neovim)
                 if let Ok(shape) = std::str::from_utf8(payload) {
                     let shape_s = shape.to_string();
-                    self.grid.pointer_shape = if shape_s.is_empty() { None } else { Some(shape_s.clone()) };
-                    self.grid.pending_pointer_shape = Some(shape_s);
+                    self.grid.host.pointer_shape = if shape_s.is_empty() { None } else { Some(shape_s.clone()) };
+                    self.grid.host.pending_pointer_shape = Some(shape_s);
                 }
             }
             10 => {
@@ -1226,8 +1293,8 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                     let resp = format!("\x1b_Gi={};OK\x1b\\", id);
                     self.write_pty_response(resp.as_bytes());
                 }
-            } else if self.grid.pending_apc_forwards.len() < 64 {
-                self.grid.pending_apc_forwards.push(payload.to_vec());
+            } else if self.grid.host.pending_apc_forwards.len() < 64 {
+                self.grid.host.pending_apc_forwards.push(payload.to_vec());
             }
             log::trace!("Kitty Graphics APC action={} id={} ({} bytes)", action as char, id, payload.len());
         }
@@ -1236,7 +1303,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
     fn dcs_dispatch(&mut self, params: &CsiParams, intermediates: &[u8], action: u8, payload: &[u8]) {
         // Sixel Graphics: DCS P1 ; P2 ; P3 q <sixel_data> ST
         if intermediates.is_empty() && action == b'q' {
-            if self.grid.pending_sixels.len() < 16 {
+            if self.grid.host.pending_sixels.len() < 16 {
                 let mut seq = Vec::with_capacity(payload.len() + 24);
                 seq.extend_from_slice(b"\x1bP");
                 for idx in 0..params.len() {
@@ -1248,7 +1315,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                 seq.push(b'q');
                 seq.extend_from_slice(payload);
                 seq.extend_from_slice(b"\x1b\\");
-                self.grid.pending_sixels.push(seq);
+                self.grid.host.pending_sixels.push(seq);
             }
             return;
         }
@@ -1292,7 +1359,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             b'H' | b'f' => {
                 let row = params.get(0, 1) as usize;
                 let col = params.get(1, 1) as usize;
-                self.grid.cursor_row = if self.grid.origin_mode {
+                self.grid.cursor_row = if self.grid.modes.origin_mode {
                     (self.grid.scroll_top + row.saturating_sub(1)).min(self.grid.scroll_bottom)
                 } else {
                     (row.saturating_sub(1)).min(self.grid.height.saturating_sub(1))
@@ -1446,7 +1513,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             // Line Position Absolute (VPA)
             b'd' => {
                 let row = params.get(0, 1) as usize;
-                self.grid.cursor_row = if self.grid.origin_mode {
+                self.grid.cursor_row = if self.grid.modes.origin_mode {
                     (self.grid.scroll_top + row.saturating_sub(1)).min(self.grid.scroll_bottom)
                 } else {
                     row.saturating_sub(1).min(self.grid.height.saturating_sub(1))
@@ -1602,7 +1669,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             b'm' if params.has_prefix_greater => {
                 // xterm modifyOtherKeys: CSI > 4 ; <mode> m
                 if params.get(0, 0) == 4 {
-                    self.grid.modify_other_keys = params.get(1, 0) as u8;
+                    self.grid.modes.modify_other_keys = params.get(1, 0) as u8;
                 }
             }
             b'm' => {
@@ -1619,7 +1686,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                     match code {
                         0 => {
                             self.grid.pen = Pen::DEFAULT;
-                            self.grid.ul_color = 0;
+                            self.grid.extras.ul_color = 0;
                         }
                         1 => self.grid.pen.attr |= 1, // Bold
                         4 => {
@@ -1644,11 +1711,11 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                         27 => self.grid.pen.attr &= !4, // Positive image (Reverse off)
                         58 => {
                             if let Some((color, consumed)) = parse_sgr_color(params, i) {
-                                self.grid.ul_color = color;
+                                self.grid.extras.ul_color = color;
                                 i += consumed;
                             }
                         }
-                        59 => self.grid.ul_color = 0,
+                        59 => self.grid.extras.ul_color = 0,
                         // Standard FG
                         30..=37 => self.grid.pen.fg = crate::pen::color::ansi((code - 30) as u8),
                         39 => self.grid.pen.fg = crate::pen::color::DEFAULT_FG,
@@ -1708,7 +1775,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             b'n' => {
                 let code = params.get(0, 0);
                 if is_private && code == 996 {
-                    let scheme = if self.grid.is_light_theme { 2 } else { 1 };
+                    let scheme = if self.grid.host.is_light_theme { 2 } else { 1 };
                     let response = format!("\x1b[?997;{}n", scheme);
                     self.write_pty_response(response.as_bytes());
                 } else if code == 5 {
@@ -1735,9 +1802,9 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                 for idx in 0..params.len() {
                     let mode = params.values[idx];
                     let value = self.dec_mode_value(mode);
-                    match self.grid.xtsaved_dec.iter_mut().find(|(m, _)| *m == mode) {
+                    match self.grid.modes.xtsaved_dec.iter_mut().find(|(m, _)| *m == mode) {
                         Some(entry) => entry.1 = value,
-                        None => self.grid.xtsaved_dec.push((mode, value)),
+                        None => self.grid.modes.xtsaved_dec.push((mode, value)),
                     }
                 }
             }
@@ -1754,7 +1821,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             }
             // Kitty keyboard protocol query (\x1b[?u — no parameters)
             b'u' if is_private && params.len() == 0 => {
-                let flags = self.grid.kitty_kbd_stack.last().copied().unwrap_or(0);
+                let flags = self.grid.modes.kitty_kbd_stack.last().copied().unwrap_or(0);
                 let response = format!("\x1b[?{}u", flags);
                 self.write_pty_response(response.as_bytes());
                 log::trace!("Replied to Kitty keyboard query from PTY fd {}: {}", self.grid.pty_master_fd, response);
@@ -1765,6 +1832,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                     let mode = params.values[idx];
                     if let Some((_, saved)) = self
                         .grid
+                        .modes
                         .xtsaved_dec
                         .iter()
                         .rev()
@@ -1778,29 +1846,29 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             // Kitty keyboard protocol stack push/pop/set (CSI > flags u | CSI < n u | CSI = flags ; mode u)
             b'u' if params.has_prefix_greater || intermediates.first() == Some(&b'>') => {
                 let flags = params.get(0, 0) as u8;
-                if self.grid.kitty_kbd_stack.len() >= 8 {
-                    self.grid.kitty_kbd_stack.remove(0);
+                if self.grid.modes.kitty_kbd_stack.len() >= 8 {
+                    self.grid.modes.kitty_kbd_stack.remove(0);
                 }
-                self.grid.kitty_kbd_stack.push(flags);
+                self.grid.modes.kitty_kbd_stack.push(flags);
             }
             b'u' if params.has_prefix_less || intermediates.first() == Some(&b'<') => {
                 let count = params.get(0, 1).max(1) as usize;
-                let keep = self.grid.kitty_kbd_stack.len().saturating_sub(count);
-                self.grid.kitty_kbd_stack.truncate(keep);
+                let keep = self.grid.modes.kitty_kbd_stack.len().saturating_sub(count);
+                self.grid.modes.kitty_kbd_stack.truncate(keep);
             }
             b'u' if params.has_prefix_equals || intermediates.first() == Some(&b'=') => {
                 let flags = params.get(0, 0) as u8;
                 let mode = params.get(1, 1);
-                let top = self.grid.kitty_kbd_stack.last().copied().unwrap_or(0);
+                let top = self.grid.modes.kitty_kbd_stack.last().copied().unwrap_or(0);
                 let new_flags = match mode {
                     2 => top | flags,
                     3 => top & !flags,
                     _ => flags,
                 };
-                if let Some(last) = self.grid.kitty_kbd_stack.last_mut() {
+                if let Some(last) = self.grid.modes.kitty_kbd_stack.last_mut() {
                     *last = new_flags;
                 } else {
-                    self.grid.kitty_kbd_stack.push(new_flags);
+                    self.grid.modes.kitty_kbd_stack.push(new_flags);
                 }
             }
             // Mode Set/Reset (DECSET / DECRST)
@@ -1818,7 +1886,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             b'h' if !is_private => {
                 for idx in 0..params.len() {
                     if params.values[idx] == 4 {
-                        self.grid.insert_mode = true;
+                        self.grid.modes.insert_mode = true;
                         self.grid.update_fast_ascii_flag();
                     }
                 }
@@ -1826,7 +1894,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             b'l' if !is_private => {
                 for idx in 0..params.len() {
                     if params.values[idx] == 4 {
-                        self.grid.insert_mode = false;
+                        self.grid.modes.insert_mode = false;
                         self.grid.update_fast_ascii_flag();
                     }
                 }
@@ -1876,20 +1944,20 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                 self.grid.saved_pen = Pen::DEFAULT;
                 self.grid.pen = Pen::DEFAULT;
                 self.grid.cursor_style = CursorStyle::DEFAULT;
-                self.grid.mouse_reporting = false;
+                self.grid.modes.mouse_reporting = false;
                 self.grid.g0_charset = Charset::Ascii;
                 self.grid.g1_charset = Charset::Ascii;
                 self.grid.active_charset = 0;
-                self.grid.cursor_key_mode = false;
-                self.grid.auto_wrap = true;
-                self.grid.bracketed_paste = false;
-                self.grid.focus_reporting = false;
-                self.grid.insert_mode = false;
-                self.grid.origin_mode = false;
-                self.grid.in_band_resize = false;
-                self.grid.color_scheme_reporting = false;
-                self.grid.grapheme_clustering = false;
-                self.grid.modify_other_keys = 0;
+                self.grid.modes.cursor_key_mode = false;
+                self.grid.modes.auto_wrap = true;
+                self.grid.modes.bracketed_paste = false;
+                self.grid.modes.focus_reporting = false;
+                self.grid.modes.insert_mode = false;
+                self.grid.modes.origin_mode = false;
+                self.grid.modes.in_band_resize = false;
+                self.grid.modes.color_scheme_reporting = false;
+                self.grid.modes.grapheme_clustering = false;
+                self.grid.modes.modify_other_keys = 0;
                 self.grid.update_fast_ascii_flag();
             }
             // DECRQM — Request Mode (DEC Private Mode: \x1b[? Ps $ p)
@@ -1965,11 +2033,11 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             }
             // DECKPAM - Keypad Application Mode
             b'=' => {
-                self.grid.cursor_key_mode = true;
+                self.grid.modes.cursor_key_mode = true;
             }
             // DECKPNM - Keypad Numeric Mode
             b'>' => {
-                self.grid.cursor_key_mode = false;
+                self.grid.modes.cursor_key_mode = false;
             }
             // DECSC - Save Cursor
             b'7' => {
@@ -2256,14 +2324,14 @@ mod tests {
 
         // Enable + save (2004 on), disable, restore.
         parser.advance(&mut dispatcher, b"\x1b[?2004h\x1b[?2004s");
-        assert!(dispatcher.grid.bracketed_paste);
+        assert!(dispatcher.grid.modes.bracketed_paste);
 
         parser.advance(&mut dispatcher, b"\x1b[?2004l");
-        assert!(!dispatcher.grid.bracketed_paste);
+        assert!(!dispatcher.grid.modes.bracketed_paste);
 
         parser.advance(&mut dispatcher, b"\x1b[?2004u");
         assert!(
-            dispatcher.grid.bracketed_paste,
+            dispatcher.grid.modes.bracketed_paste,
             "XTRESTORE must restore the saved 2004 state"
         );
     }
@@ -2351,14 +2419,14 @@ mod tests {
 
         // Set alternate screen, restrict margins, write some text, move cursor
         parser.advance(&mut dispatcher, b"\x1b[?1049h\x1b[2;10r\x1b[5;5HHello");
-        assert!(dispatcher.grid.alternate_screen);
+        assert!(dispatcher.grid.modes.alternate_screen);
         assert_eq!(dispatcher.grid.scroll_top, 1);
         assert_eq!(dispatcher.grid.scroll_bottom, 9);
         assert_eq!(dispatcher.grid.cells[4 * 40 + 4].codepoint, 'H' as u32);
 
         // Send RIS (\x1bc)
         parser.advance(&mut dispatcher, b"\x1bc");
-        assert!(!dispatcher.grid.alternate_screen);
+        assert!(!dispatcher.grid.modes.alternate_screen);
         assert_eq!(dispatcher.grid.scroll_top, 0);
         assert_eq!(dispatcher.grid.scroll_bottom, 19);
         assert_eq!(dispatcher.grid.cursor_col, 0);
@@ -2372,12 +2440,12 @@ mod tests {
         assert_eq!(dispatcher.grid.scroll_bottom, 7);
         assert_eq!(dispatcher.grid.cursor_row, 9);
         assert_eq!(dispatcher.grid.cursor_col, 14);
-        assert!(dispatcher.grid.cursor_key_mode);
+        assert!(dispatcher.grid.modes.cursor_key_mode);
 
         parser.advance(&mut dispatcher, b"\x1b[!p");
         assert_eq!(dispatcher.grid.scroll_top, 0);
         assert_eq!(dispatcher.grid.scroll_bottom, 19);
-        assert!(!dispatcher.grid.cursor_key_mode);
+        assert!(!dispatcher.grid.modes.cursor_key_mode);
         // Cursor position must NOT be reset by DECSTR
         assert_eq!(dispatcher.grid.cursor_row, 9);
         assert_eq!(dispatcher.grid.cursor_col, 14);
@@ -2421,7 +2489,7 @@ mod tests {
 
         // 2. Switch to alternate screen (?1049h)
         parser.advance(&mut dispatcher, b"\x1b[?1049h");
-        assert!(dispatcher.grid.alternate_screen);
+        assert!(dispatcher.grid.modes.alternate_screen);
         assert_eq!(dispatcher.grid.cells[0].codepoint, 0);
 
         // 3. Write in alternate screen (simulate nvtop/btop)
@@ -2435,7 +2503,7 @@ mod tests {
 
         // 5. Exit alternate screen (?1049l)
         parser.advance(&mut dispatcher, b"\x1b[?1049l");
-        assert!(!dispatcher.grid.alternate_screen);
+        assert!(!dispatcher.grid.modes.alternate_screen);
 
         // 6. Verify 2D coordinate preservation without memory skew:
         // Row 0 col 0 should be 'P', row 1 col 0 should be 'P' (at index 1 * 60 = 60, NOT skewed at 40!)
@@ -2605,11 +2673,11 @@ mod tests {
 
         // 1. Emit OSC 7 with hostname and URL-encoded spaces: file://myhost/home/user/my%20project
         parser.advance(&mut dispatcher, b"\x1b]7;file://myhost/home/user/my%20project\x1b\\");
-        assert_eq!(dispatcher.grid.cwd, Some(std::path::PathBuf::from("/home/user/my project")));
+        assert_eq!(dispatcher.grid.host.cwd, Some(std::path::PathBuf::from("/home/user/my project")));
 
         // 2. Emit OSC 7 with file:///path
         parser.advance(&mut dispatcher, b"\x1b]7;file:///var/log\x07");
-        assert_eq!(dispatcher.grid.cwd, Some(std::path::PathBuf::from("/var/log")));
+        assert_eq!(dispatcher.grid.host.cwd, Some(std::path::PathBuf::from("/var/log")));
     }
 
     #[test]
@@ -2724,25 +2792,25 @@ mod tests {
         let c = dispatcher.grid.cell(0, 5);
         assert_eq!((c.attr >> 8) & 0x7, 3);
         assert_ne!(c.attr & 2, 0);
-        assert_eq!(dispatcher.grid.ul_color, 0);
+        assert_eq!(dispatcher.grid.extras.ul_color, 0);
 
         // OSC 8, OSC 9;4, OSC 133, OSC 777
         parser.advance(&mut dispatcher, b"\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\");
-        assert_eq!(dispatcher.grid.hyperlinks, vec!["https://example.com".to_string()]);
-        assert_eq!(dispatcher.grid.active_hyperlink, None);
+        assert_eq!(dispatcher.grid.extras.hyperlinks, vec!["https://example.com".to_string()]);
+        assert_eq!(dispatcher.grid.extras.active_hyperlink, None);
 
         parser.advance(&mut dispatcher, b"\x1b]9;4;1;42\x07");
-        assert_eq!(dispatcher.grid.osc9_progress, Some((1, 42)));
+        assert_eq!(dispatcher.grid.host.osc9_progress, Some((1, 42)));
         parser.advance(&mut dispatcher, b"\x1b]9;4;0\x07");
-        assert_eq!(dispatcher.grid.osc9_progress, None);
+        assert_eq!(dispatcher.grid.host.osc9_progress, None);
 
         parser.advance(&mut dispatcher, b"\x1b]133;A\x07\x1b]133;D;0\x07");
-        assert_eq!(dispatcher.grid.semantic_prompts.len(), 2);
-        assert_eq!(dispatcher.grid.semantic_prompts[1].1, b'D');
-        assert_eq!(dispatcher.grid.semantic_prompts[1].2, Some(0));
+        assert_eq!(dispatcher.grid.host.semantic_prompts.len(), 2);
+        assert_eq!(dispatcher.grid.host.semantic_prompts[1].1, b'D');
+        assert_eq!(dispatcher.grid.host.semantic_prompts[1].2, Some(0));
 
         parser.advance(&mut dispatcher, b"\x1b]777;notify;Build;Done\x07");
-        assert_eq!(dispatcher.grid.pending_notifications, vec![("Build".into(), "Done".into())]);
+        assert_eq!(dispatcher.grid.host.pending_notifications, vec![("Build".into(), "Done".into())]);
     }
 
     #[test]
@@ -2808,16 +2876,16 @@ mod tests {
         let n3 = rustix::io::read(&pipe_r, &mut buf).unwrap();
         assert_eq!(&buf[..n3], b"\x1b[?997;1n");
 
-        dispatcher.grid.is_light_theme = true;
+        dispatcher.grid.host.is_light_theme = true;
         parser.advance(&mut dispatcher, b"\x1b[?996n");
         let n4 = rustix::io::read(&pipe_r, &mut buf).unwrap();
         assert_eq!(&buf[..n4], b"\x1b[?997;2n");
 
         // OSC 22 pointer shape & modifyOtherKeys (must not alter Pen)
         parser.advance(&mut dispatcher, b"\x1b]22;pointer\x1b\\\x1b[>4;2m");
-        assert_eq!(dispatcher.grid.pointer_shape.as_deref(), Some("pointer"));
-        assert_eq!(dispatcher.grid.pending_pointer_shape.as_deref(), Some("pointer"));
-        assert_eq!(dispatcher.grid.modify_other_keys, 2);
+        assert_eq!(dispatcher.grid.host.pointer_shape.as_deref(), Some("pointer"));
+        assert_eq!(dispatcher.grid.host.pending_pointer_shape.as_deref(), Some("pointer"));
+        assert_eq!(dispatcher.grid.modes.modify_other_keys, 2);
         assert_eq!(dispatcher.grid.pen, Pen::DEFAULT);
     }
 
@@ -2838,15 +2906,15 @@ mod tests {
 
         // Sixel DCS
         parser.advance(&mut dispatcher, b"\x1bP0;1q\"1;1;10;10#0~-\x1b\\");
-        assert_eq!(dispatcher.grid.pending_sixels.len(), 1);
-        assert!(dispatcher.grid.pending_sixels[0].starts_with(b"\x1bP0;1q"));
+        assert_eq!(dispatcher.grid.host.pending_sixels.len(), 1);
+        assert!(dispatcher.grid.host.pending_sixels[0].starts_with(b"\x1bP0;1q"));
 
         // Mode 2027 grapheme clustering: ZWJ family/coder emoji stays in 1 cell
         parser.advance(&mut dispatcher, "\x1b[?2027h👨\u{200D}💻".as_bytes());
-        assert!(dispatcher.grid.grapheme_clustering);
+        assert!(dispatcher.grid.modes.grapheme_clustering);
         let c = dispatcher.grid.cell(0, 0);
         assert_ne!(c.flags & FLAG_GRAPHEME, 0);
-        assert_eq!(dispatcher.grid.grapheme_pool[c.codepoint as usize], "👨\u{200D}💻");
+        assert_eq!(dispatcher.grid.extras.grapheme_pool[c.codepoint as usize], "👨\u{200D}💻");
         assert_eq!(dispatcher.grid.cursor_col, 2); // Wide emoji = 2 cols, NOT 4
     }
 }
