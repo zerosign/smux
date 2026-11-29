@@ -386,7 +386,7 @@ fn main() -> io::Result<()> {
                 let (pane_id, cursor_key_mode) = {
                     let active_tab = &session.tabs[session.active_tab_idx];
                     match active_tab.panes.get(&active_tab.active_pane_id) {
-                        Some(pane) => (Some(active_tab.active_pane_id), pane.grid.modes.cursor_key_mode),
+                        Some(pane) => (Some(active_tab.active_pane_id), pane.grid.modes().cursor_key_mode()),
                         None => (None, false),
                     }
                 };
@@ -614,7 +614,7 @@ fn main() -> io::Result<()> {
                                         .map(|pane| {
                                             (
                                                 active_tab.active_pane_id,
-                                                adjust_input_for_cursor_mode(&pass_buf, pane.grid.modes.cursor_key_mode),
+                                                adjust_input_for_cursor_mode(&pass_buf, pane.grid.modes().cursor_key_mode()),
                                             )
                                         })
                                 };
@@ -794,7 +794,7 @@ fn main() -> io::Result<()> {
                         .map(|pane| {
                             (
                                 active_tab.active_pane_id,
-                                adjust_input_for_cursor_mode(&pass_buf, pane.grid.modes.cursor_key_mode),
+                                adjust_input_for_cursor_mode(&pass_buf, pane.grid.modes().cursor_key_mode()),
                             )
                         })
                 };
@@ -899,7 +899,7 @@ fn main() -> io::Result<()> {
             .tabs
             .get(session.active_tab_idx)
             .and_then(|t| t.panes.get(&t.active_pane_id))
-            .map_or(false, |p| p.grid.modes.sync_output);
+            .map_or(false, |p| p.grid.modes().sync_output());
 
         if session.needs_render {
             let now = std::time::Instant::now();

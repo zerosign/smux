@@ -106,22 +106,22 @@ pub struct SavedPrimaryGrid {
 
 /// Grouped DEC / xterm / Kitty terminal mode flags and stacks for a pane.
 pub struct TerminalModes {
-    pub mouse_reporting: bool,
-    pub alternate_screen: bool,
-    pub cursor_key_mode: bool,
-    pub auto_wrap: bool,
-    pub bracketed_paste: bool,
-    pub focus_reporting: bool,
-    pub insert_mode: bool,
-    pub origin_mode: bool,
-    pub sync_output: bool,
-    pub in_band_resize: bool,
-    pub color_scheme_reporting: bool,
-    pub grapheme_clustering: bool,
-    pub modify_other_keys: u8,
+    mouse_reporting: bool,
+    alternate_screen: bool,
+    cursor_key_mode: bool,
+    auto_wrap: bool,
+    bracketed_paste: bool,
+    focus_reporting: bool,
+    insert_mode: bool,
+    origin_mode: bool,
+    sync_output: bool,
+    in_band_resize: bool,
+    color_scheme_reporting: bool,
+    grapheme_clustering: bool,
+    modify_other_keys: u8,
     /// XTSAVE (`CSI ? P s s`): last saved value per DEC private mode.
-    pub xtsaved_dec: Vec<(u16, bool)>,
-    pub kitty_kbd_stack: Vec<u8>,
+    xtsaved_dec: Vec<(u16, bool)>,
+    kitty_kbd_stack: Vec<u8>,
 }
 
 impl Default for TerminalModes {
@@ -147,6 +147,30 @@ impl Default for TerminalModes {
 }
 
 impl TerminalModes {
+    #[inline(always)]
+    pub fn mouse_reporting(&self) -> bool { self.mouse_reporting }
+    #[inline(always)]
+    pub fn alternate_screen(&self) -> bool { self.alternate_screen }
+    #[inline(always)]
+    pub fn cursor_key_mode(&self) -> bool { self.cursor_key_mode }
+    #[inline(always)]
+    pub fn bracketed_paste(&self) -> bool { self.bracketed_paste }
+    #[inline(always)]
+    pub fn focus_reporting(&self) -> bool { self.focus_reporting }
+    #[inline(always)]
+    pub fn sync_output(&self) -> bool { self.sync_output }
+    #[inline(always)]
+    pub fn color_scheme_reporting(&self) -> bool { self.color_scheme_reporting }
+
+    #[cfg(test)]
+    pub(crate) fn set_focus_reporting(&mut self, enable: bool) {
+        self.focus_reporting = enable;
+    }
+    #[cfg(test)]
+    pub(crate) fn set_bracketed_paste(&mut self, enable: bool) {
+        self.bracketed_paste = enable;
+    }
+
     /// Resets modes affected by `DECSTR` (`CSI ! p`) without touching `alternate_screen` or `xtsaved_dec`.
     pub fn reset_soft(&mut self) {
         self.mouse_reporting = false;
@@ -171,14 +195,14 @@ impl TerminalModes {
 /// Sparse sidecar storage for `SGR 58`, `OSC 8` hyperlinks, and `Mode 2027` grapheme clusters.
 #[derive(Default)]
 pub struct CellExtras {
-    pub ul_color: u32,
-    pub ul_colors: std::collections::HashMap<(usize, usize), u32>,
-    pub hyperlinks: Vec<String>,
-    pub active_hyperlink: Option<u16>,
-    pub hyperlink_cells: std::collections::HashMap<(usize, usize), u16>,
-    pub grapheme_pool: Vec<String>,
-    pub last_cell_pos: Option<(usize, usize)>,
-    pub pending_zwj: bool,
+    ul_color: u32,
+    ul_colors: std::collections::HashMap<(usize, usize), u32>,
+    hyperlinks: Vec<String>,
+    active_hyperlink: Option<u16>,
+    hyperlink_cells: std::collections::HashMap<(usize, usize), u16>,
+    grapheme_pool: Vec<String>,
+    last_cell_pos: Option<(usize, usize)>,
+    pending_zwj: bool,
 }
 
 impl CellExtras {
@@ -226,19 +250,49 @@ impl CellExtras {
 /// Host-terminal & UI metadata emitted/tracked per pane (OSC titles, CWD, progress, Sixel, APC).
 #[derive(Default)]
 pub struct HostBridge {
-    pub title: String,
-    pub cwd: Option<std::path::PathBuf>,
-    pub semantic_prompts: Vec<(usize, u8, Option<i32>)>,
-    pub osc9_progress: Option<(u8, u8)>,
-    pub pending_notifications: Vec<(String, String)>,
-    pub pending_apc_forwards: Vec<Vec<u8>>,
-    pub pointer_shape: Option<String>,
-    pub pending_pointer_shape: Option<String>,
-    pub pending_sixels: Vec<Vec<u8>>,
-    pub is_light_theme: bool,
+    title: String,
+    cwd: Option<std::path::PathBuf>,
+    semantic_prompts: Vec<(usize, u8, Option<i32>)>,
+    osc9_progress: Option<(u8, u8)>,
+    pending_notifications: Vec<(String, String)>,
+    pending_apc_forwards: Vec<Vec<u8>>,
+    pointer_shape: Option<String>,
+    pending_pointer_shape: Option<String>,
+    pending_sixels: Vec<Vec<u8>>,
+    is_light_theme: bool,
 }
 
 impl HostBridge {
+    #[inline(always)]
+    pub fn cwd(&self) -> Option<&std::path::PathBuf> { self.cwd.as_ref() }
+    #[inline(always)]
+    pub fn osc9_progress(&self) -> Option<(u8, u8)> { self.osc9_progress }
+    #[inline(always)]
+    pub fn set_light_theme(&mut self, is_light: bool) { self.is_light_theme = is_light; }
+    #[inline(always)]
+    pub fn drain_notifications(&mut self) -> std::vec::Drain<'_, (String, String)> {
+        self.pending_notifications.drain(..)
+    }
+    #[inline(always)]
+    pub fn drain_apc_forwards(&mut self) -> std::vec::Drain<'_, Vec<u8>> {
+        self.pending_apc_forwards.drain(..)
+    }
+    #[inline(always)]
+    pub fn take_pointer_shape(&mut self) -> Option<String> {
+        self.pending_pointer_shape.take()
+    }
+    #[inline(always)]
+    pub fn has_pending_sixels(&self) -> bool { !self.pending_sixels.is_empty() }
+    #[inline(always)]
+    pub fn drain_sixels(&mut self) -> std::vec::Drain<'_, Vec<u8>> {
+        self.pending_sixels.drain(..)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_cwd(&mut self, cwd: Option<std::path::PathBuf>) {
+        self.cwd = cwd;
+    }
+
     pub fn clear_on_reset(&mut self) {
         let is_light = self.is_light_theme;
         *self = Self::default();
@@ -247,34 +301,89 @@ impl HostBridge {
 }
 
 pub struct PaneGrid {
-    pub cells: Vec<TerminalCell>,
-    pub width: usize,
-    pub height: usize,
-    pub cursor_col: usize,
-    pub cursor_row: usize,
-    pub scroll_top: usize,
-    pub scroll_bottom: usize,
-    pub pen: Pen,
-    pub cursor_style: CursorStyle,
-    pub pty_master_fd: i32,
-    pub g0_charset: Charset,
-    pub g1_charset: Charset,
-    pub active_charset: u8,
-    pub saved_primary: Option<SavedPrimaryGrid>,
-    pub saved_cursor_pos: (usize, usize),
-    pub saved_pen: Pen,
-    pub row_map: Vec<usize>,
-    pub is_ascii_active: bool,
-    pub fast_ascii_eligible: bool,
-    pub has_wide_chars: bool,
-    pub wide_row_mask: [u64; 4],
-    pub last_graphic_char: Option<char>,
-    pub modes: TerminalModes,
-    pub extras: CellExtras,
-    pub host: HostBridge,
+    cells: Vec<TerminalCell>,
+    width: usize,
+    height: usize,
+    cursor_col: usize,
+    cursor_row: usize,
+    scroll_top: usize,
+    scroll_bottom: usize,
+    pen: Pen,
+    cursor_style: CursorStyle,
+    pty_master_fd: i32,
+    g0_charset: Charset,
+    g1_charset: Charset,
+    active_charset: u8,
+    saved_primary: Option<SavedPrimaryGrid>,
+    saved_cursor_pos: (usize, usize),
+    saved_pen: Pen,
+    row_map: Vec<usize>,
+    is_ascii_active: bool,
+    fast_ascii_eligible: bool,
+    has_wide_chars: bool,
+    wide_row_mask: [u64; 4],
+    last_graphic_char: Option<char>,
+    modes: TerminalModes,
+    extras: CellExtras,
+    host: HostBridge,
 }
 
 impl PaneGrid {
+    #[inline(always)]
+    pub fn width(&self) -> usize { self.width }
+    #[inline(always)]
+    pub fn height(&self) -> usize { self.height }
+    #[inline(always)]
+    pub fn cursor_col(&self) -> usize { self.cursor_col }
+    #[inline(always)]
+    pub fn cursor_row(&self) -> usize { self.cursor_row }
+    #[inline(always)]
+    pub fn cursor_style(&self) -> CursorStyle { self.cursor_style }
+    #[inline(always)]
+    pub fn modes(&self) -> &TerminalModes { &self.modes }
+    #[inline(always)]
+    pub fn host(&self) -> &HostBridge { &self.host }
+    #[inline(always)]
+    pub fn host_mut(&mut self) -> &mut HostBridge { &mut self.host }
+    #[inline(always)]
+    pub fn has_extras(&self) -> bool { !self.extras.is_empty() }
+    #[inline(always)]
+    pub fn grapheme_pool(&self) -> &[String] { self.extras.grapheme_pool.as_slice() }
+
+    #[cfg(test)]
+    pub(crate) fn modes_mut(&mut self) -> &mut TerminalModes { &mut self.modes }
+
+    pub fn collect_visible_extras<'a>(
+        &'a self,
+        inner_x: usize,
+        inner_y: usize,
+        inner_w: usize,
+        inner_h: usize,
+        screen_ul: &mut std::collections::HashMap<(usize, usize), u32>,
+        screen_links: &mut std::collections::HashMap<(usize, usize), &'a str>,
+    ) {
+        for (&(phys_r, c), &ul) in &self.extras.ul_colors {
+            if c < inner_w {
+                if let Some(vis_r) = self.row_map.iter().position(|&pr| pr == phys_r) {
+                    if vis_r < inner_h {
+                        screen_ul.insert((inner_y + vis_r, inner_x + c), ul);
+                    }
+                }
+            }
+        }
+        for (&(phys_r, c), &link_id) in &self.extras.hyperlink_cells {
+            if c < inner_w {
+                if let Some(vis_r) = self.row_map.iter().position(|&pr| pr == phys_r) {
+                    if vis_r < inner_h {
+                        if let Some(url) = self.extras.hyperlinks.get(link_id as usize) {
+                            screen_links.insert((inner_y + vis_r, inner_x + c), url.as_str());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     pub fn new(width: usize, height: usize, pty_master_fd: i32) -> Self {
         let size = width * height;
         Self {

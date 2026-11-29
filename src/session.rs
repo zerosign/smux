@@ -86,14 +86,14 @@ impl Pane {
             ));
         }
         let head = self.buffer.head();
-        let total_lines = head + self.grid.height;
+        let total_lines = head + self.grid.height();
         let vh = self.viewport.height as usize;
         let max_scroll = total_lines.saturating_sub(vh);
         self.viewport.scroll_offset = (self.viewport.scroll_offset + lines).min(max_scroll);
         if let Some(cm) = &mut self.copy_mode {
             cm.scroll_offset = self.viewport.scroll_offset;
         }
-        self.viewport.damage.mark_all(self.grid.height);
+        self.viewport.damage.mark_all(self.grid.height());
     }
 
     pub fn scroll_down(&mut self, lines: usize) {
@@ -118,7 +118,7 @@ impl Pane {
         let head = self.buffer.head();
         let scroll_offset = self.viewport.scroll_offset;
         let vh = self.viewport.height as usize;
-        let total_lines = head + self.grid.height;
+        let total_lines = head + self.grid.height();
         let start_line = total_lines.saturating_sub(vh + scroll_offset);
         start_line + r
     }
@@ -130,7 +130,7 @@ impl Pane {
             self.buffer.get_line(abs_line)
         } else {
             let grid_row = abs_line - head;
-            if grid_row < self.grid.height {
+            if grid_row < self.grid.height() {
                 self.grid.row_cells(grid_row)
             } else {
                 &[]
@@ -498,7 +498,7 @@ impl Session {
         }
         if let Some(tab) = self.tabs.get_mut(self.active_tab_idx) {
             for pane in tab.panes.values_mut() {
-                pane.viewport.damage.mark_all(pane.grid.height.max(pane.viewport.height as usize));
+                pane.viewport.damage.mark_all(pane.grid.height().max(pane.viewport.height as usize));
             }
         }
         self.compositor.damage.mark_all(self.screen_rows as usize);
@@ -624,7 +624,7 @@ impl Session {
         let pane = active_tab.panes.get(&active_tab.active_pane_id)?;
 
         // Priority 1: OSC 7 reported working directory
-        if let Some(ref cwd) = pane.grid.host.cwd {
+        if let Some(cwd) = pane.grid.host().cwd() {
             if cwd.is_dir() {
                 return Some(cwd.clone());
             }
@@ -653,7 +653,7 @@ impl Session {
         if prev_pane_id > 0 {
             if let Some(tab_idx) = self.locate_pane(prev_pane_id) {
                 if let Some(pane) = self.tabs[tab_idx].panes.get(&prev_pane_id) {
-                    if pane.grid.modes.focus_reporting {
+                    if pane.grid.modes().focus_reporting() {
                         let _ = rustix::io::write(&pane.pty_master, b"\x1b[O");
                         log::trace!("Emitted FocusOut (\\x1b[O) to pane #{}", prev_pane_id);
                     }
@@ -665,7 +665,7 @@ impl Session {
         if next_pane_id > 0 {
             if let Some(tab_idx) = self.locate_pane(next_pane_id) {
                 if let Some(pane) = self.tabs[tab_idx].panes.get(&next_pane_id) {
-                    if pane.grid.modes.focus_reporting {
+                    if pane.grid.modes().focus_reporting() {
                         let _ = rustix::io::write(&pane.pty_master, b"\x1b[I");
                         log::trace!("Emitted FocusIn (\\x1b[I) to pane #{}", next_pane_id);
                     }
@@ -1687,12 +1687,12 @@ impl Session {
                 let prev_id = active_tab.active_pane_id;
                 active_tab.active_pane_id = pane_id;
                 if let Some(prev) = active_tab.panes.get(&prev_id) {
-                    if prev.grid.modes.focus_reporting {
+                    if prev.grid.modes().focus_reporting() {
                         let _ = rustix::io::write(&prev.pty_master, b"\x1b[O");
                     }
                 }
                 if let Some(next) = active_tab.panes.get(&pane_id) {
-                    if next.grid.modes.focus_reporting {
+                    if next.grid.modes().focus_reporting() {
                         let _ = rustix::io::write(&next.pty_master, b"\x1b[I");
                     }
                 }
@@ -1710,7 +1710,7 @@ impl Session {
         let (pane_cx, pane_cy) = pane.content_origin(is_single);
         let (pane_cw, pane_ch) = pane.content_size(is_single);
 
-        if pane.grid.modes.mouse_reporting {
+        if pane.grid.modes().mouse_reporting() {
             if let Some(sgr_seq) = virtualize_mouse_for_pane(
                 event,
                 pane_cx,
@@ -1726,7 +1726,7 @@ impl Session {
         // Child app without mouse: Buffer scrolling support
         match event.kind {
             MouseEventKind::Press(MouseButton::WheelUp) => {
-                if pane.grid.modes.alternate_screen {
+                if pane.grid.modes().alternate_screen() {
                     let _ = rustix::io::write(&pane.pty_master, b"\x1bOA\x1bOA\x1bOA");
                 } else {
                     pane.scroll_up(5);
@@ -1734,7 +1734,7 @@ impl Session {
                 }
             }
             MouseEventKind::Press(MouseButton::WheelDown) => {
-                if pane.grid.modes.alternate_screen {
+                if pane.grid.modes().alternate_screen() {
                     let _ = rustix::io::write(&pane.pty_master, b"\x1bOB\x1bOB\x1bOB");
                 } else {
                     pane.scroll_down(5);
@@ -1925,7 +1925,7 @@ impl Session {
             if scroll_offset == 0 {
                 // Live Screen from PaneGrid - INCREMENTAL DAMAGE BLIT
                 for r in pane.viewport.damage.iter_rows() {
-                    if r >= inner_h.min(pane.grid.height) {
+                    if r >= inner_h.min(pane.grid.height()) {
                         continue;
                     }
                     let screen_r = inner_y + r;
@@ -1950,7 +1950,7 @@ impl Session {
                 pane.viewport.damage.clear();
             } else {
                 let head = pane.buffer.head();
-                let total_lines = head + pane.grid.height;
+                let total_lines = head + pane.grid.height();
                 let start_line = total_lines.saturating_sub(inner_h + scroll_offset);
                 for r in 0..inner_h {
                     let screen_r = inner_y + r;
@@ -2023,14 +2023,14 @@ impl Session {
         // 3. Differential scan and escape sequence emission
         let active_tab = &self.tabs[self.active_tab_idx];
         let is_single_pane = active_tab.panes.len() == 1 || active_tab.zoomed_pane.is_some();
-        let has_extras = active_tab.panes.values().any(|p| !p.grid.extras.is_empty());
+        let has_extras = active_tab.panes.values().any(|p| p.grid.has_extras());
 
         let mut screen_ul: HashMap<(usize, usize), u32> = HashMap::new();
         let mut screen_links: HashMap<(usize, usize), &str> = HashMap::new();
         let active_graphemes: &[String] = active_tab
             .panes
             .get(&active_tab.active_pane_id)
-            .map_or(&[], |p| p.grid.extras.grapheme_pool.as_slice());
+            .map_or(&[], |p| p.grid.grapheme_pool());
 
         if has_extras {
             for (&pane_id, pane) in &active_tab.panes {
@@ -2044,27 +2044,14 @@ impl Session {
                 }
                 let (ix, iy) = pane.content_origin(is_single_pane);
                 let (iw, ih) = pane.content_size(is_single_pane);
-                let (inner_x, inner_y, inner_w, inner_h) = (ix as usize, iy as usize, iw as usize, ih as usize);
-                for (&(phys_r, c), &ul) in &pane.grid.extras.ul_colors {
-                    if c < inner_w {
-                        if let Some(vis_r) = pane.grid.row_map.iter().position(|&pr| pr == phys_r) {
-                            if vis_r < inner_h {
-                                screen_ul.insert((inner_y + vis_r, inner_x + c), ul);
-                            }
-                        }
-                    }
-                }
-                for (&(phys_r, c), &link_id) in &pane.grid.extras.hyperlink_cells {
-                    if c < inner_w {
-                        if let Some(vis_r) = pane.grid.row_map.iter().position(|&pr| pr == phys_r) {
-                            if vis_r < inner_h {
-                                if let Some(url) = pane.grid.extras.hyperlinks.get(link_id as usize) {
-                                    screen_links.insert((inner_y + vis_r, inner_x + c), url.as_str());
-                                }
-                            }
-                        }
-                    }
-                }
+                pane.grid.collect_visible_extras(
+                    ix as usize,
+                    iy as usize,
+                    iw as usize,
+                    ih as usize,
+                    &mut screen_ul,
+                    &mut screen_links,
+                );
             }
         }
 
@@ -2113,9 +2100,9 @@ impl Session {
                     )
                 } else {
                     (
-                        (base_x + (pane.grid.cursor_col as u16).min(max_c)).min(self.screen_cols.saturating_sub(1)),
-                        (base_y + (pane.grid.cursor_row as u16).min(max_r)).min(self.screen_rows.saturating_sub(1)),
-                        pane.grid.cursor_style,
+                        (base_x + (pane.grid.cursor_col() as u16).min(max_c)).min(self.screen_cols.saturating_sub(1)),
+                        (base_y + (pane.grid.cursor_row() as u16).min(max_r)).min(self.screen_rows.saturating_sub(1)),
+                        pane.grid.cursor_style(),
                     )
                 }
             } else {
@@ -2128,29 +2115,29 @@ impl Session {
         // Forward active-pane host OSC notifications, progress, and Kitty Graphics APCs
         let active_tab = &mut self.tabs[self.active_tab_idx];
         if let Some(pane) = active_tab.panes.get_mut(&active_tab.active_pane_id) {
-            for (title, msg) in pane.grid.host.pending_notifications.drain(..) {
+            for (title, msg) in pane.grid.host_mut().drain_notifications() {
                 let seq = format!("\x1b]777;notify;{};{}\x07", title, msg);
                 self.frame_buffer.write_str(&seq);
             }
-            if let Some((state, progress)) = pane.grid.host.osc9_progress {
+            if let Some((state, progress)) = pane.grid.host().osc9_progress() {
                 let seq = format!("\x1b]9;4;{};{}\x07", state, progress);
                 self.frame_buffer.write_str(&seq);
             }
-            for apc in pane.grid.host.pending_apc_forwards.drain(..) {
+            for apc in pane.grid.host_mut().drain_apc_forwards() {
                 self.frame_buffer.extend_from_slice(b"\x1b_");
                 self.frame_buffer.extend_from_slice(&apc);
                 self.frame_buffer.extend_from_slice(b"\x1b\\");
             }
-            if let Some(shape) = pane.grid.host.pending_pointer_shape.take() {
+            if let Some(shape) = pane.grid.host_mut().take_pointer_shape() {
                 let seq = format!("\x1b]22;{}\x1b\\", shape);
                 self.frame_buffer.write_str(&seq);
             }
-            if !pane.grid.host.pending_sixels.is_empty() {
+            if pane.grid.host().has_pending_sixels() {
                 let (base_x, base_y) = pane.content_origin(is_single_pane);
                 let (cw, ch) = pane.content_size(is_single_pane);
-                let sx = base_x + (pane.grid.cursor_col as u16).min(cw.saturating_sub(1));
-                let sy = base_y + (pane.grid.cursor_row as u16).min(ch.saturating_sub(1));
-                for sixel in pane.grid.host.pending_sixels.drain(..) {
+                let sx = base_x + (pane.grid.cursor_col() as u16).min(cw.saturating_sub(1));
+                let sy = base_y + (pane.grid.cursor_row() as u16).min(ch.saturating_sub(1));
+                for sixel in pane.grid.host_mut().drain_sixels() {
                     self.frame_buffer.write_cursor_move(sy + 1, sx + 1);
                     self.frame_buffer.extend_from_slice(&sixel);
                 }
@@ -2313,8 +2300,8 @@ impl Session {
                             pane.viewport.height,
                             *id == active_tab.active_pane_id,
                             self.bytes_ingested,
-                            pane.grid.cursor_col,
-                            pane.grid.cursor_row,
+                            pane.grid.cursor_col(),
+                            pane.grid.cursor_row(),
                         ));
                     }
                 }
@@ -2487,15 +2474,15 @@ impl Session {
                     let notif = if is_light { b"\x1b[?997;2n" } else { b"\x1b[?997;1n" };
                     for tab in &mut self.tabs {
                         for pane in tab.panes.values_mut() {
-                            pane.grid.host.is_light_theme = is_light;
-                            if pane.grid.modes.color_scheme_reporting {
+                            pane.grid.host_mut().set_light_theme(is_light);
+                            if pane.grid.modes().color_scheme_reporting() {
                                 let _ = rustix::io::write(&pane.pty_master, notif);
                             }
                         }
                     }
                     for stashed in self.stashed_panes.values_mut() {
-                        stashed.pane.grid.host.is_light_theme = is_light;
-                        if stashed.pane.grid.modes.color_scheme_reporting {
+                        stashed.pane.grid.host_mut().set_light_theme(is_light);
+                        if stashed.pane.grid.modes().color_scheme_reporting() {
                             let _ = rustix::io::write(&stashed.pane.pty_master, notif);
                         }
                     }
@@ -2734,7 +2721,7 @@ impl Session {
         let bracketed = self.tabs[self.active_tab_idx]
             .panes
             .get(&pane_id)
-            .map_or(false, |pane| pane.grid.modes.bracketed_paste);
+            .map_or(false, |pane| pane.grid.modes().bracketed_paste());
         if bracketed {
             let mut frame = Vec::with_capacity(content.len() + 12);
             frame.extend_from_slice(PASTE_START);
@@ -3053,13 +3040,13 @@ mod tests {
 
             assert_eq!(cw1, pane1.viewport.width);
             assert_eq!(ch1, pane1.viewport.height);
-            assert_eq!(pane1.grid.width, cw1 as usize);
-            assert_eq!(pane1.grid.height, ch1 as usize);
+            assert_eq!(pane1.grid.width(), cw1 as usize);
+            assert_eq!(pane1.grid.height(), ch1 as usize);
 
             assert_eq!(cw2, pane2.viewport.width);
             assert_eq!(ch2, pane2.viewport.height);
-            assert_eq!(pane2.grid.width, cw2 as usize);
-            assert_eq!(pane2.grid.height, ch2 as usize);
+            assert_eq!(pane2.grid.width(), cw2 as usize);
+            assert_eq!(pane2.grid.height(), ch2 as usize);
 
             // Origins are exactly at viewport origin without 1-cell box margin insets
             assert_eq!(pane1.content_origin(false), (pane1.viewport.x, pane1.viewport.y));
@@ -3180,8 +3167,8 @@ mod tests {
             let p1 = active_tab.panes.get(&pane1_id).unwrap();
             assert_eq!(p1.viewport.width, 160);
             assert_eq!(p1.viewport.height, 49);
-            assert_eq!(p1.grid.width, 160);
-            assert_eq!(p1.grid.height, 49);
+            assert_eq!(p1.grid.width(), 160);
+            assert_eq!(p1.grid.height(), 49);
         }
 
         // 3. Now split vertically: MUST use updated 160 width, NOT old 80 width!
@@ -3200,10 +3187,10 @@ mod tests {
             assert_eq!(p1.viewport.height, 49);
             assert_eq!(p2.viewport.height, 49);
 
-            assert_eq!(p1.grid.width, 80);
-            assert_eq!(p2.grid.width, 79);
-            assert_eq!(p1.grid.height, 49);
-            assert_eq!(p2.grid.height, 49);
+            assert_eq!(p1.grid.width(), 80);
+            assert_eq!(p2.grid.width(), 79);
+            assert_eq!(p1.grid.height(), 49);
+            assert_eq!(p2.grid.height(), 49);
         }
 
         // 4. Resize again while split: 200x60
@@ -3220,10 +3207,10 @@ mod tests {
             assert_eq!(p1.viewport.height, 59);
             assert_eq!(p2.viewport.height, 59);
 
-            assert_eq!(p1.grid.width, 100);
-            assert_eq!(p2.grid.width, 99);
-            assert_eq!(p1.grid.height, 59);
-            assert_eq!(p2.grid.height, 59);
+            assert_eq!(p1.grid.width(), 100);
+            assert_eq!(p2.grid.width(), 99);
+            assert_eq!(p1.grid.height(), 59);
+            assert_eq!(p2.grid.height(), 59);
         }
 
         // 5. Horizontal split on active pane: MUST use updated 59 height, NOT old 49 or 23!
@@ -3239,8 +3226,8 @@ mod tests {
             // Height 59: 29 (top) + 1 (divider at y=29) + 29 (bottom at y=30)
             assert_eq!(p2.viewport.height, 29);
             assert_eq!(p3.viewport.height, 29);
-            assert_eq!(p2.grid.height, 29);
-            assert_eq!(p3.grid.height, 29);
+            assert_eq!(p2.grid.height(), 29);
+            assert_eq!(p3.grid.height(), 29);
         }
     }
 
@@ -3397,13 +3384,17 @@ mod tests {
 
         // Fill Pane 1 with 'A' and Pane 2 with 'B'
         if let Some(pane1) = session.tabs[0].panes.get_mut(&p1) {
-            for cell in &mut pane1.grid.cells {
-                *cell = TerminalCell::new('A', 0xFFFFFFFF, 0x00000000);
+            for r in 0..pane1.grid.height() {
+                for cell in pane1.grid.row_cells_mut(r) {
+                    *cell = TerminalCell::new('A', 0xFFFFFFFF, 0x00000000);
+                }
             }
         }
         if let Some(pane2) = session.tabs[0].panes.get_mut(&p2) {
-            for cell in &mut pane2.grid.cells {
-                *cell = TerminalCell::new('B', 0xFFFFFFFF, 0x00000000);
+            for r in 0..pane2.grid.height() {
+                for cell in pane2.grid.row_cells_mut(r) {
+                    *cell = TerminalCell::new('B', 0xFFFFFFFF, 0x00000000);
+                }
             }
         }
 
@@ -3855,8 +3846,8 @@ mod tests {
             .get_mut(&pane_id)
             .unwrap()
             .grid
-            .modes
-            .bracketed_paste = true;
+            .modes_mut()
+            .set_bracketed_paste(true);
 
         let key_path = session.ingest_stdin(b"\x1b[200~hello\r\nworld\x1b[201~");
         assert_eq!(key_path, Some(Vec::<u8>::new()), "paste bytes must not reach the key path");
@@ -3898,8 +3889,8 @@ mod tests {
             .next()
             .unwrap()
             .grid
-            .modes
-            .bracketed_paste = true;
+            .modes_mut()
+            .set_bracketed_paste(true);
 
         let r1 = session.ingest_stdin(b"abc\x1b[2");
         assert_eq!(r1, Some(b"abc".to_vec()), "bytes before the marker are keystrokes, not paste");
@@ -3954,8 +3945,8 @@ mod tests {
             .next()
             .unwrap()
             .grid
-            .modes
-            .bracketed_paste = true;
+            .modes_mut()
+            .set_bracketed_paste(true);
 
         let key_path = session.ingest_stdin(b"\x1b[200~\x1b[201~");
         assert_eq!(key_path, Some(Vec::<u8>::new()));
@@ -4252,8 +4243,8 @@ mod tests {
         let p2 = session.split_active_pane(102, SplitAxis::Vertical, w2).unwrap();
 
         // Enable Mode 1004 (Focus Reporting) on both panes
-        session.tabs[0].panes.get_mut(&p1).unwrap().grid.modes.focus_reporting = true;
-        session.tabs[0].panes.get_mut(&p2).unwrap().grid.modes.focus_reporting = true;
+        session.tabs[0].panes.get_mut(&p1).unwrap().grid.modes_mut().set_focus_reporting(true);
+        session.tabs[0].panes.get_mut(&p2).unwrap().grid.modes_mut().set_focus_reporting(true);
 
         // Drain any initial bytes from pipes
         let mut buf = [0u8; 64];
@@ -4285,7 +4276,7 @@ mod tests {
         assert_eq!(session.active_pane_cwd(), None);
 
         // Simulate shell emitting OSC 7 for /tmp
-        session.tabs[0].panes.get_mut(&p1).unwrap().grid.host.cwd = Some(std::path::PathBuf::from("/tmp"));
+        session.tabs[0].panes.get_mut(&p1).unwrap().grid.host_mut().set_cwd(Some(std::path::PathBuf::from("/tmp")));
         assert_eq!(session.active_pane_cwd(), Some(std::path::PathBuf::from("/tmp")));
     }
 
