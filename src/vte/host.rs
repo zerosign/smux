@@ -26,13 +26,17 @@ pub struct HostBridge {
     pointer_shape: Option<String>,
     pending_events: Vec<HostEvent>,
     is_light_theme: bool,
+    emitted_sixel: bool,
     sixel_cleared: bool,
 }
 
 impl HostBridge {
     #[inline(always)]
-    pub fn mark_sixel_cleared(&mut self) {
-        self.sixel_cleared = true;
+    pub fn clear_sixel_if_emitted(&mut self) {
+        if self.emitted_sixel {
+            self.emitted_sixel = false;
+            self.sixel_cleared = true;
+        }
     }
 
     #[inline(always)]
@@ -53,6 +57,9 @@ impl HostBridge {
     }
 
     pub(super) fn push_event(&mut self, event: HostEvent) {
+        if matches!(event, HostEvent::Sixel { .. }) {
+            self.emitted_sixel = true;
+        }
         if self.pending_events.len() < 96 {
             self.pending_events.push(event);
         }

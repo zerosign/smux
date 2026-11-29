@@ -217,7 +217,7 @@ impl<'a, R: ReplySink> ModeHandler<'a, R> {
         self.screen.reset_row_map();
         self.screen.clear_all_wide();
         self.viewport.damage.mark_all(self.screen.height);
-        self.host.mark_sixel_cleared();
+        self.host.clear_sixel_if_emitted();
     }
 
     fn enter_alt_screen(&mut self, clear_if_already_active: bool) {
@@ -258,7 +258,7 @@ impl<'a, R: ReplySink> ModeHandler<'a, R> {
         self.screen.reset_row_map();
         self.screen.clear_all_wide();
         self.viewport.damage.mark_all(self.screen.height);
-        self.host.mark_sixel_cleared();
+        self.host.clear_sixel_if_emitted();
     }
 
     pub(super) fn set_dec_mode(&mut self, mode: u16, enable: bool) {

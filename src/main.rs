@@ -203,13 +203,9 @@ fn main() -> io::Result<()> {
             if w.ws_row > 0 { w.ws_row } else { 40 },
         )
     });
-    let cell_px = ws.map_or((8, 16), |w| {
-        if w.ws_xpixel > 0 && w.ws_ypixel > 0 && w.ws_col > 0 && w.ws_row > 0 {
-            ((w.ws_xpixel / w.ws_col).max(1), (w.ws_ypixel / w.ws_row).max(1))
-        } else {
-            (8, 16)
-        }
-    });
+    let cell_px = ws
+        .as_ref()
+        .map_or(crate::bsp::CellPx::DEFAULT, crate::bsp::CellPx::from_winsize);
 
     // Setup EventLoop
     let mut event_loop: EventLoop<Session> = EventLoop::try_new()
@@ -860,12 +856,7 @@ fn main() -> io::Result<()> {
                         && new_ws.ws_col > 0
                         && new_ws.ws_row > 0
                     {
-                        if new_ws.ws_xpixel > 0 && new_ws.ws_ypixel > 0 {
-                            session.set_cell_px((
-                                (new_ws.ws_xpixel / new_ws.ws_col).max(1),
-                                (new_ws.ws_ypixel / new_ws.ws_row).max(1),
-                            ));
-                        }
+                        session.set_cell_px(crate::bsp::CellPx::from_winsize(&new_ws));
                         session.handle_resize(new_ws.ws_col, new_ws.ws_row);
                     }
                 }

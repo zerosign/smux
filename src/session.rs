@@ -6,7 +6,7 @@ use rustix::process::{kill_process_group, waitpid, Pid, Signal, WaitOptions};
 use calloop::generic::Generic;
 use calloop::{Interest, LoopHandle, Mode, PostAction, RegistrationToken};
 
-use crate::bsp::{BspArena, Pos, Rect, ResizeDirection, SplitAxis};
+use crate::bsp::{BspArena, CellPx, Pos, Rect, ResizeDirection, SplitAxis};
 use crate::cell::TerminalCell;
 use crate::choose_tree::{get_pane_process_name, ChooseTreeEntry, ChooseTreeState, ChooseTreeTarget};
 use crate::compositor::{Compositor, RowCursor, Viewport, Widget};
@@ -35,7 +35,7 @@ pub struct Pane {
     pub copy_mode: Option<CopyModeState>,
     pub grid: PaneGrid,
     pub parser: crate::parser::SmuxParser,
-    pub cell_px: (u16, u16),
+    pub cell_px: CellPx,
     /// Paste output staged when a large delivery hit EAGAIN on the non-blocking PTY;
     /// drained on event-loop writability retries so large pastes are never truncated.
     pub pending_out: Vec<u8>,
@@ -65,7 +65,7 @@ impl Pane {
             copy_mode: None,
             grid,
             parser,
-            cell_px: (8, 16),
+            cell_px: CellPx::DEFAULT,
             pending_out: Vec::new(),
         })
     }
@@ -84,17 +84,17 @@ impl Pane {
     }
 
     pub fn sync_pty_winsize(&self, rect: Rect) {
-        let (cw, ch) = self.cell_px;
+        let (ws_xpixel, ws_ypixel) = self.cell_px.pane_pixels(rect);
         let child_ws = rustix::termios::Winsize {
             ws_row: rect.height,
             ws_col: rect.width,
-            ws_xpixel: rect.width.saturating_mul(cw),
-            ws_ypixel: rect.height.saturating_mul(ch),
+            ws_xpixel,
+            ws_ypixel,
         };
         let _ = rustix::termios::tcsetwinsize(&self.pty_master, child_ws);
     }
 
-    pub fn set_cell_px(&mut self, cell_px: (u16, u16)) {
+    pub fn set_cell_px(&mut self, cell_px: CellPx) {
         self.cell_px = cell_px;
         self.grid.set_cell_px(cell_px);
         self.sync_pty_winsize(self.content_rect());
@@ -311,7 +311,6 @@ pub struct Session {
     pub tab_renaming: Option<String>,
     pub choose_tree: Option<ChooseTreeState>,
     pub split_drag: Option<SplitDragState>,
-    pub has_sixel_on_screen: bool,
     /// Maps child process PID -> pane ID for SIGCHLD-based exit detection.
     /// This is a safety net for when the PTY master does not report EOF/EIO
     /// because the slave fd is still held open by a backgrounded child.
@@ -349,7 +348,7 @@ pub struct Session {
     tab_bar_had_overlay: bool,
     /// Timestamp of the last stdin input, used for hybrid idle `epoll_wait` timeout.
     pub last_input_at: Option<std::time::Instant>,
-    pub cell_px: (u16, u16),
+    pub cell_px: CellPx,
 }
 
 impl Session {
@@ -389,7 +388,6 @@ impl Session {
             tab_renaming: None,
             choose_tree: None,
             split_drag: None,
-            has_sixel_on_screen: false,
             pid_to_pane: HashMap::new(),
             pasting: false,
             paste_buf: Vec::new(),
@@ -412,14 +410,11 @@ impl Session {
             tab_bar_dirty: true,
             tab_bar_had_overlay: false,
             last_input_at: None,
-            cell_px: (8, 16),
+            cell_px: CellPx::DEFAULT,
         }
     }
 
-    pub fn set_cell_px(&mut self, cell_px: (u16, u16)) {
-        if cell_px.0 == 0 || cell_px.1 == 0 {
-            return;
-        }
+    pub fn set_cell_px(&mut self, cell_px: CellPx) {
         self.cell_px = cell_px;
         for tab in &mut self.tabs {
             for pane in tab.panes.values_mut() {
@@ -500,12 +495,7 @@ impl Session {
     }
 
     pub fn invalidate_all_panes(&mut self) {
-        if self.has_sixel_on_screen {
-            for cell in &mut self.compositor.back {
-                *cell = TerminalCell::SENTINEL;
-            }
-            self.has_sixel_on_screen = false;
-        }
+        self.compositor.invalidate_sixel();
         for r in 0..self.screen_rows as usize {
             let row = self.compositor.front_row_mut(r);
             for cell in row.iter_mut() {
@@ -1807,19 +1797,16 @@ impl Session {
             tree.draw(&mut self.compositor, &self.theme);
         }
 
-        // If a pane exited alternate screen (e.g. closing a Sixel viewer), invalidate back buffer
-        // so blank cells overwrite any leftover outer-terminal Sixel pixels.
+        // If a pane that previously emitted Sixel cleared/exited its screen, invalidate
+        // the Sixel backing buffer so blank cells erase leftover outer-terminal pixels.
         let mut any_sixel_cleared = false;
         for pane in self.tabs[self.active_tab_idx].panes.values_mut() {
             if pane.grid.host_mut().take_sixel_cleared() {
                 any_sixel_cleared = true;
             }
         }
-        if any_sixel_cleared && self.has_sixel_on_screen {
-            for cell in &mut self.compositor.back {
-                *cell = TerminalCell::SENTINEL;
-            }
-            self.has_sixel_on_screen = false;
+        if any_sixel_cleared {
+            self.compositor.invalidate_sixel();
         }
 
         // 3. Differential scan and escape sequence emission
@@ -1916,7 +1903,7 @@ impl Session {
             }
         }
         if emitted_sixel {
-            self.has_sixel_on_screen = true;
+            self.compositor.mark_sixel_active();
         }
 
         scope.finish(cursor_pos, cursor_style);

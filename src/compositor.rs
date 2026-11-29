@@ -57,6 +57,7 @@ pub struct Compositor {
     pub cols: usize,
     pub rows: usize,
     pub damage: DamageTracker,
+    sixel_active: bool,
 }
 
 impl Compositor {
@@ -71,6 +72,22 @@ impl Compositor {
             cols,
             rows,
             damage,
+            sixel_active: false,
+        }
+    }
+
+    #[inline(always)]
+    pub fn mark_sixel_active(&mut self) {
+        self.sixel_active = true;
+    }
+
+    /// Invalidates the outer-terminal backing buffer if Sixel pixels are active,
+    /// forcing blank cells to overwrite leftover Sixel graphics on the next diff.
+    #[inline(always)]
+    pub fn invalidate_sixel(&mut self) {
+        if self.sixel_active {
+            self.back.fill(TerminalCell::SENTINEL);
+            self.sixel_active = false;
         }
     }
 

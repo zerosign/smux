@@ -33,6 +33,55 @@ impl GridSize {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CellPx {
+    pub width: u16,
+    pub height: u16,
+}
+
+impl Default for CellPx {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+impl CellPx {
+    pub const DEFAULT: Self = Self { width: 8, height: 16 };
+
+    #[inline(always)]
+    pub const fn new(width: u16, height: u16) -> Self {
+        Self {
+            width: if width > 0 { width } else { 1 },
+            height: if height > 0 { height } else { 1 },
+        }
+    }
+
+    #[inline(always)]
+    pub const fn from_winsize(ws: &rustix::termios::Winsize) -> Self {
+        if ws.ws_xpixel > 0 && ws.ws_ypixel > 0 && ws.ws_col > 0 && ws.ws_row > 0 {
+            Self::new(ws.ws_xpixel / ws.ws_col, ws.ws_ypixel / ws.ws_row)
+        } else {
+            Self::DEFAULT
+        }
+    }
+
+    #[inline(always)]
+    pub const fn pane_pixels(self, rect: Rect) -> (u16, u16) {
+        (
+            rect.width.saturating_mul(self.width),
+            rect.height.saturating_mul(self.height),
+        )
+    }
+
+    #[inline(always)]
+    pub const fn grid_pixels(self, size: GridSize) -> (usize, usize) {
+        (
+            size.width.saturating_mul(self.width as usize),
+            size.height.saturating_mul(self.height as usize),
+        )
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct GridPos {
     pub col: usize,
