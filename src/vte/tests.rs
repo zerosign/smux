@@ -1,0 +1,804 @@
+    use super::*;
+use super::sgr::xterm_256_to_rgb;
+    use std::os::fd::AsRawFd;
+    use crate::parser::SmuxParser;
+
+    #[test]
+    fn test_xterm_256_colors() {
+        assert_eq!(xterm_256_to_rgb(0), 0x000000FF);
+        assert_eq!(xterm_256_to_rgb(1), 0xCC0000FF);
+        assert_eq!(xterm_256_to_rgb(15), 0xEEEEECFF);
+        // Test color cube and grayscale
+        assert_ne!(xterm_256_to_rgb(16), 0);
+        assert_ne!(xterm_256_to_rgb(232), 0);
+    }
+
+    #[test]
+    fn test_vte_scrolling_and_margins() {
+        let mut grid = PaneGrid::new(20, 10, -1);
+        let mut scrollback = Buffer::new(100, 20).unwrap();
+        let mut viewport = Viewport::new(0, 0, 20, 10);
+        let mut status = PaneRecordStore::new();
+
+        let mut parser = SmuxParser::new();
+        let mut dispatcher = VteDispatcher {
+            grid: &mut grid,
+            scrollback: &mut scrollback,
+            viewport: &mut viewport,
+            status_store: &mut status,
+        };
+
+        // Write line 0, 1, 2
+        parser.advance(&mut dispatcher, b"Line 0\r\nLine 1\r\nLine 2");
+        assert_eq!(dispatcher.grid.cursor.row, 2);
+
+        // Set scroll region rows 1 to 5 (1-based: \x1b[2;6r)
+        parser.advance(&mut dispatcher, b"\x1b[2;6r");
+        assert_eq!(dispatcher.grid.screen.scroll_top, 1);
+        assert_eq!(dispatcher.grid.screen.scroll_bottom, 5);
+
+        // Reverse Index at top of region should scroll region down
+        dispatcher.grid.cursor.row = 1;
+        parser.advance(&mut dispatcher, b"\x1bM");
+        // Row 1 should now be cleared
+        let cell = *dispatcher.grid.cell(1, 0);
+        assert_eq!(cell.codepoint, 0);
+
+        // Reset scroll region (\x1b[r)
+        parser.advance(&mut dispatcher, b"\x1b[r");
+        assert_eq!(dispatcher.grid.screen.scroll_top, 0);
+        assert_eq!(dispatcher.grid.screen.scroll_bottom, 9);
+    }
+
+    #[test]
+    fn test_vte_cursor_addressing() {
+        let mut grid = PaneGrid::new(40, 20, -1);
+        let mut scrollback = Buffer::new(100, 40).unwrap();
+        let mut viewport = Viewport::new(0, 0, 40, 20);
+        let mut status = PaneRecordStore::new();
+
+        let mut parser = SmuxParser::new();
+        let mut dispatcher = VteDispatcher {
+            grid: &mut grid,
+            scrollback: &mut scrollback,
+            viewport: &mut viewport,
+            status_store: &mut status,
+        };
+
+        // Move to row 5, col 12 (1-based: \x1b[5;12H)
+        parser.advance(&mut dispatcher, b"\x1b[5;12H");
+        assert_eq!(dispatcher.grid.cursor.row, 4);
+        assert_eq!(dispatcher.grid.cursor.col, 11);
+
+        // CHA (move to column 25: \x1b[25G)
+        parser.advance(&mut dispatcher, b"\x1b[25G");
+        assert_eq!(dispatcher.grid.cursor.col, 24);
+
+        // VPA (move to row 8: \x1b[8d)
+        parser.advance(&mut dispatcher, b"\x1b[8d");
+        assert_eq!(dispatcher.grid.cursor.row, 7);
+
+        // HPA (move to column 15 using \x1b[15`):
+        parser.advance(&mut dispatcher, b"\x1b[15`");
+        assert_eq!(dispatcher.grid.cursor.col, 14);
+
+        // CNL (Cursor Next Line 3 lines down, col 0: \x1b[3E):
+        parser.advance(&mut dispatcher, b"\x1b[3E");
+        assert_eq!(dispatcher.grid.cursor.row, 10);
+        assert_eq!(dispatcher.grid.cursor.col, 0);
+
+        // CPL (Cursor Preceding Line 2 lines up, col 0: \x1b[2F):
+        parser.advance(&mut dispatcher, b"\x1b[2F");
+        assert_eq!(dispatcher.grid.cursor.row, 8);
+        assert_eq!(dispatcher.grid.cursor.col, 0);
+
+        // CHT (Cursor Forward Tabulation 2 stops from col 0 -> col 16: \x1b[2I):
+        parser.advance(&mut dispatcher, b"\x1b[2I");
+        assert_eq!(dispatcher.grid.cursor.col, 16);
+
+        // CBT (Cursor Backward Tabulation 1 stop -> col 8: \x1b[1Z):
+        parser.advance(&mut dispatcher, b"\x1b[1Z");
+        assert_eq!(dispatcher.grid.cursor.col, 8);
+    }
+
+    #[test]
+    fn test_vte_pacman_multibar_cpl_cnl_progress() {
+        let mut grid = PaneGrid::new(80, 24, -1);
+        let mut scrollback = Buffer::new(100, 80).unwrap();
+        let mut viewport = Viewport::new(0, 0, 80, 24);
+        let mut status = PaneRecordStore::new();
+
+        let mut parser = SmuxParser::new();
+        let mut dispatcher = VteDispatcher {
+            grid: &mut grid,
+            scrollback: &mut scrollback,
+            viewport: &mut viewport,
+            status_store: &mut status,
+        };
+
+        // Simulate pacman multibar initial rendering:
+        // Package 1
+        parser.advance(&mut dispatcher, b"pkg1\r\n");
+        // Package 2
+        parser.advance(&mut dispatcher, b"pkg2\r\n");
+        // Total bar
+        parser.advance(&mut dispatcher, b"Total (0/2)\r\n");
+
+        assert_eq!(dispatcher.grid.cursor.row, 3);
+        assert_eq!(dispatcher.grid.cursor.col, 0);
+
+        // Pacman moves up 3 lines to update pkg1 using \x1b[3F (CPL 3 lines up)
+        parser.advance(&mut dispatcher, b"\x1b[3F");
+        assert_eq!(dispatcher.grid.cursor.row, 0);
+        assert_eq!(dispatcher.grid.cursor.col, 0);
+
+        // Pacman clears line with \x1b[K and writes updated progress
+        parser.advance(&mut dispatcher, b"\x1b[Kpkg1 [======>    ] 50%");
+        let row0 = dispatcher.grid.row_cells(0);
+        let text0: String = row0[..22].iter().map(|c| char::from_u32(c.codepoint).unwrap_or(' ')).collect();
+        assert_eq!(text0, "pkg1 [======>    ] 50%");
+
+        // Pacman moves down 1 line to update pkg2 using \x1b[1E (CNL 1 line down)
+        parser.advance(&mut dispatcher, b"\x1b[1E");
+        assert_eq!(dispatcher.grid.cursor.row, 1);
+        assert_eq!(dispatcher.grid.cursor.col, 0);
+
+        // Pacman clears line with \x1b[K and writes updated progress
+        parser.advance(&mut dispatcher, b"\x1b[Kpkg2 [=========> ] 75%");
+        let row1 = dispatcher.grid.row_cells(1);
+        let text1: String = row1[..22].iter().map(|c| char::from_u32(c.codepoint).unwrap_or(' ')).collect();
+        assert_eq!(text1, "pkg2 [=========> ] 75%");
+
+        // Pacman moves down 1 line to update Total using \x1b[1E
+        parser.advance(&mut dispatcher, b"\x1b[1E");
+        assert_eq!(dispatcher.grid.cursor.row, 2);
+        assert_eq!(dispatcher.grid.cursor.col, 0);
+        parser.advance(&mut dispatcher, b"\x1b[KTotal (1/2) 62%");
+        let row2 = dispatcher.grid.row_cells(2);
+        let text2: String = row2[..15].iter().map(|c| char::from_u32(c.codepoint).unwrap_or(' ')).collect();
+        assert_eq!(text2, "Total (1/2) 62%");
+    }
+
+    #[test]
+    fn test_vte_dsr_and_color_queries() {
+        use std::os::fd::AsRawFd;
+        use rustix::pipe::pipe;
+        let (pipe_r, pipe_w) = pipe().unwrap();
+        let pipe_w_fd = pipe_w.as_raw_fd();
+
+        let mut grid = PaneGrid::new(40, 20, pipe_w_fd);
+        let mut scrollback = Buffer::new(100, 40).unwrap();
+        let mut viewport = Viewport::new(0, 0, 40, 20);
+        let mut status = PaneRecordStore::new();
+
+        let mut parser = SmuxParser::new();
+        let mut dispatcher = VteDispatcher {
+            grid: &mut grid,
+            scrollback: &mut scrollback,
+            viewport: &mut viewport,
+            status_store: &mut status,
+        };
+
+        // Query DSR 5n (\x1b[5n)
+        parser.advance(&mut dispatcher, b"\x1b[5n");
+
+        let mut buf = [0u8; 32];
+        let n = rustix::io::read(&pipe_r, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"\x1b[0n");
+
+        // Query OSC 11 (\x1b]11;?\x1b\)
+        parser.advance(&mut dispatcher, b"\x1b]11;?\x1b\\");
+        let n = rustix::io::read(&pipe_r, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"\x1b]11;rgb:0000/0000/0000\x1b\\");
+    }
+
+    #[test]
+    fn test_xtsave_xtrestore_bracketed_paste() {
+        let mut grid = PaneGrid::new(40, 20, -1);
+        let mut scrollback = Buffer::new(100, 40).unwrap();
+        let mut viewport = Viewport::new(0, 0, 40, 20);
+        let mut status = PaneRecordStore::new();
+
+        let mut parser = SmuxParser::new();
+        let mut dispatcher = VteDispatcher {
+            grid: &mut grid,
+            scrollback: &mut scrollback,
+            viewport: &mut viewport,
+            status_store: &mut status,
+        };
+
+        // Enable + save (2004 on), disable, restore.
+        parser.advance(&mut dispatcher, b"\x1b[?2004h\x1b[?2004s");
+        assert!(dispatcher.grid.modes.bracketed_paste);
+
+        parser.advance(&mut dispatcher, b"\x1b[?2004l");
+        assert!(!dispatcher.grid.modes.bracketed_paste);
+
+        parser.advance(&mut dispatcher, b"\x1b[?2004u");
+        assert!(
+            dispatcher.grid.modes.bracketed_paste,
+            "XTRESTORE must restore the saved 2004 state"
+        );
+    }
+
+    #[test]
+    fn test_kitty_query_answered_only_without_params() {
+        use std::os::fd::AsRawFd;
+        // \x1b[?u (no params) is the kitty keyboard query -> answered.
+        // \x1b[?2004u (XTRESTORE) must NOT be answered with the kitty reply.
+        let (pipe_r, pipe_w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+        let pipe_w_fd = pipe_w.as_raw_fd();
+
+        let mut grid = PaneGrid::new(40, 20, pipe_w_fd);
+        let mut scrollback = Buffer::new(100, 40).unwrap();
+        let mut viewport = Viewport::new(0, 0, 40, 20);
+        let mut status = PaneRecordStore::new();
+
+        let mut parser = SmuxParser::new();
+        let mut dispatcher = VteDispatcher {
+            grid: &mut grid,
+            scrollback: &mut scrollback,
+            viewport: &mut viewport,
+            status_store: &mut status,
+        };
+
+        // Bare kitty query -> answered.
+        parser.advance(&mut dispatcher, b"\x1b[?u");
+        let mut buf = [0u8; 32];
+        let n = rustix::io::read(&pipe_r, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"\x1b[?0u");
+
+        // XTRESTORE with params -> must not produce a kitty reply.
+        parser.advance(&mut dispatcher, b"\x1b[?2004u");
+        match rustix::io::read(&pipe_r, &mut buf) {
+            Err(rustix::io::Errno::AGAIN) => {} // correct: nothing written
+            Ok(n) => panic!("XTRESTORE must not be answered as a kitty query: {:?}", &buf[..n]),
+            Err(e) => panic!("unexpected error: {e}"),
+        }
+    }
+
+    #[test]
+    fn test_vte_dec_line_drawing() {
+        let mut grid = PaneGrid::new(40, 20, -1);
+        let mut scrollback = Buffer::new(100, 40).unwrap();
+        let mut viewport = Viewport::new(0, 0, 40, 20);
+        let mut status = PaneRecordStore::new();
+
+        let mut parser = SmuxParser::new();
+        let mut dispatcher = VteDispatcher {
+            grid: &mut grid,
+            scrollback: &mut scrollback,
+            viewport: &mut viewport,
+            status_store: &mut status,
+        };
+
+        // Switch to DEC Line Drawing: \x1b(0
+        parser.advance(&mut dispatcher, b"\x1b(0lqqk\r\nx  x\r\nmqqj");
+        assert_eq!(dispatcher.grid.screen.cells[0].codepoint, '┌' as u32);
+        assert_eq!(dispatcher.grid.screen.cells[1].codepoint, '─' as u32);
+        assert_eq!(dispatcher.grid.screen.cells[2].codepoint, '─' as u32);
+        assert_eq!(dispatcher.grid.screen.cells[3].codepoint, '┐' as u32);
+
+        // Switch back to US-ASCII: \x1b(B
+        parser.advance(&mut dispatcher, b"\x1b(B");
+        parser.advance(&mut dispatcher, b"\r\nlqqk");
+        let start = 3 * 40;
+        assert_eq!(dispatcher.grid.screen.cells[start].codepoint, 'l' as u32);
+        assert_eq!(dispatcher.grid.screen.cells[start + 1].codepoint, 'q' as u32);
+    }
+
+    #[test]
+    fn test_vte_ris_and_decstr() {
+        let mut grid = PaneGrid::new(40, 20, -1);
+        let mut scrollback = Buffer::new(100, 40).unwrap();
+        let mut viewport = Viewport::new(0, 0, 40, 20);
+        let mut status = PaneRecordStore::new();
+
+        let mut parser = SmuxParser::new();
+        let mut dispatcher = VteDispatcher {
+            grid: &mut grid,
+            scrollback: &mut scrollback,
+            viewport: &mut viewport,
+            status_store: &mut status,
+        };
+
+        // Set alternate screen, restrict margins, write some text, move cursor
+        parser.advance(&mut dispatcher, b"\x1b[?1049h\x1b[2;10r\x1b[5;5HHello");
+        assert!(dispatcher.grid.modes.alternate_screen);
+        assert_eq!(dispatcher.grid.screen.scroll_top, 1);
+        assert_eq!(dispatcher.grid.screen.scroll_bottom, 9);
+        assert_eq!(dispatcher.grid.screen.cells[4 * 40 + 4].codepoint, 'H' as u32);
+
+        // Send RIS (\x1bc)
+        parser.advance(&mut dispatcher, b"\x1bc");
+        assert!(!dispatcher.grid.modes.alternate_screen);
+        assert_eq!(dispatcher.grid.screen.scroll_top, 0);
+        assert_eq!(dispatcher.grid.screen.scroll_bottom, 19);
+        assert_eq!(dispatcher.grid.cursor.col, 0);
+        assert_eq!(dispatcher.grid.cursor.row, 0);
+        // Cells should be cleared
+        assert_eq!(dispatcher.grid.screen.cells[4 * 40 + 4].codepoint, 0);
+
+        // Test DECSTR (\x1b[!p)
+        parser.advance(&mut dispatcher, b"\x1b[3;8r\x1b[?1h\x1b[10;15H");
+        assert_eq!(dispatcher.grid.screen.scroll_top, 2);
+        assert_eq!(dispatcher.grid.screen.scroll_bottom, 7);
+        assert_eq!(dispatcher.grid.cursor.row, 9);
+        assert_eq!(dispatcher.grid.cursor.col, 14);
+        assert!(dispatcher.grid.modes.cursor_key_mode);
+
+        parser.advance(&mut dispatcher, b"\x1b[!p");
+        assert_eq!(dispatcher.grid.screen.scroll_top, 0);
+        assert_eq!(dispatcher.grid.screen.scroll_bottom, 19);
+        assert!(!dispatcher.grid.modes.cursor_key_mode);
+        // Cursor position must NOT be reset by DECSTR
+        assert_eq!(dispatcher.grid.cursor.row, 9);
+        assert_eq!(dispatcher.grid.cursor.col, 14);
+
+        // Test ED 3 clears scrollback
+        dispatcher.scrollback.append_line(&vec![TerminalCell::default(); 40]);
+        assert_eq!(dispatcher.scrollback.head(), 1);
+        parser.advance(&mut dispatcher, b"\x1b[3J");
+        assert_eq!(dispatcher.scrollback.head(), 0);
+
+        // Test Delete Line (DL: \x1b[M) does NOT append to scrollback even at row 0
+        parser.advance(&mut dispatcher, b"\x1b[1;1H\x1b[M");
+        assert_eq!(dispatcher.scrollback.head(), 0, "Delete Line must never pollute scrollback history");
+
+        // Test DECSC (\x1b7) saves pen and DECRC (\x1b8) restores pen
+        parser.advance(&mut dispatcher, b"\x1b[31m\x1b7\x1b[32m");
+        assert_eq!(dispatcher.grid.cursor.pen.fg, crate::pen::color::ansi(2)); // Green
+        parser.advance(&mut dispatcher, b"\x1b8");
+        assert_eq!(dispatcher.grid.cursor.pen.fg, crate::pen::color::ansi(1)); // Red restored
+    }
+
+    #[test]
+    fn test_alternate_screen_resize_and_restore_cleanliness() {
+        let mut grid = PaneGrid::new(40, 20, -1);
+        let mut scrollback = Buffer::new(100, 40).unwrap();
+        let mut viewport = Viewport::new(0, 0, 40, 20);
+        let mut status = PaneRecordStore::new();
+
+        let mut parser = SmuxParser::new();
+        let mut dispatcher = VteDispatcher {
+            grid: &mut grid,
+            scrollback: &mut scrollback,
+            viewport: &mut viewport,
+            status_store: &mut status,
+        };
+
+        // 1. Write in primary screen
+        parser.advance(&mut dispatcher, b"PrimaryLine1\r\nPrimaryLine2");
+        assert_eq!(dispatcher.grid.screen.cells[0].codepoint, 'P' as u32);
+        assert_eq!(dispatcher.grid.screen.cells[40].codepoint, 'P' as u32);
+
+        // 2. Switch to alternate screen (?1049h)
+        parser.advance(&mut dispatcher, b"\x1b[?1049h");
+        assert!(dispatcher.grid.modes.alternate_screen);
+        assert_eq!(dispatcher.grid.screen.cells[0].codepoint, 0);
+
+        // 3. Write in alternate screen (simulate nvtop/btop)
+        parser.advance(&mut dispatcher, b"NvtopGraphLine");
+        assert_eq!(dispatcher.grid.screen.cells[0].codepoint, 'N' as u32);
+
+        // 4. Resize while in alternate screen from 40x20 to 60x30
+        dispatcher.grid.resize(60, 30);
+        assert_eq!(dispatcher.grid.screen.width, 60);
+        assert_eq!(dispatcher.grid.screen.height, 30);
+
+        // 5. Exit alternate screen (?1049l)
+        parser.advance(&mut dispatcher, b"\x1b[?1049l");
+        assert!(!dispatcher.grid.modes.alternate_screen);
+
+        // 6. Verify 2D coordinate preservation without memory skew:
+        // Row 0 col 0 should be 'P', row 1 col 0 should be 'P' (at index 1 * 60 = 60, NOT skewed at 40!)
+        assert_eq!(dispatcher.grid.screen.cells[0].codepoint, 'P' as u32);
+        assert_eq!(dispatcher.grid.screen.cells[60].codepoint, 'P' as u32);
+        assert_eq!(dispatcher.grid.screen.cells[11].codepoint, '1' as u32);
+        assert_eq!(dispatcher.grid.screen.cells[60 + 11].codepoint, '2' as u32);
+
+        // 7. Verify trailing cells are completely cleared to default (no nvtop graph leftovers)
+        for r in 2..30 {
+            for c in 0..60 {
+                assert_eq!(dispatcher.grid.screen.cells[r * 60 + c].codepoint, 0, "Row {} col {} should be clean default", r, c);
+            }
+        }
+    }
+
+    #[test]
+    fn test_vte_wide_char_overwrite() {
+        let mut grid = PaneGrid::new(40, 20, -1);
+        let mut scrollback = Buffer::new(100, 40).unwrap();
+        let mut viewport = Viewport::new(0, 0, 40, 20);
+        let mut status = PaneRecordStore::new();
+
+        let mut parser = SmuxParser::new();
+        let mut dispatcher = VteDispatcher {
+            grid: &mut grid,
+            scrollback: &mut scrollback,
+            viewport: &mut viewport,
+            status_store: &mut status,
+        };
+
+        // Print a wide char at col 0: Korean '가' (codepoint 0xAC00)
+        parser.advance(&mut dispatcher, "가".as_bytes());
+        assert_eq!(dispatcher.grid.screen.cells[0].codepoint, 0xAC00);
+        assert_eq!(dispatcher.grid.screen.cells[0].width, 2);
+        assert_eq!(dispatcher.grid.screen.cells[1].width, 0);
+        assert_eq!(dispatcher.grid.screen.cells[1].flags, 1); // Spacer
+
+        // Overwrite col 0 with single char 'X'
+        parser.advance(&mut dispatcher, b"\rX");
+        assert_eq!(dispatcher.grid.screen.cells[0].codepoint, 'X' as u32);
+        assert_eq!(dispatcher.grid.screen.cells[0].width, 1);
+        // Spacer at col 1 must have been cleared!
+        assert_eq!(dispatcher.grid.screen.cells[1].flags, 0);
+        assert_eq!(dispatcher.grid.screen.cells[1].codepoint, 0);
+    }
+
+    #[test]
+    fn test_vte_sgr_empty_param_reset_and_bce() {
+        let mut grid = PaneGrid::new(40, 20, -1);
+        let mut scrollback = Buffer::new(100, 40).unwrap();
+        let mut viewport = Viewport::new(0, 0, 40, 20);
+        let mut status = PaneRecordStore::new();
+
+        let mut parser = SmuxParser::new();
+        let mut dispatcher = VteDispatcher {
+            grid: &mut grid,
+            scrollback: &mut scrollback,
+            viewport: &mut viewport,
+            status_store: &mut status,
+        };
+
+        // 1. Set TrueColor BG (e.g. #27272E) and reverse video
+        parser.advance(&mut dispatcher, b"\x1b[7;48;2;39;39;46m");
+        assert_eq!(dispatcher.grid.cursor.pen.attr & 4, 4);
+        assert_eq!(dispatcher.grid.cursor.pen.bg, crate::pen::color::rgb(39, 39, 46));
+
+        // 2. Erase line (EL 0) should erase with active pen bg (BCE)
+        parser.advance(&mut dispatcher, b"\x1b[K");
+        let erased_cell = dispatcher.grid.screen.cells[0];
+        assert_eq!(erased_cell.bg_color, crate::pen::color::rgb(39, 39, 46));
+
+        // 3. Reset via empty \x1b[m (omitted parameter)
+        parser.advance(&mut dispatcher, b"\x1b[m");
+        assert_eq!(dispatcher.grid.cursor.pen, Pen::DEFAULT);
+        assert_eq!(dispatcher.grid.cursor.pen.bg, 0x00000000);
+        assert_eq!(dispatcher.grid.cursor.pen.attr, 0);
+
+        // 4. Following EL should erase with default background (0)
+        dispatcher.grid.cursor.col = 5;
+        parser.advance(&mut dispatcher, b"\x1b[K");
+        let reset_cell = dispatcher.grid.screen.cells[5];
+        assert_eq!(reset_cell.bg_color, 0x00000000);
+    }
+
+    #[test]
+    fn test_vte_truecolor_colon_and_semicolon_syntax() {
+        let mut grid = PaneGrid::new(40, 20, -1);
+        let mut scrollback = Buffer::new(100, 40).unwrap();
+        let mut viewport = Viewport::new(0, 0, 40, 20);
+        let mut status = PaneRecordStore::new();
+
+        let mut parser = SmuxParser::new();
+        let mut dispatcher = VteDispatcher {
+            grid: &mut grid,
+            scrollback: &mut scrollback,
+            viewport: &mut viewport,
+            status_store: &mut status,
+        };
+
+        // 1. Semicolon TrueColor FG (38;2;r;g;b)
+        parser.advance(&mut dispatcher, b"\x1b[38;2;100;150;200m");
+        assert_eq!(dispatcher.grid.cursor.pen.fg, crate::pen::color::rgb(100, 150, 200));
+
+        // 2. Colon TrueColor FG with empty color space: 38:2::r:g:b (ITU T.416)
+        parser.advance(&mut dispatcher, b"\x1b[38:2::10:20:30m");
+        assert_eq!(dispatcher.grid.cursor.pen.fg, crate::pen::color::rgb(10, 20, 30));
+
+        // 3. Colon TrueColor FG without color space: 38:2:r:g:b
+        parser.advance(&mut dispatcher, b"\x1b[38:2:50:60:70m");
+        assert_eq!(dispatcher.grid.cursor.pen.fg, crate::pen::color::rgb(50, 60, 70));
+
+        // 4. Colon TrueColor BG: 48:2::r:g:b
+        parser.advance(&mut dispatcher, b"\x1b[48:2::80:90:100m");
+        assert_eq!(dispatcher.grid.cursor.pen.bg, crate::pen::color::rgb(80, 90, 100));
+
+        // 5. Colon 256-color FG: 38:5:idx
+        parser.advance(&mut dispatcher, b"\x1b[38:5:196m");
+        assert_eq!(dispatcher.grid.cursor.pen.fg, crate::pen::color::indexed256(196));
+    }
+
+    #[test]
+    fn test_vte_decrqm_mode_query() {
+        let (pipe_r, pipe_w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+        let pipe_w_fd = pipe_w.as_raw_fd();
+
+        let mut grid = PaneGrid::new(40, 20, pipe_w_fd);
+        let mut scrollback = Buffer::new(100, 40).unwrap();
+        let mut viewport = Viewport::new(0, 0, 40, 20);
+        let mut status = PaneRecordStore::new();
+
+        let mut parser = SmuxParser::new();
+        let mut dispatcher = VteDispatcher {
+            grid: &mut grid,
+            scrollback: &mut scrollback,
+            viewport: &mut viewport,
+            status_store: &mut status,
+        };
+
+        // Query Mode 2026 (Synchronized Output) via DECRQM (\x1b[?2026$p)
+        parser.advance(&mut dispatcher, b"\x1b[?2026$p");
+
+        let mut buf = [0u8; 64];
+        let n = rustix::io::read(&pipe_r, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"\x1b[?2026;2$y"); // 2 = reset (supported)
+
+        // Now enable Mode 2026 (\x1b[?2026h) and query again
+        parser.advance(&mut dispatcher, b"\x1b[?2026h\x1b[?2026$p");
+        let n = rustix::io::read(&pipe_r, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"\x1b[?2026;1$y"); // 1 = set (active)
+    }
+
+    #[test]
+    fn test_vte_osc_7_cwd_parsing() {
+        let mut grid = PaneGrid::new(40, 20, -1);
+        let mut scrollback = Buffer::new(100, 40).unwrap();
+        let mut viewport = Viewport::new(0, 0, 40, 20);
+        let mut status = PaneRecordStore::new();
+
+        let mut parser = SmuxParser::new();
+        let mut dispatcher = VteDispatcher {
+            grid: &mut grid,
+            scrollback: &mut scrollback,
+            viewport: &mut viewport,
+            status_store: &mut status,
+        };
+
+        // 1. Emit OSC 7 with hostname and URL-encoded spaces: file://myhost/home/user/my%20project
+        parser.advance(&mut dispatcher, b"\x1b]7;file://myhost/home/user/my%20project\x1b\\");
+        assert_eq!(dispatcher.grid.host.cwd, Some(std::path::PathBuf::from("/home/user/my project")));
+
+        // 2. Emit OSC 7 with file:///path
+        parser.advance(&mut dispatcher, b"\x1b]7;file:///var/log\x07");
+        assert_eq!(dispatcher.grid.host.cwd, Some(std::path::PathBuf::from("/var/log")));
+    }
+
+    #[test]
+    fn test_vte_osc_52_query_response() {
+        let (pipe_r, pipe_w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+        let pipe_w_fd = pipe_w.as_raw_fd();
+
+        let mut grid = PaneGrid::new(40, 20, pipe_w_fd);
+        let mut scrollback = Buffer::new(100, 40).unwrap();
+        let mut viewport = Viewport::new(0, 0, 40, 20);
+        let mut status = PaneRecordStore::new();
+
+        let mut parser = SmuxParser::new();
+        let mut dispatcher = VteDispatcher {
+            grid: &mut grid,
+            scrollback: &mut scrollback,
+            viewport: &mut viewport,
+            status_store: &mut status,
+        };
+
+        // Query clipboard via OSC 52 (\x1b]52;c;?\x1b\)
+        parser.advance(&mut dispatcher, b"\x1b]52;c;?\x1b\\");
+
+        let mut buf = [0u8; 64];
+        let n = rustix::io::read(&pipe_r, &mut buf).unwrap();
+        // Must send empty response to avoid hanging Neovim ':registers' (Foot #2493)
+        assert_eq!(&buf[..n], b"\x1b]52;c;\x1b\\");
+    }
+
+    #[test]
+    fn test_vte_xtgettcap_dcs_query() {
+        let (pipe_r, pipe_w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+        let mut grid = PaneGrid::new(40, 20, pipe_w.as_raw_fd());
+        let mut scrollback = Buffer::new(100, 40).unwrap();
+        let mut viewport = Viewport::new(0, 0, 40, 20);
+        let mut status = PaneRecordStore::new();
+
+        let mut parser = SmuxParser::new();
+        let mut dispatcher = VteDispatcher {
+            grid: &mut grid,
+            scrollback: &mut scrollback,
+            viewport: &mut viewport,
+            status_store: &mut status,
+        };
+
+        // Query RGB (524742), Tc (5463), and unknown "foo" (666f6f)
+        parser.advance(&mut dispatcher, b"\x1bP+q524742;5463;666f6f\x1b\\");
+
+        let mut buf = [0u8; 256];
+        let n = rustix::io::read(&pipe_r, &mut buf).unwrap();
+        let out = std::str::from_utf8(&buf[..n]).unwrap();
+        assert!(out.contains("\x1bP1+r524742=382f382f38\x1b\\"), "got {:?}", out);
+        assert!(out.contains("\x1bP1+r5463\x1b\\"), "got {:?}", out);
+        assert!(out.contains("\x1bP0+r666f6f\x1b\\"), "got {:?}", out);
+    }
+
+    #[test]
+    fn test_vte_decom_origin_mode_and_right_margin_cpr() {
+        let (pipe_r, pipe_w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+        let mut grid = PaneGrid::new(5, 10, pipe_w.as_raw_fd());
+        let mut scrollback = Buffer::new(100, 5).unwrap();
+        let mut viewport = Viewport::new(0, 0, 5, 10);
+        let mut status = PaneRecordStore::new();
+
+        let mut parser = SmuxParser::new();
+        let mut dispatcher = VteDispatcher {
+            grid: &mut grid,
+            scrollback: &mut scrollback,
+            viewport: &mut viewport,
+            status_store: &mut status,
+        };
+
+        // DECSTBM rows 3..=7 (1-based: 3;7) + DECOM (?6h) + CUP 1;1H
+        parser.advance(&mut dispatcher, b"\x1b[3;7r\x1b[?6h\x1b[1;1H");
+        assert_eq!(dispatcher.grid.cursor.row, 2);
+        assert_eq!(dispatcher.grid.cursor.col, 0);
+
+        // CUP 99;1H must clamp to scroll_bottom (6)
+        parser.advance(&mut dispatcher, b"\x1b[99;1H");
+        assert_eq!(dispatcher.grid.cursor.row, 6);
+
+        // Reset DECOM (?6l) and write 5 chars filling 5-col width, then query CPR
+        parser.advance(&mut dispatcher, b"\x1b[?6l\x1b[1;1HABCDE\x1b[6n");
+        let mut buf = [0u8; 64];
+        let n = rustix::io::read(&pipe_r, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"\x1b[1;5R");
+    }
+
+    #[test]
+    fn test_vte_rep_sgr_undercurl_and_osc_8_9_133_777() {
+        let mut grid = PaneGrid::new(40, 10, -1);
+        let mut scrollback = Buffer::new(100, 40).unwrap();
+        let mut viewport = Viewport::new(0, 0, 40, 10);
+        let mut status = PaneRecordStore::new();
+
+        let mut parser = SmuxParser::new();
+        let mut dispatcher = VteDispatcher {
+            grid: &mut grid,
+            scrollback: &mut scrollback,
+            viewport: &mut viewport,
+            status_store: &mut status,
+        };
+
+        // REP: 'A' followed by CSI 4 b -> "AAAAA"
+        parser.advance(&mut dispatcher, b"A\x1b[4b");
+        for col in 0..5 {
+            assert_eq!(dispatcher.grid.cell(0, col).codepoint, 'A' as u32);
+        }
+
+        // SGR 4:3 (curly underline) + SGR 58;2;255;0;0 (red underline color)
+        parser.advance(&mut dispatcher, b"\x1b[4:3;58;2;255;0;0mX\x1b[59;24m");
+        let c = dispatcher.grid.cell(0, 5);
+        assert_eq!((c.attr >> 8) & 0x7, 3);
+        assert_ne!(c.attr & 2, 0);
+        assert_eq!(dispatcher.grid.extras.ul_color, 0);
+
+        // OSC 8, OSC 9;4, OSC 133, OSC 777
+        parser.advance(&mut dispatcher, b"\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\");
+        assert_eq!(dispatcher.grid.extras.hyperlinks, vec!["https://example.com".to_string()]);
+        assert_eq!(dispatcher.grid.extras.active_hyperlink, None);
+
+        parser.advance(&mut dispatcher, b"\x1b]9;4;1;42\x07");
+        assert_eq!(dispatcher.grid.host.osc9_progress, Some((1, 42)));
+        parser.advance(&mut dispatcher, b"\x1b]9;4;0\x07");
+        assert_eq!(dispatcher.grid.host.osc9_progress, None);
+
+        parser.advance(&mut dispatcher, b"\x1b]133;A\x07\x1b]133;D;0\x07");
+        assert_eq!(dispatcher.grid.host.semantic_prompts.len(), 2);
+        assert_eq!(dispatcher.grid.host.semantic_prompts[1].1, b'D');
+        assert_eq!(dispatcher.grid.host.semantic_prompts[1].2, Some(0));
+
+        parser.advance(&mut dispatcher, b"\x1b]777;notify;Build;Done\x07");
+        assert_eq!(dispatcher.grid.host.pending_notifications, vec![("Build".into(), "Done".into())]);
+    }
+
+    #[test]
+    fn test_vte_kitty_kbd_stack_and_apc_graphics_query() {
+        let (pipe_r, pipe_w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+        let mut grid = PaneGrid::new(40, 20, pipe_w.as_raw_fd());
+        let mut scrollback = Buffer::new(100, 40).unwrap();
+        let mut viewport = Viewport::new(0, 0, 40, 20);
+        let mut status = PaneRecordStore::new();
+
+        let mut parser = SmuxParser::new();
+        let mut dispatcher = VteDispatcher {
+            grid: &mut grid,
+            scrollback: &mut scrollback,
+            viewport: &mut viewport,
+            status_store: &mut status,
+        };
+
+        // Push Kitty keyboard flags 1, OR 2 (=3), query (?u), pop (<1), query (?u)
+        parser.advance(&mut dispatcher, b"\x1b[>1u\x1b[=2;2u\x1b[?u");
+        let mut buf = [0u8; 128];
+        let n = rustix::io::read(&pipe_r, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"\x1b[?3u");
+
+        parser.advance(&mut dispatcher, b"\x1b[<1u\x1b[?u");
+        let n2 = rustix::io::read(&pipe_r, &mut buf).unwrap();
+        assert_eq!(&buf[..n2], b"\x1b[?0u");
+
+        // Kitty Graphics query (a=q, i=31)
+        parser.advance(&mut dispatcher, b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\");
+        let n3 = rustix::io::read(&pipe_r, &mut buf).unwrap();
+        assert_eq!(&buf[..n3], b"\x1b_Gi=31;OK\x1b\\");
+    }
+
+    #[test]
+    fn test_vte_mode_2048_2031_996n_osc22_and_modify_other_keys() {
+        let (pipe_r, pipe_w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+        let mut grid = PaneGrid::new(80, 24, pipe_w.as_raw_fd());
+        let mut scrollback = Buffer::new(100, 80).unwrap();
+        let mut viewport = Viewport::new(0, 0, 80, 24);
+        let mut status = PaneRecordStore::new();
+
+        let mut parser = SmuxParser::new();
+        let mut dispatcher = VteDispatcher {
+            grid: &mut grid,
+            scrollback: &mut scrollback,
+            viewport: &mut viewport,
+            status_store: &mut status,
+        };
+
+        // Mode 2048 enable + resize notification
+        parser.advance(&mut dispatcher, b"\x1b[?2048h");
+        let mut buf = [0u8; 128];
+        let n = rustix::io::read(&pipe_r, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"\x1b[48;24;80;0;0t");
+
+        dispatcher.grid.resize(100, 30);
+        let n2 = rustix::io::read(&pipe_r, &mut buf).unwrap();
+        assert_eq!(&buf[..n2], b"\x1b[48;30;100;0;0t");
+
+        // Color scheme query (dark -> 1, light -> 2)
+        parser.advance(&mut dispatcher, b"\x1b[?996n");
+        let n3 = rustix::io::read(&pipe_r, &mut buf).unwrap();
+        assert_eq!(&buf[..n3], b"\x1b[?997;1n");
+
+        dispatcher.grid.host.is_light_theme = true;
+        parser.advance(&mut dispatcher, b"\x1b[?996n");
+        let n4 = rustix::io::read(&pipe_r, &mut buf).unwrap();
+        assert_eq!(&buf[..n4], b"\x1b[?997;2n");
+
+        // OSC 22 pointer shape & modifyOtherKeys (must not alter Pen)
+        parser.advance(&mut dispatcher, b"\x1b]22;pointer\x1b\\\x1b[>4;2m");
+        assert_eq!(dispatcher.grid.host.pointer_shape.as_deref(), Some("pointer"));
+        assert_eq!(dispatcher.grid.host.pending_pointer_shape.as_deref(), Some("pointer"));
+        assert_eq!(dispatcher.grid.modes.modify_other_keys, 2);
+        assert_eq!(dispatcher.grid.cursor.pen, Pen::DEFAULT);
+    }
+
+    #[test]
+    fn test_vte_sixel_dcs_and_mode_2027_grapheme_clustering() {
+        let mut grid = PaneGrid::new(40, 10, -1);
+        let mut scrollback = Buffer::new(100, 40).unwrap();
+        let mut viewport = Viewport::new(0, 0, 40, 10);
+        let mut status = PaneRecordStore::new();
+
+        let mut parser = SmuxParser::new();
+        let mut dispatcher = VteDispatcher {
+            grid: &mut grid,
+            scrollback: &mut scrollback,
+            viewport: &mut viewport,
+            status_store: &mut status,
+        };
+
+        // Sixel DCS
+        parser.advance(&mut dispatcher, b"\x1bP0;1q\"1;1;10;10#0~-\x1b\\");
+        assert_eq!(dispatcher.grid.host.pending_sixels.len(), 1);
+        assert!(dispatcher.grid.host.pending_sixels[0].starts_with(b"\x1bP0;1q"));
+
+        // Mode 2027 grapheme clustering: ZWJ family/coder emoji stays in 1 cell
+        parser.advance(&mut dispatcher, "\x1b[?2027h👨\u{200D}💻".as_bytes());
+        assert!(dispatcher.grid.modes.grapheme_clustering);
+        let c = dispatcher.grid.cell(0, 0);
+        assert_ne!(c.flags & FLAG_GRAPHEME, 0);
+        assert_eq!(dispatcher.grid.extras.grapheme_pool[c.codepoint as usize], "👨\u{200D}💻");
+        assert_eq!(dispatcher.grid.cursor.col, 2); // Wide emoji = 2 cols, NOT 4
+    }
