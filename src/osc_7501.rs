@@ -53,6 +53,51 @@ pub enum Osc7501Command {
     Clear { id: Option<String> },
 }
 
+/// Unified per-pane attention source (docs/62). Ordinal on purpose:
+/// discriminant IS priority, so `max()` composes sources — Bell (explicit
+/// user signal) outranks every program state. One representation serves
+/// the tab-bar glyph, the IPC name, and future consumers (sound, push).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Attention {
+    Working = 2,
+    Done = 3,
+    Error = 4,
+    Blocked = 5,
+    Bell = 6,
+}
+
+impl Attention {
+    pub fn from_state(state: ProgramState) -> Option<Self> {
+        match state {
+            ProgramState::Blocked { .. } => Some(Self::Blocked),
+            ProgramState::Error => Some(Self::Error),
+            ProgramState::Done => Some(Self::Done),
+            ProgramState::Working { .. } => Some(Self::Working),
+            ProgramState::Idle => None,
+        }
+    }
+
+    pub fn glyph(self) -> char {
+        match self {
+            Self::Bell => '●',
+            Self::Blocked => '⚠',
+            Self::Error => '✗',
+            Self::Done => '✓',
+            Self::Working => '⏳',
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Bell => "bell",
+            Self::Blocked => "blocked",
+            Self::Error => "error",
+            Self::Done => "done",
+            Self::Working => "working",
+        }
+    }
+}
+
 impl PaneRecordStore {
     pub fn new() -> Self {
         Self {
@@ -99,18 +144,6 @@ impl PaneRecordStore {
             ProgramState::Done => 3,
             ProgramState::Working { .. } => 2,
             ProgramState::Idle => 1,
-        }
-    }
-
-    /// Single-glyph tab-bar badge for a 7501 state (docs/62 §2.2); the word
-    /// form `format_status_badge` remains for detail surfaces. Idle: no badge.
-    pub fn badge_glyph(state: ProgramState) -> Option<char> {
-        match state {
-            ProgramState::Blocked { .. } => Some('⚠'),
-            ProgramState::Error => Some('✗'),
-            ProgramState::Done => Some('✓'),
-            ProgramState::Working { .. } => Some('⏳'),
-            ProgramState::Idle => None,
         }
     }
 

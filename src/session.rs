@@ -15,7 +15,7 @@ use crate::compositor::{Compositor, RowCursor, Viewport, Widget};
 use crate::copy_mode::CopyModeState;
 use crate::cursor::{CursorShape, CursorStyle, PhysicalCursor};
 use crate::mouse::{MouseButton, MouseEvent, MouseEventKind, virtualize_mouse_for_pane};
-use crate::osc_7501::PaneRecordStore;
+use crate::osc_7501::{Attention, PaneRecordStore};
 use crate::pen::Pen;
 use crate::render_policy::RenderGovernor;
 use crate::ring::Buffer;
@@ -354,7 +354,7 @@ pub struct Session {
     /// "bell arrived before focus arrived" (docs/62 §2.1).
     prev_active_key: Option<(usize, u32)>,
     /// Last rendered per-tab attention badges; a diff dirties the tab bar.
-    prev_badges: Vec<Option<char>>,
+    prev_attention: Vec<Option<Attention>>,
     /// Timestamp of the last stdin input, used for hybrid idle `epoll_wait` timeout.
     pub last_input_at: Option<std::time::Instant>,
     pub cell_px: CellPx,
@@ -419,7 +419,7 @@ impl Session {
             tab_bar_dirty: true,
             tab_bar_had_overlay: false,
             prev_active_key: None,
-            prev_badges: Vec::new(),
+            prev_attention: Vec::new(),
             last_input_at: None,
             cell_px: CellPx::DEFAULT,
         }
@@ -1788,10 +1788,11 @@ impl Session {
         format!("\x1b]777;notify;{};{}\x07", safe_title, safe_msg)
     }
 
-    /// Per-tab attention badges (docs/62 §2.2): derived every frame from
-    /// latches + 7501 urgency over each tab's UNWATCHED panes — never stored,
-    /// so focus/ack changes clear a badge within the same frame it disappears.
-    fn tab_attention_badges(&self) -> Vec<Option<char>> {
+    /// Per-tab attention (docs/62 §2.2): derived every frame over each tab's
+    /// UNWATCHED panes. Returns the source (not a glyph) so tab-bar badges and
+    /// IPC `attention` fields share one truth. Never stored; clears the frame
+    /// the signal is acknowledged.
+    fn tab_attention(&self) -> Vec<Option<Attention>> {
         self.tabs
             .iter()
             .enumerate()
@@ -1801,23 +1802,24 @@ impl Session {
                     .filter(|(pane_id, _)| {
                         !(tab_idx == self.active_tab_idx && **pane_id == tab.active_pane_id)
                     })
-                    .map(|(_, pane)| Self::pane_attention(pane))
+                    .filter_map(|(_, pane)| Self::pane_attention(pane))
                     .max()
-                    .flatten()
-                    .map(|(_, glyph)| glyph)
             })
             .collect()
     }
 
-    /// Highest-scoring (score, glyph) for one pane; Bell (6) outranks every
-    /// 7501 state because it is an explicit user signal.
-    fn pane_attention(pane: &Pane) -> Option<(u8, char)> {
-        let bell = pane.grid.host().bell_latched().then_some((6, '●'));
-        let status = pane.program_status.most_urgent_state().and_then(|state| {
-            PaneRecordStore::badge_glyph(state)
-                .map(|glyph| (PaneRecordStore::urgency_score(state), glyph))
-        });
-        bell.max(status)
+    /// Highest attention source for one pane: a latched bell outranks program
+    /// state (Bell is the top `Attention` variant, so `max()` suffices).
+    fn pane_attention(pane: &Pane) -> Option<Attention> {
+        pane.grid
+            .host()
+            .bell_latched()
+            .then_some(Attention::Bell)
+            .max(
+                pane.program_status
+                    .most_urgent_state()
+                    .and_then(Attention::from_state),
+            )
     }
 
     pub fn render_frame(&mut self) -> io::Result<()> {
@@ -1835,11 +1837,11 @@ impl Session {
             .and_then(|cm| cm.search_input.as_ref().map(|s| format!("/{}", s)));
         let has_overlay = self.tab_renaming.is_some() || search_prompt.is_some();
 
-        // Attention badge diff against last frame: any change dirties the bar
-        // (badge sources change via pty data => needs_render already set).
-        let badges = self.tab_attention_badges();
-        if badges != self.prev_badges {
-            self.prev_badges = badges.clone();
+        // Attention diff vs last frame: any change dirties the bar. The tab bar
+        // is one consumer (glyph); IPC reads the same tab_attention() directly.
+        let attention = self.tab_attention();
+        if attention != self.prev_attention {
+            self.prev_attention = attention.clone();
             self.tab_bar_dirty = true;
         }
 
@@ -1848,7 +1850,13 @@ impl Session {
                 .tabs
                 .iter()
                 .enumerate()
-                .map(|(i, t)| (t.id, t.title.as_str(), badges.get(i).copied().flatten()))
+                .map(|(i, t)| {
+                    (
+                        t.id,
+                        t.title.as_str(),
+                        attention.get(i).copied().flatten().map(Attention::glyph),
+                    )
+                })
                 .collect();
             self.tab_bar
                 .layout_tabs(&tabs_meta, self.active_tab_idx, self.screen_cols);
@@ -2207,13 +2215,21 @@ impl Session {
 
         match parts[0] {
             "list-tabs" => {
+                let attention = self.tab_attention();
                 let mut list = Vec::new();
                 for (idx, tab) in self.tabs.iter().enumerate() {
+                    let att = attention
+                        .get(idx)
+                        .copied()
+                        .flatten()
+                        .map(|a| format!(r#""{}""#, a.as_str()))
+                        .unwrap_or_else(|| "null".to_string());
                     list.push(format!(
-                        r#"{{"id":{},"title":"{}","active":{}}}"#,
+                        r#"{{"id":{},"title":"{}","active":{},"attention":{}}}"#,
                         tab.id,
                         tab.title,
-                        idx == self.active_tab_idx
+                        idx == self.active_tab_idx,
+                        att
                     ));
                 }
                 format!(r#"{{"status":"ok","tabs":[{}]}}"#, list.join(","))
@@ -2283,13 +2299,19 @@ impl Session {
                         let pane = &tab.panes[&p_id];
                         let proc_name = get_pane_process_name(&pane.pty_master)
                             .unwrap_or_else(|| "shell".to_string());
+                        // Raw per-pane attention (no watched-filter): external
+                        // panels want every signal, not just the tab-bar subset.
+                        let att = Self::pane_attention(pane)
+                            .map(|a| format!(r#""{}""#, a.as_str()))
+                            .unwrap_or_else(|| "null".to_string());
                         panes_json.push(format!(
-                            r#"{{"id":{},"active":{},"process":"{}","width":{},"height":{}}}"#,
+                            r#"{{"id":{},"active":{},"process":"{}","width":{},"height":{},"attention":{}}}"#,
                             p_id,
                             p_id == tab.active_pane_id,
                             proc_name,
                             pane.viewport.width,
-                            pane.viewport.height
+                            pane.viewport.height,
+                            att
                         ));
                     }
                     tabs_json.push(format!(
@@ -4850,6 +4872,14 @@ mod attention_tests {
         assert!(
             !out.contains(&0x07),
             "background bell must not reach the host BEL"
+        );
+
+        // IPC exposes the same derivation as the tab badge (docs/62 §2.4).
+        let tabs_json = session.dispatch_control_command("list-tabs");
+        assert!(
+            tabs_json.contains(r#""attention":"bell""#),
+            "latched background bell must surface via IPC, got {}",
+            tabs_json
         );
 
         // 3. Focus arrives: latch consumed silently, no BEL replay.
