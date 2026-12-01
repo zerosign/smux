@@ -211,15 +211,16 @@ impl PaneGrid {
             return;
         }
         let idx = self.row_start(row) + base_col;
-        if let Some(base) = self.screen.cells.get(idx).copied() {
-            if vs16_promotes(&base) && self.screen.place_wide_pair(idx, base) {
-                self.screen.mark_row_wide(row);
-                if self.cursor.pos.row == row && self.cursor.pos.col == base_col + 1 {
-                    self.cursor.pos.col = base_col + 2;
-                    viewport.sync_cursor(self.cursor.pos);
-                }
-                viewport.damage.mark_row(row);
+        if let Some(base) = self.screen.cells.get(idx).copied()
+            && vs16_promotes(&base)
+            && self.screen.place_wide_pair(idx, base)
+        {
+            self.screen.mark_row_wide(row);
+            if self.cursor.pos.row == row && self.cursor.pos.col == base_col + 1 {
+                self.cursor.pos.col = base_col + 2;
+                viewport.sync_cursor(self.cursor.pos);
             }
+            viewport.damage.mark_row(row);
         }
     }
 

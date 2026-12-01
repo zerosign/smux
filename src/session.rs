@@ -1814,6 +1814,12 @@ impl Session {
             let n = src_cells.len().min(avail);
             let front_row = compositor.front_row_mut(screen_r);
             front_row[x0..x0 + n].copy_from_slice(&src_cells[..n]);
+            // Wide-Pair Invariant at pane edges (docs/60 Phase E): a primary
+            // clipped by the pane's last column would bleed its glyph into the
+            // divider/border on the host; blank it (same rule as resize_matrix).
+            if n > 0 && front_row[x0 + n - 1].width == 2 {
+                front_row[x0 + n - 1] = TerminalCell::default();
+            }
             if n < avail {
                 front_row[x0 + n..x0 + avail].fill(TerminalCell::default());
             }

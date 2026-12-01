@@ -103,7 +103,7 @@ fn should_bridge_unchanged_gap(
 ) -> bool {
     let limit = (col + JUMP_COST_THRESHOLD + 1).min(front_row.len());
     for probe in col..limit {
-        if front_row[probe].flags == 1 {
+        if (front_row[probe].flags & FLAG_WIDE_SPACER) != 0 {
             return false;
         }
         if front_row[probe] != back_row[probe] {
