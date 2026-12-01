@@ -189,6 +189,9 @@ impl Pane {
             } else {
                 row_cells.len()
             };
+            // Whole-pair selection: a range ending on a wide primary would
+            // otherwise yank half a glyph (docs/60 deferred item, resolved).
+            let (col_start, col_end) = crate::cell::pair_closed_cols(row_cells, col_start, col_end);
 
             if col_start < col_end && col_start < row_cells.len() {
                 let slice = &row_cells[col_start..col_end];
@@ -1693,12 +1696,16 @@ impl Session {
             MouseEventKind::Press(MouseButton::Left) => {
                 let local = pane_rect.screen_1based_to_local(col, row);
                 let abs_line = pane.viewport_row_to_abs_line(local.row);
+                // Clicks landing on a wide pair's continuation half anchor on
+                // the primary (docs/60).
+                let local_col =
+                    crate::cell::pair_start_at(pane.get_abs_line_cells(abs_line), local.col);
                 let cm = pane
                     .copy_mode
                     .get_or_insert_with(|| CopyModeState::new(local.col, local.row));
-                cm.cursor_col = local.col;
+                cm.cursor_col = local_col;
                 cm.cursor_row = local.row;
-                cm.selection_anchor = Some((local.col, abs_line));
+                cm.selection_anchor = Some((local_col, abs_line));
                 pane.viewport.damage.mark_all(pane.viewport.height as usize);
                 self.needs_render = true;
             }
@@ -1971,6 +1978,13 @@ impl Session {
                     (p2.0 + 1).min(w)
                 } else {
                     w
+                };
+                // Highlight bounds follow whole pairs so visual selection
+                // matches the yanked text exactly.
+                let (c_start, c_end) = {
+                    let cells = pane.get_abs_line_cells(r_abs_line);
+                    let (s, e) = crate::cell::pair_closed_cols(cells, c_start, c_end);
+                    (s.min(w), e.min(w))
                 };
                 if c_start >= c_end || c_start >= w {
                     continue;

@@ -1,5 +1,5 @@
 use crate::bsp::{GridPos, GridSize};
-use crate::cell::{FLAG_GRAPHEME, FLAG_WIDE_SPACER, TerminalCell};
+use crate::cell::{FLAG_GRAPHEME, FLAG_WIDE_SPACER, TerminalCell, pair_closed_cols};
 use crate::cursor::CursorStyle;
 use crate::pen::Pen;
 use crate::ring::Buffer;
@@ -244,15 +244,8 @@ impl ScreenBuffer {
         row: usize,
         cols: std::ops::Range<usize>,
     ) -> std::ops::Range<usize> {
-        let rs = self.row_start(row);
-        let mut start = cols.start.min(self.width);
-        let mut end = cols.end.min(self.width);
-        if start > 0 && (self.cells[rs + start].flags & FLAG_WIDE_SPACER) != 0 {
-            start -= 1;
-        }
-        if end > 0 && end < self.width && self.cells[rs + end - 1].width == 2 {
-            end += 1;
-        }
+        let cells = self.row_cells(row);
+        let (start, end) = pair_closed_cols(cells, cols.start, cols.end.min(cells.len()));
         start..end
     }
 

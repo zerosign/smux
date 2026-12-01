@@ -104,6 +104,11 @@ impl CopyModeState {
 pub fn extract_text_from_cells(cells: &[TerminalCell]) -> String {
     let mut s = String::new();
     for cell in cells {
+        // Continuation halves of a wide pair carry no content; emitting them
+        // as spaces corrupts every CJK/emoji copy (docs/60 deferred item).
+        if (cell.flags & crate::cell::FLAG_WIDE_SPACER) != 0 {
+            continue;
+        }
         if cell.codepoint != 0 && cell.codepoint != 32 {
             if let Some(ch) = char::from_u32(cell.codepoint) {
                 s.push(ch);
@@ -146,5 +151,28 @@ mod tests {
         }
         let osc = copy_selection_to_wayland(&cells);
         assert_eq!(osc, "\x1b]52;c;dGVzdA==\x1b\\");
+    }
+
+    #[test]
+    fn test_wide_pair_text_extraction_and_ranges() {
+        use crate::cell::{FLAG_WIDE_SPACER, pair_closed_cols, pair_start_at};
+        let mut cells = vec![TerminalCell::default(); 6];
+        cells[0].codepoint = 'a' as u32;
+        cells[0].width = 1;
+        cells[1].codepoint = 0x6F22;
+        cells[1].width = 2;
+        cells[2].flags = FLAG_WIDE_SPACER;
+        cells[2].width = 0;
+        cells[3].codepoint = 'b' as u32;
+        cells[3].width = 1;
+
+        // Spacers must not leak as spaces (old behavior: "a漢 b").
+        assert_eq!(extract_text_from_cells(&cells[..4]), "a\u{6F22}b");
+
+        assert_eq!(pair_start_at(&cells, 2), 1, "spacer anchors to primary");
+        assert_eq!(pair_start_at(&cells, 3), 3, "normal cell unchanged");
+        assert_eq!(pair_closed_cols(&cells, 2, 4), (1, 4), "left cut closes");
+        assert_eq!(pair_closed_cols(&cells, 1, 2), (1, 3), "right cut closes");
+        assert_eq!(pair_closed_cols(&cells, 0, 1), (0, 1), "no pair untouched");
     }
 }

@@ -52,6 +52,33 @@ impl TerminalCell {
     }
 }
 
+/// Leftmost cell of the wide pair covering `col` (or `col` when standalone).
+#[inline(always)]
+pub fn pair_start_at(cells: &[TerminalCell], col: usize) -> usize {
+    if col > 0
+        && cells
+            .get(col)
+            .is_some_and(|c| (c.flags & FLAG_WIDE_SPACER) != 0)
+    {
+        col - 1
+    } else {
+        col
+    }
+}
+
+/// Expands `[start, end)` so it never begins on a wide spacer nor ends on a
+/// wide primary — selections and yank ranges must cover whole pairs. Slice
+/// twin of `ScreenBuffer::pair_closed_range` (works on scrollback lines too).
+#[inline(always)]
+pub fn pair_closed_cols(cells: &[TerminalCell], start: usize, end: usize) -> (usize, usize) {
+    let s = pair_start_at(cells, start);
+    let mut e = end.min(cells.len());
+    if e > s && e < cells.len() && cells[e - 1].width == 2 {
+        e += 1;
+    }
+    (s, e)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
