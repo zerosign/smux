@@ -28,6 +28,20 @@ pub struct HostBridge {
     is_light_theme: bool,
     emitted_sixel: bool,
     sixel_cleared: bool,
+    /// Level-latched BEL from this pane (docs/62). A latch, never a queue:
+    /// bell floods stay O(1) and idempotent. Consumed by Session's attention
+    /// drain via `take_bell_latch` following the `take_sixel_cleared` pattern.
+    bell_latched: bool,
+    /// Kitty desktop-notification two-stage accumulator (`OSC 99`), single slot
+    /// like foot's `term->kitty_notification`; id changes replace it.
+    kitty_note: Option<KittyNoteState>,
+}
+
+/// Partial state of a `OSC 99` notification awaiting its body payload.
+#[derive(Clone)]
+pub struct KittyNoteState {
+    id: String,
+    title: String,
 }
 
 impl HostBridge {
@@ -42,6 +56,23 @@ impl HostBridge {
     #[inline(always)]
     pub fn take_sixel_cleared(&mut self) -> bool {
         std::mem::take(&mut self.sixel_cleared)
+    }
+
+    #[inline(always)]
+    pub fn bell_latched(&self) -> bool {
+        self.bell_latched
+    }
+
+    /// Set by the VTE execute path when the child rings BEL (docs/62).
+    #[inline(always)]
+    pub(super) fn note_bell(&mut self) {
+        self.bell_latched = true;
+    }
+
+    /// Consume the bell latch (returns whether a bell arrived since last take).
+    #[inline(always)]
+    pub fn take_bell_latch(&mut self) -> bool {
+        std::mem::take(&mut self.bell_latched)
     }
     #[inline(always)]
     pub fn cwd(&self) -> Option<&PathBuf> {
@@ -141,12 +172,28 @@ impl<'a, R: ReplySink> OscHandler<'a, R> {
                 self.sync_pen_flags();
             }
             9 => {
-                // OSC 9;4;<state>[;<progress>] — ConEmu/WT Progress Bar
+                // OSC 9 is a dual-purpose prefix:
+                //   `9;4;<state>[;<progress>]` — ConEmu/Windows-Terminal progress bar
+                //   `9;<text>`                 — iTerm2/Ghostty desktop notification
+                // Other numeric-prefixed forms (`9;<n>;…`) are the ConEmu taskbar
+                // family and ignored host-side too (mirrors foot `osc.c:1383`).
                 let Ok(s) = std::str::from_utf8(payload) else {
                     return;
                 };
                 let mut parts = s.split(';');
-                if parts.next() != Some("4") {
+                let first = parts.next().unwrap_or("");
+                if first != "4" {
+                    let numeric_prefix =
+                        first.bytes().next().is_some_and(|b| b.is_ascii_digit())
+                            && parts.next().is_some();
+                    if numeric_prefix || s.is_empty() {
+                        return;
+                    }
+                    // title is filled with pane context at the Session drain (docs/62).
+                    self.host.push_event(HostEvent::Notification {
+                        title: String::new(),
+                        msg: s.to_string(),
+                    });
                     return;
                 }
                 let Some(state) = parts.next().and_then(|v| v.parse::<u8>().ok()) else {
@@ -198,6 +245,56 @@ impl<'a, R: ReplySink> OscHandler<'a, R> {
                 let title = parts.next().unwrap_or("").to_string();
                 let msg = parts.next().unwrap_or("").to_string();
                 self.host.push_event(HostEvent::Notification { title, msg });
+            }
+            99 => {
+                // OSC 99 — Kitty desktop notifications (`OSC 99 ; i=ID:u=LVL:p=KIND ; text`).
+                // Two-stage (identity/title, then `p=body`) normalizes into one
+                // Notification on the body arrival; `d=1` completes in one stage.
+                // Single accumulator slot with id-mismatch discard, mirroring foot.
+                let Ok(s) = std::str::from_utf8(payload) else {
+                    return;
+                };
+                let Some((params_raw, text)) = s.split_once(';') else {
+                    return;
+                };
+                let mut id: Option<&str> = None;
+                let mut kind = "title";
+                let mut done = true; // `d=0` marks "more stages follow" (foot parity)
+                for pair in params_raw.split(':') {
+                    match pair.split_once('=') {
+                        Some(("i", v)) => id = Some(v),
+                        Some(("p", v)) => kind = v,
+                        Some(("d", "0")) => done = false,
+                        _ => {} // u=, f=, w=, a= carry host hint semantics we do not model
+                    }
+                }
+                match kind {
+                    "close" => self.host.kitty_note = None,
+                    "body" => {
+                        let title = match self.host.kitty_note.take() {
+                            Some(note) if id.is_none_or(|i| note.id == i) => note.title,
+                            _ => String::new(),
+                        };
+                        self.host.push_event(HostEvent::Notification {
+                            title,
+                            msg: text.to_string(),
+                        });
+                    }
+                    _ => {
+                        if done {
+                            self.host.push_event(HostEvent::Notification {
+                                title: String::new(),
+                                msg: text.to_string(),
+                            });
+                            self.host.kitty_note = None;
+                        } else {
+                            self.host.kitty_note = Some(KittyNoteState {
+                                id: id.unwrap_or_default().to_string(),
+                                title: text.to_string(),
+                            });
+                        }
+                    }
+                }
             }
             52 => {
                 // OSC 52: Clipboard Manipulation (\x1b]52;c;<base64>\x1b\ or query \x1b]52;c;?\x1b\)

@@ -1229,3 +1229,91 @@ fn test_ich_edge_truncation() {
         );
     }
 }
+
+#[test]
+fn test_osc9_text_becomes_notification() {
+    let (grid, _, _) = feed_streams(20, 5, &["\x1b]9;opencode needs input\x07"]);
+    let evs = grid.host.pending_events();
+    assert!(matches!(
+        &evs[0],
+        HostEvent::Notification { title, msg } if title.is_empty() && msg == "opencode needs input"
+    ), "OSC 9;text must normalize to Notification");
+}
+
+#[test]
+fn test_osc9_progress_stays_state_not_notification() {
+    let (grid, _, _) = feed_streams(20, 5, &["\x1b]9;4;3;50\x07"]);
+    assert_eq!(grid.host.osc9_progress(), Some((3, 50)));
+    assert!(
+        !grid
+            .host
+            .pending_events()
+            .iter()
+            .any(|e| matches!(e, HostEvent::Notification { .. })),
+        "ConEmu progress form must not enqueue notifications"
+    );
+}
+
+#[test]
+fn test_osc9_numeric_family_dropped() {
+    // `9;<other-digits>;…` ConEmu taskbar family: foot ignores, so must we.
+    let (grid, _, _) = feed_streams(20, 5, &["\x1b]9;7;nope\x07"]);
+    assert!(grid.host.pending_events().is_empty());
+}
+
+#[test]
+fn test_osc99_two_stage_title_body() {
+    let (grid, _, _) = feed_streams(
+        20,
+        5,
+        &["\x1b]99;i=7:d=0;Deploy\x1b\\", "\x1b]99;i=7:p=body;waiting on y/n\x1b\\"],
+    );
+    let evs = grid.host.pending_events();
+    assert!(matches!(
+        &evs[0],
+        HostEvent::Notification { title, msg } if title == "Deploy" && msg == "waiting on y/n"
+    ));
+    assert_eq!(evs.len(), 1, "title stage alone must not emit");
+}
+
+#[test]
+fn test_osc99_single_stage_done_flag() {
+    let (grid, _, _) = feed_streams(20, 5, &["\x1b]99;;Immediate\x1b\\"]);
+    let evs = grid.host.pending_events();
+    assert!(matches!(
+        &evs[0],
+        HostEvent::Notification { title, msg } if title.is_empty() && msg == "Immediate"
+    ));
+}
+
+#[test]
+fn test_osc99_id_mismatch_discards_stale_title() {
+    let (grid, _, _) = feed_streams(
+        20,
+        5,
+        &["\x1b]99;i=1:d=0;Stale\x1b\\", "\x1b]99;i=2:p=body;Fresh\x1b\\"],
+    );
+    let evs = grid.host.pending_events();
+    assert!(matches!(
+        &evs[0],
+        HostEvent::Notification { title, msg } if title.is_empty() && msg == "Fresh"
+    ));
+}
+
+#[test]
+fn test_bell_latches_and_reset_clears() {
+    let (grid, _, _) = feed_streams(20, 5, &["hi\x07", "\x1b[?25h\x07"]);
+    assert!(grid.host.bell_latched(), "BEL must latch, not drop");
+
+    // Idempotent under a flood: still one latch.
+    let (grid, _, _) = feed_streams(20, 5, &["\x07\x07\x07\x07"]);
+    assert!(grid.host.bell_latched());
+    let mut grid = grid;
+    assert!(grid.host_mut().take_bell_latch());
+    assert!(!grid.host.bell_latched(), "take consumes exactly once");
+
+    // RIS resets the latch with the rest of the host state.
+    let (mut grid, _, _) = feed_streams(20, 5, &["\x07"]);
+    grid.reset_to_initial_state(&mut Viewport::new(0, 0, 20, 5));
+    assert!(!grid.host.bell_latched());
+}

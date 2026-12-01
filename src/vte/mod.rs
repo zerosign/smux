@@ -804,7 +804,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                 self.grid.charset.active = 0; // Shift In (SI) -> Switch to G0
                 self.grid.update_fast_ascii_flag();
             }
-            b'\x07' => {} // Bell
+            b'\x07' => self.grid.host_mut().note_bell(), // Bell: latch for Session attention drain
             _ => {}
         }
         self.viewport.cursor_col = self.grid.cursor.pos.col as u16;
