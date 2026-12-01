@@ -1,4 +1,3 @@
-
 use super::sgr::xterm_256_to_rgb;
 use super::*;
 use crate::bsp::{GridPos, GridSize};

@@ -1,8 +1,19 @@
 use crate::bsp::{GridPos, GridSize};
-use crate::cell::TerminalCell;
+use crate::cell::{FLAG_WIDE_SPACER, TerminalCell};
 use crate::cursor::CursorStyle;
 use crate::pen::Pen;
 use crate::ring::Buffer;
+
+/// Builds the right-half continuation cell of a 2-column wide pair, inheriting
+/// the primary's colors and attributes so the host renders a seamless glyph.
+#[inline(always)]
+pub(super) fn wide_spacer_for(primary: &TerminalCell) -> TerminalCell {
+    let mut spacer = TerminalCell::new(' ', primary.fg_color, primary.bg_color);
+    spacer.attr = primary.attr;
+    spacer.width = 0;
+    spacer.flags = FLAG_WIDE_SPACER;
+    spacer
+}
 
 #[inline(always)]
 pub fn fast_char_width(c: char) -> usize {
@@ -159,6 +170,93 @@ impl ScreenBuffer {
             (self.wide_row_mask[row / 64] & (1 << (row % 64))) != 0
         } else {
             true
+        }
+    }
+
+    /// Wide-Pair Invariant: clears the whole pair overlapping `idx` (primary and
+    /// its continuation). Returns true when a cell besides `idx` was also wiped
+    /// (so the caller extends damage/erasures accordingly).
+    pub(super) fn break_pair_at(&mut self, idx: usize) -> bool {
+        let Some(cell) = self.cells.get(idx) else {
+            return false;
+        };
+        if (cell.flags & FLAG_WIDE_SPACER) != 0 {
+            self.cells[idx] = TerminalCell::default();
+            if idx % self.width > 0 {
+                self.cells[idx - 1] = TerminalCell::default();
+                return true;
+            }
+            return false;
+        }
+        if cell.width == 2 && idx % self.width + 1 < self.width {
+            self.cells[idx + 1] = TerminalCell::default();
+            return true;
+        }
+        false
+    }
+
+    /// Wide-Pair Invariant: writes `primary` (forced to `width = 2`) at `idx`
+    /// plus a continuation spacer at `idx + 1`, breaking any pair half-covered
+    /// by the write. Returns false when the pair would be clipped by the row's
+    /// right edge (nothing written then; caller keeps single-width fallback).
+    pub(super) fn place_wide_pair(&mut self, idx: usize, mut primary: TerminalCell) -> bool {
+        if idx >= self.cells.len() || idx % self.width + 1 >= self.width {
+            return false;
+        }
+        self.break_pair_at(idx);
+        self.break_pair_at(idx + 1);
+        primary.width = 2;
+        let spacer = wide_spacer_for(&primary);
+        self.cells[idx] = primary;
+        self.cells[idx + 1] = spacer;
+        true
+    }
+
+    /// Expands `cols` on both sides so the range never starts on a wide
+    /// spacer nor ends on a wide primary (erase operations must wipe whole pairs).
+    pub(super) fn pair_closed_range(
+        &self,
+        row: usize,
+        cols: std::ops::Range<usize>,
+    ) -> std::ops::Range<usize> {
+        let rs = self.row_start(row);
+        let mut start = cols.start.min(self.width);
+        let mut end = cols.end.min(self.width);
+        if start > 0 && (self.cells[rs + start].flags & FLAG_WIDE_SPACER) != 0 {
+            start -= 1;
+        }
+        if end > 0 && end < self.width && self.cells[rs + end - 1].width == 2 {
+            end += 1;
+        }
+        start..end
+    }
+
+    /// Repairs a possibly half-shifted pair at grid column `col` (used after
+    /// ICH/DCH cell shifts, which preserve interior pairs but break boundaries):
+    /// a primary without its spacer regains it (or is blanked at the row edge),
+    /// and an orphaned spacer is blanked.
+    pub(super) fn repair_pair_at(&mut self, row: usize, col: usize) {
+        if col >= self.width {
+            return;
+        }
+        let idx = self.row_start(row) + col;
+        let Some(cell) = self.cells.get(idx) else {
+            return;
+        };
+        if cell.width == 2 {
+            if col + 1 >= self.width {
+                self.cells[idx] = TerminalCell::default();
+            } else {
+                let next = self.cells[idx + 1];
+                if next.width != 0 || (next.flags & FLAG_WIDE_SPACER) == 0 {
+                    self.cells[idx + 1] = wide_spacer_for(cell);
+                    self.mark_row_wide(row);
+                }
+            }
+        } else if (cell.flags & FLAG_WIDE_SPACER) != 0
+            && (col == 0 || self.cells[idx - 1].width != 2)
+        {
+            self.cells[idx] = TerminalCell::default();
         }
     }
 

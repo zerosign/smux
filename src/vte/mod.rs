@@ -536,22 +536,15 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                         offset += 1;
                     }
                 } else {
-                    // Safe fallback for wide-character overwrites
+                    // Safe fallback for wide-character overwrites: break_pair_at
+                    // wipes any fully/partially covered pair before the 1-width store.
                     let template = self.grid.cursor.pen.ascii_template;
                     for (offset, &b) in chunk.iter().enumerate() {
                         let cell_idx = start_idx + offset;
-                        if self.grid.screen.cells[cell_idx].flags == FLAG_WIDE_SPACER
-                            && (self.grid.cursor.pos.col + offset) > 0
-                        {
-                            self.grid.screen.cells[cell_idx - 1] = TerminalCell::default();
-                        }
-                        let was_wide = self.grid.screen.cells[cell_idx].width == 2;
+                        self.grid.screen.break_pair_at(cell_idx);
                         let mut cell = template;
                         cell.codepoint = b as u32;
                         self.grid.screen.cells[cell_idx] = cell;
-                        if was_wide && cell_idx + 1 < self.grid.screen.cells.len() {
-                            self.grid.screen.cells[cell_idx + 1] = TerminalCell::default();
-                        }
                     }
                 }
 
@@ -679,20 +672,26 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
         let r_start = self.grid.row_start(self.grid.cursor.pos.row);
         let idx = r_start + self.grid.cursor.pos.col;
         if idx < self.grid.screen.cells.len() {
-            // If the cell being overwritten was a wide char spacer (flags == 1),
-            // clear the preceding primary cell so it doesn't leave an orphaned wide char.
-            if self.grid.screen.cells[idx].flags == FLAG_WIDE_SPACER && self.grid.cursor.pos.col > 0
-            {
-                self.grid.screen.cells[idx - 1] = TerminalCell::default();
-            }
-
-            let was_wide = self.grid.screen.cells[idx].width == 2;
-
             let mut cell = TerminalCell::new(c, self.grid.cursor.pen.fg, self.grid.cursor.pen.bg);
             cell.attr = self.grid.cursor.pen.attr;
             cell.flags = self.grid.cursor.pen.ascii_template.flags;
             cell.width = char_w as u8;
-            self.grid.screen.cells[idx] = cell;
+
+            if char_w == 2 {
+                if self.grid.screen.place_wide_pair(idx, cell) {
+                    self.grid.mark_row_wide(self.grid.cursor.pos.row);
+                } else {
+                    // Degenerate 1-column row: plain overwrite fallback.
+                    self.grid.screen.break_pair_at(idx);
+                    cell.width = 1;
+                    self.grid.screen.cells[idx] = cell;
+                }
+            } else {
+                // Wipe the whole old pair when a wide primary or spacer sits here.
+                self.grid.screen.break_pair_at(idx);
+                self.grid.screen.cells[idx] = cell;
+            }
+
             let phys_r = self.grid.screen.row_map[self.grid.cursor.pos.row];
             self.grid
                 .record_cell_extras(phys_r, self.grid.cursor.pos.col);
@@ -700,22 +699,6 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                 self.grid
                     .extras
                     .note_grapheme_anchor(phys_r, self.grid.cursor.pos.col);
-            }
-
-            if char_w == 2 {
-                self.grid.mark_row_wide(self.grid.cursor.pos.row);
-                if idx + 1 < self.grid.screen.cells.len() {
-                    let mut spacer =
-                        TerminalCell::new(' ', self.grid.cursor.pen.fg, self.grid.cursor.pen.bg);
-                    spacer.attr = self.grid.cursor.pen.attr;
-                    spacer.width = 0;
-                    spacer.flags = FLAG_WIDE_SPACER;
-                    self.grid.screen.cells[idx + 1] = spacer;
-                }
-            } else if was_wide && idx + 1 < self.grid.screen.cells.len() {
-                // Was previously a wide character, now replaced by single-width:
-                // Clear the following spacer cell!
-                self.grid.screen.cells[idx + 1] = TerminalCell::default();
             }
             self.viewport.damage.mark_row(self.grid.cursor.pos.row);
         }
