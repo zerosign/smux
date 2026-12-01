@@ -295,8 +295,13 @@ impl PaneGrid {
         if row >= self.screen.height || cols.start >= cols.end {
             return;
         }
+        // Wide-Pair Invariant: erasures never split a pair (docs/60 Phase D).
+        let cols = self.screen.pair_closed_range(row, cols);
         let end = cols.end.min(self.screen.width);
         let start = cols.start.min(end);
+        if start >= end {
+            return;
+        }
         let empty = self.erase_cell();
         self.screen.row_cells_mut(row)[start..end].fill(empty);
         if start == 0 && end == self.screen.width {
@@ -864,7 +869,6 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                 match params.get(0, 0) {
                     0 => {
                         self.grid.erase_row_cols(cur_row, cur_col..w, self.viewport);
-                        self.grid.clear_row_wide(cur_row);
                         for r in (cur_row + 1)..h {
                             self.grid.erase_row_cols(r, 0..w, self.viewport);
                         }
@@ -875,7 +879,6 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                         }
                         self.grid
                             .erase_row_cols(cur_row, 0..(cur_col + 1), self.viewport);
-                        self.grid.clear_row_wide(cur_row);
                     }
                     2 => {
                         let empty = self.grid.erase_cell();
@@ -984,17 +987,11 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             // Erase Character (ECH)
             b'X' => {
                 let n = (params.get(0, 1) as usize).max(1);
-                let row_start = self.grid.row_start(self.grid.cursor.pos.row);
                 let cur = self.grid.cursor.pos.col;
-                let empty = self.grid.erase_cell();
                 let end = (cur + n).min(self.grid.screen.width);
-                for col in cur..end {
-                    let idx = row_start + col;
-                    if idx < self.grid.screen.cells.len() {
-                        self.grid.screen.cells[idx] = empty;
-                    }
-                }
-                self.viewport.damage.mark_row(self.grid.cursor.pos.row);
+                // erase_row_cols performs pair_closed_range expansion (docs/60 Phase D).
+                self.grid
+                    .erase_row_cols(self.grid.cursor.pos.row, cur..end, self.viewport);
             }
             // Cursor Forward Tabulation (CHT)
             b'I' => {
@@ -1048,11 +1045,20 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             // Delete Character (DCH)
             b'P' => {
                 let n = (params.get(0, 1) as usize).max(1);
-                let row_start = self.grid.row_start(self.grid.cursor.pos.row);
-                let cur = self.grid.cursor.pos.col;
+                let row = self.grid.cursor.pos.row;
+                let row_start = self.grid.row_start(row);
+                // Pair-atomic span (docs/60 Phase D): never start inside a pair…
+                let cur = self
+                    .grid
+                    .screen
+                    .snap_col_to_pair_start(row, self.grid.cursor.pos.col);
                 let w = self.grid.screen.width;
                 if cur < w {
-                    let shift = n.min(w - cur);
+                    // …and never end between a primary and its spacer.
+                    let mut shift = n.min(w - cur);
+                    if cur + shift < w && self.grid.screen.is_spacer_at(row, cur + shift) {
+                        shift += 1;
+                    }
                     let src = row_start + cur + shift;
                     let dst = row_start + cur;
                     let count = w - cur - shift;
@@ -1063,14 +1069,19 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                     for c in &mut self.grid.screen.cells[dst + count..row_start + w] {
                         *c = empty;
                     }
-                    self.viewport.damage.mark_row(self.grid.cursor.pos.row);
+                    self.viewport.damage.mark_row(row);
                 }
             }
             // Insert Character (ICH)
             b'@' => {
                 let n = (params.get(0, 1) as usize).max(1);
-                let row_start = self.grid.row_start(self.grid.cursor.pos.row);
-                let cur = self.grid.cursor.pos.col;
+                let row = self.grid.cursor.pos.row;
+                let row_start = self.grid.row_start(row);
+                // Pair-atomic boundary: never start inside a pair (docs/60 Phase D).
+                let cur = self
+                    .grid
+                    .screen
+                    .snap_col_to_pair_start(row, self.grid.cursor.pos.col);
                 let w = self.grid.screen.width;
                 if cur < w {
                     let shift = n.min(w - cur);
@@ -1079,12 +1090,15 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                     let dst = row_start + cur + shift;
                     if count > 0 {
                         self.grid.screen.cells.copy_within(src..src + count, dst);
+                        // A pair pushed off the row edge loses its spacer half: the clipped
+                        // primary is blanked (same rule as resize_matrix, O(1)).
+                        self.grid.screen.truncate_row_edge(row);
                     }
                     let empty = self.grid.erase_cell();
                     for c in &mut self.grid.screen.cells[src..src + shift] {
                         *c = empty;
                     }
-                    self.viewport.damage.mark_row(self.grid.cursor.pos.row);
+                    self.viewport.damage.mark_row(row);
                 }
             }
             // SGR (Select Graphic Rendition) - Colors & Attributes

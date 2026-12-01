@@ -231,31 +231,32 @@ impl ScreenBuffer {
         start..end
     }
 
-    /// Repairs a possibly half-shifted pair at grid column `col` (used after
-    /// ICH/DCH cell shifts, which preserve interior pairs but break boundaries):
-    /// a primary without its spacer regains it (or is blanked at the row edge),
-    /// and an orphaned spacer is blanked.
-    pub(super) fn repair_pair_at(&mut self, row: usize, col: usize) {
-        if col >= self.width {
+    #[inline(always)]
+    pub(super) fn is_spacer_at(&self, row: usize, col: usize) -> bool {
+        col < self.width && (self.cells[self.row_start(row) + col].flags & FLAG_WIDE_SPACER) != 0
+    }
+
+    /// If `col` is a wide spacer, snap left to the owning primary; ICH/DCH
+    /// boundaries start pair-atomically (docs/60: WPI by construction).
+    #[inline(always)]
+    pub(super) fn snap_col_to_pair_start(&self, row: usize, col: usize) -> usize {
+        if col > 0 && self.is_spacer_at(row, col) {
+            col - 1
+        } else {
+            col
+        }
+    }
+
+    /// Blank a wide primary left clipped at the row's last column (no spacer
+    /// space). Same rule as `resize_matrix`'s sliced-edge clip, applied to the
+    /// trailing edge of a rightward cell shift (ICH).
+    #[inline(always)]
+    pub(super) fn truncate_row_edge(&mut self, row: usize) {
+        if self.width == 0 {
             return;
         }
-        let idx = self.row_start(row) + col;
-        let Some(cell) = self.cells.get(idx) else {
-            return;
-        };
-        if cell.width == 2 {
-            if col + 1 >= self.width {
-                self.cells[idx] = TerminalCell::default();
-            } else {
-                let next = self.cells[idx + 1];
-                if next.width != 0 || (next.flags & FLAG_WIDE_SPACER) == 0 {
-                    self.cells[idx + 1] = wide_spacer_for(cell);
-                    self.mark_row_wide(row);
-                }
-            }
-        } else if (cell.flags & FLAG_WIDE_SPACER) != 0
-            && (col == 0 || self.cells[idx - 1].width != 2)
-        {
+        let idx = self.row_start(row) + self.width - 1;
+        if self.cells[idx].width == 2 {
             self.cells[idx] = TerminalCell::default();
         }
     }
