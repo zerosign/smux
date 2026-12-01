@@ -24,8 +24,8 @@ pub use host::HostEvent;
 use host::{HostBridge, OscHandler};
 use modes::{ModeHandler, TerminalModes, mode_bits};
 use screen::{
-    Charset, CharsetState, CursorState, ScreenBuffer, ScreenMode, fast_char_width,
-    map_dec_special_graphics,
+    Charset, CharsetState, CursorState, ScreenBuffer, ScreenMode, VS16, fast_char_width,
+    is_grapheme_extender, map_dec_special_graphics, vs16_promotes,
 };
 use sgr::SgrHandler;
 
@@ -200,6 +200,73 @@ impl PaneGrid {
     #[inline(always)]
     pub fn is_row_wide(&self, row: usize) -> bool {
         self.screen.is_row_wide(row)
+    }
+
+    /// Dynamic emoji-presentation promotion (docs/59 §3.1, docs/60 Phases B/C):
+    /// widen the promotable base cell at `(row, base_col)` into a wide pair, and
+    /// when the cursor sits directly right of it, advance past the spacer so the
+    /// grid column matches the host terminal's emoji-presentation advance.
+    pub(super) fn promote_vs16(&mut self, row: usize, base_col: usize, viewport: &mut Viewport) {
+        if row >= self.screen.height {
+            return;
+        }
+        let idx = self.row_start(row) + base_col;
+        if let Some(base) = self.screen.cells.get(idx).copied() {
+            if vs16_promotes(&base) && self.screen.place_wide_pair(idx, base) {
+                self.screen.mark_row_wide(row);
+                if self.cursor.pos.row == row && self.cursor.pos.col == base_col + 1 {
+                    self.cursor.pos.col = base_col + 2;
+                    viewport.sync_cursor(self.cursor.pos);
+                }
+                viewport.damage.mark_row(row);
+            }
+        }
+    }
+
+    /// Non-2027 positional entry (docs/60 Phase B): VS16 consumes the cell
+    /// directly left of the cursor; column 0 refuses, mirroring tmux `cx == 0`.
+    #[inline(always)]
+    pub(super) fn promote_vs16_at_cursor(&mut self, viewport: &mut Viewport) {
+        if self.cursor.pos.col == 0 {
+            return;
+        }
+        let (row, base_col) = (self.cursor.pos.row, self.cursor.pos.col - 1);
+        self.promote_vs16(row, base_col, viewport);
+    }
+
+    /// Mode-2027 path (docs/60 Phase C): combine a zero-width extender onto the
+    /// anchor cell when the anchor ends exactly at the cursor, and promote the
+    /// anchor on VS16 so the pooled cluster's emitted width matches the host.
+    /// Returns true when the character was consumed.
+    pub(super) fn combine_grapheme(&mut self, c: char, viewport: &mut Viewport) -> bool {
+        if self.screen.height == 0 {
+            return false;
+        }
+        let cur_row = self.cursor.pos.row.min(self.screen.height - 1);
+        let phys_r = self.screen.row_map[cur_row];
+        let Some(anchor) = self.extras.anchor_pos() else {
+            return false;
+        };
+        // Adjacency guard: never combine onto a stale (off-cursor) anchor.
+        let Some(anchor_cell) = self.screen.cell_phys(anchor.row, anchor.col) else {
+            return false;
+        };
+        if anchor.row != phys_r
+            || anchor.col + anchor_cell.width.max(1) as usize != self.cursor.pos.col
+        {
+            return false;
+        }
+        if !self
+            .extras
+            .try_append_grapheme(&mut self.screen.cells, self.screen.width, c)
+        {
+            return false;
+        }
+        if c == VS16 {
+            self.promote_vs16(cur_row, anchor.col, viewport);
+        }
+        viewport.damage.mark_row(cur_row);
+        true
     }
 
     #[inline(always)]
@@ -618,29 +685,19 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
         self.grid.last_graphic_char = Some(c);
 
         let char_w = fast_char_width(c);
-        let is_extender = c == '\u{200D}'
-            || matches!(c, '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}' | '\u{1F3FB}'..='\u{1F3FF}')
-            || char_w == 0;
+        let is_extender = is_grapheme_extender(c) || char_w == 0;
         let pending_zwj =
             self.grid.modes.grapheme_clustering() && self.grid.extras.has_pending_zwj();
         if self.grid.modes.grapheme_clustering() && (is_extender || pending_zwj) {
-            if self.grid.extras.try_append_grapheme(
-                &mut self.grid.screen.cells,
-                self.grid.screen.width,
-                c,
-            ) {
-                self.viewport.damage.mark_row(
-                    self.grid
-                        .cursor
-                        .pos
-                        .row
-                        .min(self.grid.screen.height.saturating_sub(1)),
-                );
+            if self.grid.combine_grapheme(c, self.viewport) {
                 return;
             }
             if char_w == 0 {
                 return;
             }
+        } else if c == VS16 {
+            self.grid.promote_vs16_at_cursor(self.viewport);
+            return;
         } else if char_w == 0 {
             return;
         }

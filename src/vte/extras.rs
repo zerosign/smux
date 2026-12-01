@@ -1,12 +1,15 @@
 use std::collections::HashMap;
 
+use crate::bsp::GridPos;
 use crate::cell::{FLAG_GRAPHEME, FLAG_HYPERLINK, FLAG_UL_COLOR, TerminalCell};
 
 /// Lazy state for `Mode 2027` grapheme clustering (only allocated when Mode 2027 is active).
 #[derive(Default)]
 struct GraphemeState {
     pool: Vec<String>,
-    last_cell_pos: Option<(usize, usize)>,
+    /// Anchor of the last written cluster cell. `row` is a PHYSICAL row
+    /// (`row_map`-resolved), because anchors must survive scroll rotation.
+    last_cell_pos: Option<GridPos>,
     pending_zwj: bool,
 }
 
@@ -71,8 +74,15 @@ impl CellExtras {
     #[inline(always)]
     pub(super) fn note_grapheme_anchor(&mut self, phys_r: usize, col: usize) {
         let g = self.graphemes.get_or_insert_with(Default::default);
-        g.last_cell_pos = Some((phys_r, col));
+        g.last_cell_pos = Some(GridPos::new(col, phys_r));
         g.pending_zwj = false;
+    }
+
+    /// Physical-row anchor of the clusterable cell, if any (owned state lookup;
+    /// adjacency interpretation against the live cursor is `PaneGrid`'s job).
+    #[inline(always)]
+    pub(super) fn anchor_pos(&self) -> Option<GridPos> {
+        self.graphemes.as_ref().and_then(|g| g.last_cell_pos)
     }
 
     #[inline(always)]
@@ -93,10 +103,10 @@ impl CellExtras {
         width: usize,
         c: char,
     ) -> bool {
-        let Some((phys_r, col)) = self.graphemes.as_ref().and_then(|g| g.last_cell_pos) else {
+        let Some(anchor) = self.graphemes.as_ref().and_then(|g| g.last_cell_pos) else {
             return false;
         };
-        let idx = phys_r * width + col;
+        let idx = anchor.row * width + anchor.col;
         let Some(existing) = cells.get_mut(idx) else {
             return false;
         };

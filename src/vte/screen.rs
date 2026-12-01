@@ -1,8 +1,33 @@
 use crate::bsp::{GridPos, GridSize};
-use crate::cell::{FLAG_WIDE_SPACER, TerminalCell};
+use crate::cell::{FLAG_GRAPHEME, FLAG_WIDE_SPACER, TerminalCell};
 use crate::cursor::CursorStyle;
 use crate::pen::Pen;
 use crate::ring::Buffer;
+
+/// Variation Selector 16: requests emoji presentation (docs/59 §2.1).
+pub const VS16: char = '\u{FE0F}';
+
+/// Characters that carry no advance of their own but modify the preceding
+/// grapheme (VS, ZWJ, emoji skin-tone modifiers). Sibling policy of
+/// `fast_char_width`; callers combine this with `char_w == 0`.
+#[inline(always)]
+pub fn is_grapheme_extender(c: char) -> bool {
+    c == '\u{200D}'
+        || matches!(
+            c,
+            '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}' | '\u{1F3FB}'..='\u{1F3FF}'
+        )
+}
+
+/// Single seam for the VS16 promotion rule (docs/60 §C2, matching `tmux`
+/// `variation-selector-always-wide`): a width-1 graphic cell (or an existing
+/// grapheme-cluster pool cell) absorbs VS16 and becomes a wide pair.
+#[inline(always)]
+pub fn vs16_promotes(base: &TerminalCell) -> bool {
+    base.width == 1
+        && (base.flags & FLAG_WIDE_SPACER) == 0
+        && (base.codepoint > 32 || (base.flags & FLAG_GRAPHEME) != 0)
+}
 
 /// Builds the right-half continuation cell of a 2-column wide pair, inheriting
 /// the primary's colors and attributes so the host renders a seamless glyph.
@@ -234,6 +259,13 @@ impl ScreenBuffer {
     #[inline(always)]
     pub(super) fn is_spacer_at(&self, row: usize, col: usize) -> bool {
         col < self.width && (self.cells[self.row_start(row) + col].flags & FLAG_WIDE_SPACER) != 0
+    }
+
+    /// Cell by PHYSICAL row (bypasses `row_map`); anchors that survive scroll
+    /// rotation (grapheme pool) address cells this way.
+    #[inline(always)]
+    pub(super) fn cell_phys(&self, phys_r: usize, col: usize) -> Option<TerminalCell> {
+        self.cells.get(phys_r * self.width + col).copied()
     }
 
     /// If `col` is a wide spacer, snap left to the owning primary; ICH/DCH

@@ -1007,3 +1007,225 @@ fn test_alt_screen_shrink_preserves_saved_primary_scrollback_and_clips_wide_edge
     assert_eq!(grid.cell(2, 4).codepoint, 0);
     assert_eq!(grid.cell(2, 4).width, 0);
 }
+
+/// Shared feed harness for the docs/60 VS16 / wide-pair invariant tests.
+fn feed_streams(cols: usize, rows: usize, streams: &[&str]) -> (PaneGrid, Buffer, Viewport) {
+    let mut grid = PaneGrid::new(GridSize::new(cols, rows), -1);
+    let mut scrollback = Buffer::new(100, cols).unwrap();
+    let mut viewport = Viewport::new(0, 0, cols as u16, rows as u16);
+    let mut status = PaneRecordStore::new();
+    let mut parser = SmuxParser::new();
+    {
+        let mut dispatcher = VteDispatcher {
+            grid: &mut grid,
+            scrollback: &mut scrollback,
+            viewport: &mut viewport,
+            status_store: &mut status,
+        };
+        for stream in streams {
+            parser.advance(&mut dispatcher, stream.as_bytes());
+        }
+    }
+    (grid, scrollback, viewport)
+}
+
+#[test]
+fn test_vs16_promotion_basic() {
+    let (grid, _, viewport) = feed_streams(20, 5, &["a\u{26A0}\u{FE0F}b"]);
+    assert_eq!(grid.cell(0, 0).codepoint, 'a' as u32);
+    assert_eq!(grid.cell(0, 1).codepoint, 0x26A0);
+    assert_eq!(grid.cell(0, 1).width, 2, "VS16 must promote base to wide");
+    assert_eq!(grid.cell(0, 2).flags, crate::cell::FLAG_WIDE_SPACER);
+    assert_eq!(grid.cell(0, 2).width, 0);
+    assert_eq!(grid.cell(0, 3).codepoint, 'b' as u32);
+    assert_eq!(grid.cursor_pos().col, 4);
+    assert!(grid.is_row_wide(0));
+    assert_eq!(viewport.cursor_col, 4);
+}
+
+#[test]
+fn test_vs16_text_alignment() {
+    // docs/59 §1.1 regression: text following ⚠️ must not phase-shift.
+    let (grid, _, _) = feed_streams(40, 5, &["print(\" \u{26A0}\u{FE0F} Google Sheets\")"]);
+    assert_eq!(grid.cell(0, 8).codepoint, 0x26A0);
+    assert_eq!(grid.cell(0, 8).width, 2);
+    assert_eq!(grid.cell(0, 11).codepoint, 'G' as u32);
+    assert_eq!(grid.cell(0, 18).codepoint, 'S' as u32);
+    assert_eq!(grid.cell(0, 25).codepoint, ')' as u32);
+    assert_eq!(grid.cursor_pos().col, 26);
+}
+
+#[test]
+fn test_vs16_row_edge_no_promotion() {
+    // Base committed at the last column: host cannot widen retroactively.
+    let (grid, _, _) = feed_streams(3, 5, &["ab\u{26A0}\u{FE0F}"]);
+    assert_eq!(grid.cell(0, 2).codepoint, 0x26A0);
+    assert_eq!(
+        grid.cell(0, 2).width,
+        1,
+        "no room for spacer: promotion skipped"
+    );
+    assert_eq!(grid.cursor_pos().col, 3);
+}
+
+#[test]
+fn test_vs16_after_wide_noop() {
+    // VS16 after an already-wide (Emoji_Presentation) base: no double promotion.
+    let (grid, _, _) = feed_streams(20, 5, &["\u{2705}\u{FE0F}"]);
+    assert_eq!(grid.cell(0, 0).width, 2);
+    assert_eq!(grid.cell(0, 1).flags, crate::cell::FLAG_WIDE_SPACER);
+    assert_eq!(grid.cell(0, 2).codepoint, 0);
+    assert_eq!(
+        grid.cursor_pos().col,
+        2,
+        "VS16 on spacer must not advance cursor again"
+    );
+}
+
+#[test]
+fn test_vs16_keycap_promotion() {
+    // "#️⃣": FE0F promotes '#', U+20E3 (zero-width) is then ignored.
+    let (grid, _, _) = feed_streams(20, 5, &["#\u{FE0F}\u{20E3}x"]);
+    assert_eq!(grid.cell(0, 0).width, 2);
+    assert_eq!(grid.cell(0, 1).flags, crate::cell::FLAG_WIDE_SPACER);
+    assert_eq!(grid.cell(0, 2).codepoint, 'x' as u32);
+    assert_eq!(grid.cursor_pos().col, 3);
+}
+
+#[test]
+fn test_vs16_rep_after_promotion_noop() {
+    let (grid, _, _) = feed_streams(20, 5, &["\u{26A0}\u{FE0F}\x1b[2b"]);
+    assert_eq!(grid.cell(0, 0).width, 2);
+    assert_eq!(
+        grid.cell(0, 2).codepoint,
+        0,
+        "REP of VS16 must not double-promote"
+    );
+    assert_eq!(grid.cursor_pos().col, 2);
+}
+
+#[test]
+fn test_vs16_mode2027_anchor_promotion() {
+    let (grid, _, _) = feed_streams(20, 5, &["\x1b[?2027h\u{26A0}\u{FE0F}x"]);
+    let anchor = grid.cell(0, 0);
+    assert_eq!(
+        anchor.flags & crate::cell::FLAG_GRAPHEME,
+        crate::cell::FLAG_GRAPHEME
+    );
+    assert_eq!(
+        anchor.width, 2,
+        "pool anchor must widen to match emitted cluster"
+    );
+    assert_eq!(
+        grid.grapheme_pool()[anchor.codepoint as usize],
+        "\u{26A0}\u{FE0F}"
+    );
+    assert_eq!(grid.cell(0, 1).flags, crate::cell::FLAG_WIDE_SPACER);
+    assert_eq!(grid.cell(0, 2).codepoint, 'x' as u32);
+    assert_eq!(grid.cursor_pos().col, 3);
+}
+
+#[test]
+fn test_vs16_mode2027_stale_anchor_guard() {
+    // CUP between base and VS16: append must NOT write the off-cursor anchor.
+    let (grid, _, _) = feed_streams(20, 5, &["\x1b[?2027h\u{26A0}\x1b[1;10H\u{FE0F}"]);
+    assert_eq!(grid.cell(0, 0).width, 1, "stale anchor stays untouched");
+    assert_eq!(grid.cell(0, 0).flags & crate::cell::FLAG_GRAPHEME, 0);
+    assert_eq!(grid.cell(0, 9).codepoint, 0);
+    assert_eq!(grid.cursor_pos().col, 9);
+}
+
+#[test]
+fn test_el0_wide_pair_repair() {
+    // EL 0 starting on a spacer erases the WHOLE pair, never half of it.
+    let (grid, _, _) = feed_streams(10, 5, &["ab\u{6F22}\x1b[1;4H\x1b[K"]);
+    assert_eq!(grid.cell(0, 1).codepoint, 'b' as u32);
+    assert_eq!(
+        grid.cell(0, 2).codepoint,
+        0,
+        "wide primary must be erased with its spacer"
+    );
+    assert_eq!(grid.cell(0, 2).width, 0);
+    assert_eq!(grid.cell(0, 3).codepoint, 0);
+}
+
+#[test]
+fn test_ed0_preserves_wide_row_mask() {
+    // Partial ED 0 keeps the wide-row mask truthful: surviving pairs left of
+    // the cursor must still force the ASCII bulk-fill's safety scan.
+    let mut grid = PaneGrid::new(GridSize::new(6, 5), -1);
+    let mut scrollback = Buffer::new(100, 6).unwrap();
+    let mut viewport = Viewport::new(0, 0, 6, 5);
+    let mut status = PaneRecordStore::new();
+    let mut parser = SmuxParser::new();
+    {
+        let mut dispatcher = VteDispatcher {
+            grid: &mut grid,
+            scrollback: &mut scrollback,
+            viewport: &mut viewport,
+            status_store: &mut status,
+        };
+        parser.advance(&mut dispatcher, "\u{6F22}x\x1b[1;4H\x1b[J".as_bytes());
+        assert!(
+            dispatcher.grid.is_row_wide(0),
+            "mask must survive partial erase"
+        );
+        assert_eq!(dispatcher.grid.cell(0, 0).width, 2);
+        assert_eq!(
+            dispatcher.grid.cell(0, 1).flags,
+            crate::cell::FLAG_WIDE_SPACER
+        );
+        assert_eq!(dispatcher.grid.cell(0, 2).codepoint, 'x' as u32);
+        // Bulk ASCII after the erased zone: fast fill must not clobber cols 0..2.
+        parser.advance(&mut dispatcher, b"abcd");
+        assert_eq!(
+            dispatcher.grid.cell(0, 0).width,
+            2,
+            "pair survived bulk ASCII fill"
+        );
+        assert_eq!(
+            dispatcher.grid.cell(0, 1).flags,
+            crate::cell::FLAG_WIDE_SPACER
+        );
+    }
+}
+
+#[test]
+fn test_ech_pair_repair() {
+    // ECH starting on a spacer erases the owning pair too.
+    let (grid, _, _) = feed_streams(10, 5, &["ab\u{6F22}x\x1b[1;4H\x1b[2X"]);
+    assert_eq!(grid.cell(0, 1).codepoint, 'b' as u32);
+    assert_eq!(
+        grid.cell(0, 2).codepoint,
+        0,
+        "primary erased via pair closure"
+    );
+    assert_eq!(grid.cell(0, 4).codepoint, 0, "x inside the ECH span erased");
+}
+
+#[test]
+fn test_dch_pair_atomic() {
+    // DCH from a spacer deletes the whole pair; the tail shifts intact.
+    let (grid, _, _) = feed_streams(10, 5, &["ab\u{6F22}c\x1b[1;4H\x1b[P"]);
+    assert_eq!(grid.cell(0, 0).codepoint, 'a' as u32);
+    assert_eq!(grid.cell(0, 1).codepoint, 'b' as u32);
+    assert_eq!(grid.cell(0, 2).codepoint, 'c' as u32);
+    assert_eq!(grid.cell(0, 3).codepoint, 0);
+    assert_eq!(grid.cell(0, 2).flags & crate::cell::FLAG_WIDE_SPACER, 0);
+}
+
+#[test]
+fn test_ich_edge_truncation() {
+    // ICH pushing a pair off the row edge blanks the clipped primary (O(1),
+    // same rule as resize_matrix); no orphan primary survives at the edge.
+    let (grid, _, _) = feed_streams(6, 5, &["ab\u{6F22}\x1b[1;3H\x1b[3@"]);
+    assert_eq!(grid.cell(0, 0).codepoint, 'a' as u32);
+    assert_eq!(grid.cell(0, 1).codepoint, 'b' as u32);
+    for col in 2..6 {
+        assert_ne!(
+            grid.cell(0, col).width,
+            2,
+            "no clipped primary may survive at col {col}"
+        );
+    }
+}
