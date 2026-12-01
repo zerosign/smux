@@ -78,6 +78,13 @@ impl HostBridge {
     pub fn cwd(&self) -> Option<&PathBuf> {
         self.cwd.as_ref()
     }
+
+    /// OSC 0/2 pane title (already tracked); used by Session for attention
+    /// attribution since the host cannot know which pane spoke (docs/62).
+    #[inline(always)]
+    pub fn title(&self) -> &str {
+        &self.title
+    }
     #[inline(always)]
     pub fn osc9_progress(&self) -> Option<(u8, u8)> {
         self.osc9_progress

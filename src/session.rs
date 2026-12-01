@@ -349,6 +349,10 @@ pub struct Session {
     /// Dirty latch for the tab bar so unchanged frames skip `layout_tabs` & row redraws.
     pub tab_bar_dirty: bool,
     tab_bar_had_overlay: bool,
+    /// (tab_idx, pane_id) visible at the end of the previous rendered frame;
+    /// lets the attention drain distinguish "bell while watched" from
+    /// "bell arrived before focus arrived" (docs/62 §2.1).
+    prev_active_key: Option<(usize, u32)>,
     /// Timestamp of the last stdin input, used for hybrid idle `epoll_wait` timeout.
     pub last_input_at: Option<std::time::Instant>,
     pub cell_px: CellPx,
@@ -412,6 +416,7 @@ impl Session {
             pty_yielded: false,
             tab_bar_dirty: true,
             tab_bar_had_overlay: false,
+            prev_active_key: None,
             last_input_at: None,
             cell_px: CellPx::DEFAULT,
         }
@@ -1751,6 +1756,35 @@ impl Session {
         }
     }
 
+    /// Pane attribution for host-side attention events: "tab N · <title|proc>".
+    /// Titles come from the pane's own OSC 0/2 (HostBridge), falling back to
+    /// the child process name, mirroring the choose-tree naming source.
+    fn attention_label(tab_id: u32, pane: &Pane) -> String {
+        let raw = pane.grid.host().title();
+        let base = if raw.is_empty() {
+            get_pane_process_name(&pane.pty_master).unwrap_or_else(|| "pane".to_string())
+        } else {
+            raw.to_string()
+        };
+        format!("tab {} · {}", tab_id, base)
+    }
+
+    /// OSC 777 emission with control/terminator sanitization so application
+    /// text can never break out of the notification sequence on the host.
+    fn attention_seq(label: &str, title: &str, msg: &str) -> String {
+        let final_title = if title.is_empty() {
+            label.to_string()
+        } else {
+            format!("{} — {}", label, title)
+        };
+        let safe_title: String = final_title
+            .chars()
+            .filter(|c| !c.is_control() && *c != ';')
+            .collect();
+        let safe_msg: String = msg.chars().filter(|c| !c.is_control()).collect();
+        format!("\x1b]777;notify;{};{}\x07", safe_title, safe_msg)
+    }
+
     pub fn render_frame(&mut self) -> io::Result<()> {
         if !self.needs_render {
             return Ok(());
@@ -2031,32 +2065,87 @@ impl Session {
 
         scope.finish(cursor_pos, cursor_style);
 
-        // Forward non-Sixel host OSC notifications, progress, and Kitty Graphics APCs
-        let active_tab = &mut self.tabs[self.active_tab_idx];
-        if let Some(pane) = active_tab.panes.get_mut(&active_tab.active_pane_id) {
-            if let Some((state, progress)) = pane.grid.host().osc9_progress() {
-                let seq = format!("\x1b]9;4;{};{}\x07", state, progress);
-                self.frame_buffer.write_str(&seq);
+        // ── Attention drain (docs/62 §2.1) ────────────────────────────────────
+        // Notifications: re-emitted from ANY pane, enriched with the pane
+        // attribution the host cannot know. Presentational events (APC/pointer):
+        // visible pane only — stale events from hidden panes are dropped, which
+        // also ends the unbounded-queue behavior. Bells: visible pane forwards
+        // raw BEL (foot's own urgent/beep policy applies); a pane that just
+        // became visible consumes its latch silently (arrival == acknowledgment);
+        // hidden panes keep latches as the badge source.
+        let active_visible = (
+            self.active_tab_idx,
+            self.tabs[self.active_tab_idx].active_pane_id,
+        );
+        // On the very first rendered frame there is no previous focus: the
+        // pane has been watched since spawn, so its bells forward normally.
+        let was_same_active = match self.prev_active_key {
+            None => true,
+            Some(key) => key == active_visible,
+        };
+
+        let active_label = self.tabs[self.active_tab_idx]
+            .panes
+            .get(&active_visible.1)
+            .map(|pane| Session::attention_label(self.tabs[self.active_tab_idx].id, pane));
+
+        if let Some((state, progress)) = self.tabs[self.active_tab_idx]
+            .panes
+            .get(&active_visible.1)
+            .and_then(|pane| pane.grid.host().osc9_progress())
+        {
+            let seq = format!("\x1b]9;4;{};{}\x07", state, progress);
+            self.frame_buffer.write_str(&seq);
+        }
+
+        for event in pending_host_events {
+            match event {
+                HostEvent::Notification { title, msg } => {
+                    if let Some(label) = active_label.as_deref() {
+                        let seq = Session::attention_seq(label, &title, &msg);
+                        self.frame_buffer.write_str(&seq);
+                    }
+                }
+                HostEvent::ApcForward(apc) => {
+                    self.frame_buffer.extend_from_slice(b"\x1b_");
+                    self.frame_buffer.extend_from_slice(&apc);
+                    self.frame_buffer.extend_from_slice(b"\x1b\\");
+                }
+                HostEvent::PointerShape(shape) => {
+                    let seq = format!("\x1b]22;{}\x1b\\", shape);
+                    self.frame_buffer.write_str(&seq);
+                }
+                HostEvent::Sixel { .. } => {}
             }
-            for event in pending_host_events {
-                match event {
-                    HostEvent::Notification { title, msg } => {
-                        let seq = format!("\x1b]777;notify;{};{}\x07", title, msg);
-                        self.frame_buffer.write_str(&seq);
+        }
+
+        for (tab_idx, tab) in self.tabs.iter_mut().enumerate() {
+            let tab_id = tab.id;
+            for (pane_id, pane) in tab.panes.iter_mut() {
+                if (tab_idx, *pane_id) == active_visible {
+                    if pane.grid.host().bell_latched() {
+                        if was_same_active {
+                            self.frame_buffer.write_str("\x07");
+                        }
+                        pane.grid.host_mut().take_bell_latch();
                     }
-                    HostEvent::ApcForward(apc) => {
-                        self.frame_buffer.extend_from_slice(b"\x1b_");
-                        self.frame_buffer.extend_from_slice(&apc);
-                        self.frame_buffer.extend_from_slice(b"\x1b\\");
+                    continue;
+                }
+                // Hidden pane: attributed notifications out, stale presentation
+                // dropped, bell latches kept for the tab badge (docs/62 §2.2).
+                let label = Session::attention_label(tab_id, pane);
+                let mut seqs = Vec::new();
+                for event in pane.grid.host_mut().drain_events() {
+                    if let HostEvent::Notification { title, msg } = event {
+                        seqs.push(Session::attention_seq(&label, &title, &msg));
                     }
-                    HostEvent::PointerShape(shape) => {
-                        let seq = format!("\x1b]22;{}\x1b\\", shape);
-                        self.frame_buffer.write_str(&seq);
-                    }
-                    HostEvent::Sixel { .. } => {}
+                }
+                for seq in seqs {
+                    self.frame_buffer.write_str(&seq);
                 }
             }
         }
+        self.prev_active_key = Some(active_visible);
 
         let _ = self.host_stdout.flush(&self.frame_buffer)?;
 
@@ -4634,5 +4723,118 @@ mod tests {
             .filter_map(|c| char::from_u32(c.codepoint))
             .collect();
         assert_eq!(last_live, "line-19");
+    }
+}
+
+#[cfg(test)]
+mod attention_tests {
+    use super::*;
+    use calloop::EventLoop;
+    use crate::parser::SmuxParser;
+    use crate::vte::VteDispatcher;
+
+    fn feed(pane_id: u32, session: &mut Session, bytes: &[u8]) {
+        let mut parser = SmuxParser::new();
+        let tab = &mut session.tabs[0];
+        let pane = tab.panes.get_mut(&pane_id).unwrap();
+        let mut dispatcher = VteDispatcher {
+            grid: &mut pane.grid,
+            scrollback: &mut pane.buffer,
+            viewport: &mut pane.viewport,
+            status_store: &mut pane.program_status,
+        };
+        parser.advance(&mut dispatcher, bytes);
+    }
+
+    fn render_and_drain(session: &mut Session, stdout_r: &OwnedFd) -> Vec<u8> {
+        session.needs_render = true;
+        session.render_frame().unwrap();
+        let mut out = Vec::new();
+        let mut buf = [0u8; 65536];
+        loop {
+            match rustix::io::read(stdout_r, &mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn attention_drain_attributes_background_and_routes_bells_by_focus() {
+        let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
+        let (stdout_r, stdout_w) =
+            rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+        let mut session = Session::new(event_loop.handle(), stdout_w, 80, 24, String::new());
+        let (r1, _w1) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+        let (r2, _w2) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+        let p1 = session
+            .add_pane(201, r1, Viewport::new(0, 1, 80, 23))
+            .unwrap();
+        let p2 = session
+            .add_pane(202, r2, Viewport::new(0, 1, 80, 23))
+            .unwrap();
+        assert_eq!(session.tabs[0].active_pane_id, p2, "p1 is background");
+        let tab_no = session.tabs[0].id;
+
+        // 1. Background notification: emitted THIS frame, pane-attributed.
+        feed(p1, &mut session, b"\x1b]9;opencode needs input\x07");
+        let out = render_and_drain(&mut session, &stdout_r);
+        let expected_prefix = format!("]777;notify;tab {} ", tab_no);
+        assert!(
+            String::from_utf8_lossy(&out).contains(&expected_prefix),
+            "background OSC 9 must be re-emitted with pane attribution, got {:?}",
+            String::from_utf8_lossy(&out)
+        );
+        assert!(String::from_utf8_lossy(&out).contains("opencode needs input"));
+        assert!(
+            session.tabs[0].panes[&p1]
+                .grid
+                .host()
+                .pending_events()
+                .is_empty(),
+            "hidden-pane queues must drain (no stale burst on focus)"
+        );
+
+        // 2. Background bell: latched only, never forwarded to the host.
+        feed(p1, &mut session, b"\x07");
+        let out = render_and_drain(&mut session, &stdout_r);
+        assert!(
+            session.tabs[0].panes[&p1]
+                .grid
+                .host()
+                .bell_latched(),
+            "background bell must survive as badge source"
+        );
+        assert!(
+            !out.contains(&0x07),
+            "background bell must not reach the host BEL"
+        );
+
+        // 3. Focus arrives: latch consumed silently, no BEL replay.
+        session.tabs[0].active_pane_id = p1;
+        let out = render_and_drain(&mut session, &stdout_r);
+        assert!(
+            !session.tabs[0].panes[&p1]
+                .grid
+                .host()
+                .bell_latched(),
+            "visiting the pane acknowledges its bell"
+        );
+        assert!(!out.contains(&0x07), "no retrospective BEL replay");
+
+        // 4. Bell while watched: forwarded raw (foot policy applies).
+        feed(p1, &mut session, b"\x07");
+        let out = render_and_drain(&mut session, &stdout_r);
+        assert!(
+            out.contains(&0x07),
+            "active-pane bell must forward raw BEL to the host"
+        );
+        assert!(
+            !session.tabs[0].panes[&p1]
+                .grid
+                .host()
+                .bell_latched()
+        );
     }
 }
