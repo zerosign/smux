@@ -176,3 +176,19 @@ build vs merged master, 2 paired rounds: **12/12 PASS**, max regression +2.1%
 (dense_cells, noise), improvements on `unicode` (-5.4%) and `light_cells`
 (-7.4%). The per-frame attention pass (all-pane drain + tab_attention fold)
 is measurement-free at this scale, as designed.
+
+## 8. Post-Merge Audit Finding (same day) — Background Wake Bug, Fixed
+
+`handle_pty_read` set `needs_render` only when the reading pane lived in the
+**active tab** (grid-correct, attention-wrong): notifications/bells from
+background tabs never woke the drain until a tab switch — the exact late-burst
+this feature exists to eliminate — and **stashed panes** (docs/54, the prime
+background notifiers) never woke it at all and were not iterated by the drain.
+The pre-merge E2E missed it: both its panes shared the active tab.
+
+Fix: any pane read (tabs or stash) wakes the render; the attention pass now
+also drains stashed panes (notifications attributed `stashed #N · …`,
+presentation/bell state consumed instead of queueing). Cost is bounded by
+existing machinery: unchanged rows SIMD-skip, kinetic governor caps 125 Hz,
+no-op frames emit no 2026 framing. Regression test drives `handle_pty_read`
+itself for both cases. Combined suite: 134/134.

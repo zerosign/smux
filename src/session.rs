@@ -1265,7 +1265,7 @@ impl Session {
         let mut closed = false;
         let mut found_in_tab = false;
 
-        for (tab_idx, tab) in self.tabs.iter_mut().enumerate() {
+        for tab in self.tabs.iter_mut() {
             if let Some(pane) = tab.panes.get_mut(&pane_id) {
                 found_in_tab = true;
                 let (any_read, pane_closed, yielded) = drain_pty_into_pane(
@@ -1279,7 +1279,12 @@ impl Session {
                 if yielded {
                     self.pty_yielded = true;
                 }
-                if any_read && tab_idx == self.active_tab_idx {
+                // Attention egress rides render frames, so ANY pane read must
+                // wake the render — background-tab notifications/bells would
+                // otherwise sit queued until a tab switch (docs/62 §7).
+                // Cost is bounded: unchanged rows SIMD-skip, the kinetic
+                // governor caps render rate, no-op frames emit nothing.
+                if any_read {
                     self.needs_render = true;
                 }
                 break;
@@ -1289,7 +1294,7 @@ impl Session {
         // If not found in active tabs, check if it's a stashed background pane!
         if !found_in_tab {
             if let Some(stashed) = self.stashed_panes.get_mut(&pane_id) {
-                let (_any_read, pane_closed, yielded) = drain_pty_into_pane(
+                let (any_read, pane_closed, yielded) = drain_pty_into_pane(
                     &mut stashed.pane,
                     &mut self.pty_read_buf,
                     &mut self.bytes_ingested,
@@ -1299,6 +1304,11 @@ impl Session {
                 closed = pane_closed;
                 if yielded {
                     self.pty_yielded = true;
+                }
+                // Stashed panes are the prime background-notifier (docs/54):
+                // their reads must wake the attention drain too (docs/62 §7).
+                if any_read {
+                    self.needs_render = true;
                 }
                 if closed {
                     log::debug!("PTY closed for stashed pane_id {}", pane_id);
@@ -2210,6 +2220,28 @@ impl Session {
                     }
                 }
             }
+        }
+        // Stashed panes (docs/54 background pool): no tab badge surface exists,
+        // so notifications emit attributed and presentation/bell state is
+        // consumed silently instead of queueing forever.
+        for (&s_id, stashed) in self.stashed_panes.iter_mut() {
+            let base = {
+                let raw = stashed.pane.grid.host().title();
+                if raw.is_empty() {
+                    get_pane_process_name(&stashed.pane.pty_master)
+                        .unwrap_or_else(|| "pane".to_string())
+                } else {
+                    raw.to_string()
+                }
+            };
+            let label = format!("stashed #{} · {}", s_id, base);
+            for event in stashed.pane.grid.host_mut().drain_events() {
+                if let HostEvent::Notification { title, msg } = event {
+                    let seq = Session::attention_seq(&label, &title, &msg);
+                    self.frame_buffer.write_str(&seq);
+                }
+            }
+            stashed.pane.grid.host_mut().take_bell_latch();
         }
         self.prev_active_key = Some(active_visible);
 
@@ -4935,5 +4967,63 @@ mod attention_tests {
             !String::from_utf8_lossy(&out).contains('⚠'),
             "badge must vanish once the pane is watched"
         );
+    }
+    #[test]
+    fn background_tab_and_stashed_reads_wake_attention_drain() {
+        // Regression (docs/62 §7): the drain lives in render_frame; reads that
+        // only touch non-visible panes must still schedule it.
+        let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
+        let (stdout_r, stdout_w) =
+            rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+        let mut session = Session::new(event_loop.handle(), stdout_w, 80, 24, String::new());
+
+        let (r1, w1) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+        let p1 = session
+            .add_pane(301, r1, Viewport::new(0, 1, 80, 23))
+            .unwrap();
+
+        // Second tab WITHOUT create_new_tab (it spawns a real shell).
+        session.tabs.push(Tab::new(2, "#2".to_string()));
+        session.switch_to_tab(1);
+        let (r2, w2) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+        let p2 = session
+            .add_pane(302, r2, Viewport::new(0, 1, 80, 23))
+            .unwrap();
+        session.switch_to_tab(0);
+
+        // A. Notification from a pane in a BACKGROUND TAB.
+        rustix::io::write(&w2, b"\x1b]9;opencode (tab 2) needs input\x07").unwrap();
+        session.needs_render = false;
+        session.handle_pty_read(p2);
+        assert!(
+            session.needs_render,
+            "background-tab pty read must wake the attention drain"
+        );
+        let out = render_and_drain(&mut session, &stdout_r);
+        let text = String::from_utf8_lossy(&out);
+        assert!(
+            text.contains("]777;notify;tab 2") && text.contains("needs input"),
+            "background-tab notification must be emitted while AWAY, got {:?}",
+            text
+        );
+
+        // B. Notification from a STASHED pane (docs/54 pool).
+        session.stash_active_pane().unwrap(); // parks p1 (tab 0)
+        rustix::io::write(&w1, b"\x1b]9;stashed build finished\x07").unwrap();
+        session.needs_render = false;
+        session.handle_pty_read(p1);
+        assert!(
+            session.needs_render,
+            "stashed-pane pty read must wake the attention drain"
+        );
+        let out = render_and_drain(&mut session, &stdout_r);
+        let text = String::from_utf8_lossy(&out);
+        assert!(
+            text.contains("stashed #") && text.contains("stashed build finished"),
+            "stashed-pane notification must surface with attribution, got {:?}",
+            text
+        );
+        // p1 is no longer in tab 0's map after stashing; silence unused warning paths.
+        let _ = p1;
     }
 }
