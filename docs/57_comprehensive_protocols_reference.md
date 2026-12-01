@@ -71,7 +71,7 @@ Errors return `{"status":"error","message":"<reason>"}`.
 Implemented in `src/parser/` and `src/vte.rs`.
 
 ### 2.1 C0 Control Bytes & ESC Sequences
-- **C0 Controls**: `\n` (`LF`), `\r` (`CR`), `\x08` (`BS`), `\t` (`HT`), `\x0e` (`SO` / G1 charset), `\x0f` (`SI` / G0 charset), `\x07` (`BEL`, ignored/no-op).
+- **C0 Controls**: `\n` (`LF`), `\r` (`CR`), `\x08` (`BS`), `\t` (`HT`), `\x0e` (`SO` / G1 charset), `\x0f` (`SI` / G0 charset), `\x07` (`BEL` — **attention latch**: the emitting pane latches `HostBridge.bell_latched`; the Session attention drain forwards raw BEL when already watched, consumes silently on focus arrival, and badges background panes (docs/62)).
 - **ESC Sequences (`esc_dispatch`)**:
   - `ESC ( 0` / `ESC ( B` — Designate G0 charset (`DecSpecialGraphics` vs `Ascii`)
   - `ESC ) 0` / `ESC ) B` — Designate G1 charset (`DecSpecialGraphics` vs `Ascii`)
@@ -97,6 +97,7 @@ Implemented in `src/parser/` and `src/vte.rs`.
   - **DECSCUSR (`CSI Ps SP q`)**: Sets cursor shape and blink for `1..=6` (blinking/steady block, underline, bar).
   - **DECSTR (`CSI ! p`)**: Soft terminal reset (preserves cursor position per VT510).
   - **Kitty Keyboard Query (`CSI ? u` with 0 params)**: Replies `\x1b[?0u` (base mode; `=`, `>`, `<` flag mutations are accepted cleanly).
+- **XTWINOPS (`CSI Ps t`)**: `18t` (grid cells), `14t` (grid pixels), `16t` (cell pixels) are answered from pane geometry. **`1t` (de-iconify) and `5t` (raise) are intentionally dropped**: on Wayland (`foot` + compositor) the protocol forbids client-side raise/focus-steal, so forwarding would be dead weight by policy, not omission (docs/62 §2.4).
 
 ### 2.3 DEC Private Modes, DECRQM, and XTSAVE/XTRESTORE
 - **Tracked Modes (`CSI ? Ps h` / `CSI ? Ps l`)**:
@@ -120,9 +121,13 @@ Implemented in `src/parser/` and `src/vte.rs`.
 ### 2.4 OSC Sequences (`\x1b] <num> ; <payload> (\x07 | \x1b\\)`)
 - **OSC 0 / OSC 2**: Updates per-pane `grid.title`.
 - **OSC 7 (`file://<host><path>`)**: Parses percent-encoded path into `grid.cwd` (used as priority 1 in `active_pane_cwd()` for new splits/tabs).
+- **OSC 9 (dual-purpose)**: `9;4;<state>[;<progress>]` → ConEmu/Windows-Terminal progress state (`HostBridge.osc9_progress`, mirrored to host while the pane is active). `9;<text>` → iTerm2/Ghostty desktop notification → normalized to `HostEvent::Notification` (docs/62). Other numeric-prefixed forms (`9;<n>;…`, ConEmu taskbar family) are ignored, mirroring foot's own disambiguation.
 - **OSC 10 (`?`) / OSC 11 (`?`)**: Replies with foreground (`rgb:ffff/ffff/ffff`) and active background color (`rgb:rrrr/gggg/bbbb`) so TUI apps (`neovim`, `bat`, etc.) detect dark/light background without blocking.
 - **OSC 52 (`<target>;?`)**: Replies `\x1b]52;<target>;\x1b\\` for clipboard queries to prevent Neovim `:registers` stalls.
+- **OSC 99 (Kitty desktop notifications)**: Params `i` (id), `d` (`d=0` = more stages pending), `p` (`title` default / `body` / `close`); single-slot accumulator per pane with id-mismatch discard (foot parity). Normalizes to `HostEvent::Notification` on the body/complete stage.
+- **OSC 777 (`notify;<title>;<body>`)**: Desktop notification → `HostEvent::Notification`.
 - **OSC 7501**: Structured program status protocol (see Section 4).
+- **OSC 1337 (iTerm2 `StealFocus` / `RequestAttention`)**: Not parsed — macOS-only focus-steal semantics with no Linux/Wayland equivalent; intentional drop (docs/62 §2.4).
 
 ### 2.5 APC Sequences (`\x1b_ <payload> (\x07 | \x1b\\)`)
 - **Kitty Graphics (`APC G ...`)**: Parsed and isolated cleanly in `apc_dispatch` without corrupting pane cells (`src/vte.rs`).
@@ -140,6 +145,11 @@ Implemented in `src/parser/` and `src/vte.rs`.
   - `smux` enables DEC 2004 on the host terminal and tracks chunked `\x1b[200~` / `\x1b[201~` watermarks across reads (`src/session.rs`), forwarding framed paste only when the active child pane has enabled mode 2004 (and stripping framing otherwise).
 - **Mouse SGR 1006**:
   - `src/mouse.rs` parses host SGR mouse events (`CSI < btn ; col ; row M/m`) for tab-bar clicks, pane focus, border drag-resizing, wheel scrolling, and selection, or forwards pane-relative SGR events to child apps with `mouse_reporting` enabled.
+- **Attention Delivery (docs/62)**:
+  - The Session render drain splits **presentational** host events (Sixel, pointer shape, Kitty APC — visible pane only, stale hidden-pane events dropped) from **attention** events, which fire from ANY pane every frame.
+  - `HostEvent::Notification` (from OSC 9 text / 777 / 99) is re-emitted to the host as `OSC 777;notify;<title>;<body>\x07`, with `title` prefixed by the pane attribution `tab <N> · <pane OSC 2 title | child process name>` — context the outer emulator cannot know — and control/`;` sanitization so app text cannot break out of the sequence.
+  - BEL routes by focus: watched pane → raw `\x07` forwarded (host `bell.urgent`/beep policy applies); just-visited pane → latch consumed silently; background pane → latch retained.
+  - Tab-bar badges are **derived per frame, never stored**: `●` bell (score 6) outranks OSC 7501 `⚠` blocked (5) / `✗` error (4) / `✓` done (3) / `⏳` working (2); the watched pane never badges its own tab. Badge diffs set `tab_bar_dirty` so the existing latch still skips unchanged frames.
 
 ---
 

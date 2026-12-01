@@ -143,3 +143,27 @@ no BEL replay → badge gone same frame (derived, not stored).`
 3. `refactor(session): split presentational vs attention drains, all-pane attention pass with pane attribution` — F4 flow fix + notification/bell policy (§2.1).
 4. `feat(tabbar,theme): per-tab attention badge from latches + 7501 urgency` — F5 revival, the contract change.
 5. `docs(57,62): attention sequence support matrix and Wayland drop policy` — F6 documented.
+
+## 6. Implementation Status (branch `feat/attention-pipeline`)
+
+All five commits landed; 132/132 tests (2 vte-ingest sets + 1 tabbar badge + 1
+session E2E covering all four bell routes, attributed background notification,
+queue starvation fix, and badge vanish-on-visit).
+
+Deviations from this plan, deliberate:
+- **Active-tab badges are allowed** for hidden splits: §2.2 suppressed "the
+  watched pane", and the layout layer stays deliberately dumb (badge suppression
+  lives only in `tab_attention_badges` derivation, never in `TabBar`). A split
+  hidden by zoom in the visible tab is a real blindness case; suppressing at the
+  tab level too would have been a second, silent policy in a presentation
+  component.
+- **OSC 99 `u` (urgency) is parsed past, not acted on** — matches foot, which
+  notifies regardless of urgency level; keeping the field would be speculative.
+- **First-render frame**: `prev_active_key == None` counts as "watched", so a
+  BEL from the initially active pane forwards instead of vanishing.
+
+Branch-count reduction pass (post-review): badge fold via `Option::max` chains
+(no per-pane candidate Vec allocations), `match (kind, done)` for OSC 99,
+linear OSC 9 arm, single `paint_badge` helper (draw branches had duplicated the
+8-line block verbatim), and the hidden-pane drain writes `frame_buffer`
+directly (disjoint-field borrows — the staging `Vec` was unjustified).
