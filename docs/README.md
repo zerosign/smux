@@ -324,3 +324,7 @@ For Linux/Wayland coding workflows (Neovim + LSP + `Niri` / `srun`), **`foot` is
 61. **[Lag & Throughput Regression Tracking — Inventory, Gaps, and Pipeline](file:///home/zerosign/Repositories/devtool/console/smux/docs/61_lag_throughput_regression_tracking_pipeline.md)**
     - Inventory of the existing harnesses (`run_benchmarks.py`, `bench_event_loop.py`, `bench_3way.py`, `vtebench`, docs 49/58) and the gaps (no machine-readable baselines, no commit attribution, no gate command, no microbenches, no CI policy).
     - Six-phase pipeline: shared `bench_common.py`, `baseline.json` budgets, bisect-able `regression_check.py`, pre-push hook cadence, `divan` in-process microbenches, split hosted/local CI — plus the concrete guardrails it provides to the doc-60 VS16 work.
+
+62. **[Attention Pipeline (Bell, OSC 9/777/99) — E2E Flow Audit & Plan](file:///home/zerosign/Repositories/devtool/console/smux/docs/62_attention_pipeline_bell_osc9_osc99_plan.md)**
+    - Code-verified audit: BEL swallowed, OSC 9 mis-scoped, OSC 99 unhandled, notifications from background panes queued forever (active-pane-only drain), and the docs-38 urgency machinery existing with no consumer.
+    - Design: presentational vs attention drain split, `HostBridge.bell_latched` (latch, never a queue), pane-attributed OSC 777 re-emission, derived per-tab attention badge (the one real contract change: `TabItem { title, badge }`), documented Wayland drop policy for CSI `1t/5t` and OSC 1337.
