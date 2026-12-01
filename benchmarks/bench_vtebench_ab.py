@@ -174,8 +174,8 @@ def main():
                     order.append(name)
                 pool[name][role].extend(vals)
 
-    print(f"\n{'benchmark':26s} {'base med':>10s} {'opt med':>10s} {'delta':>8s} "
-          f"{'base p90':>9s} {'opt p90':>9s}  verdict")
+    print(f"\n{'benchmark':26s} {'base med':>10s} {'opt med':>10s} {'base mean':>10s} "
+          f"{'opt mean':>9s} {'delta':>8s} {'base p90':>9s} {'opt p90':>9s}  verdict")
     breaches = []
     csv_rows = []
     for name in order:
@@ -184,19 +184,24 @@ def main():
             print(f"{name:26s} insufficient samples")
             continue
         bm, om = statistics.median(b), statistics.median(o)
+        # Gate on the MEAN: samples are integer-ms, so at sub-10ms benchmarks a
+        # one-bucket median shift (e.g. 7->8) reads as +14% while the mean
+        # distribution is unchanged. Median stays displayed for continuity.
+        bmean, omean = statistics.mean(b), statistics.mean(o)
         bp = sorted(b)[min(len(b) - 1, int(len(b) * 0.9))]
         op = sorted(o)[min(len(o) - 1, int(len(o) * 0.9))]
-        delta = ((om - bm) / bm * 100.0) if bm else 0.0
+        delta = ((omean - bmean) / bmean * 100.0) if bmean else 0.0
         ok = delta <= args.threshold
         if not ok:
             breaches.append((name, delta))
-        print(f"{name:26s} {bm:9.2f}ms {om:9.2f}ms {delta:+7.1f}% {bp:8.1f}ms {op:8.1f}ms  "
-              f"{'PASS' if ok else 'FAIL'}")
+        print(f"{name:26s} {bm:9.2f}ms {om:9.2f}ms {bmean:9.2f}ms {omean:8.2f}ms "
+              f"{delta:+7.1f}% {bp:8.1f}ms {op:8.1f}ms  {'PASS' if ok else 'FAIL'}")
         csv_rows.append({
             "timestamp": ts, "benchmark": name,
             "base_label": labels["base"], "opt_label": labels["opt"],
             "base_n": len(b), "opt_n": len(o),
             "base_median_ms": round(bm, 3), "opt_median_ms": round(om, 3),
+            "base_mean_ms": round(bmean, 3), "opt_mean_ms": round(omean, 3),
             "delta_pct": round(delta, 2),
             "base_p90_ms": round(bp, 3), "opt_p90_ms": round(op, 3),
             "verdict": "PASS" if ok else "FAIL",

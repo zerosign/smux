@@ -231,3 +231,16 @@ Tests: 123/123 pass (110 pre-existing + 13 new covering doc-60 §F items 1–7, 
 - Phase E copy-mode/mouse spacer→primary mapping (pre-existing CJK gap; needs its own interaction design pass).
 - Phase F.11 fake-host symmetry harness (requires a second width model; the direct WPI-assertion tests currently cover the same contract).
 - Doc 61 emoji-rich benchmark fixture guarding promotion throughput (belongs to the regression pipeline work).
+
+## 8. Throughput/Lag Verification (done 2026-12-01)
+
+A/B via `benchmarks/bench_vtebench_ab.py` (new): full vtebench suite driven INSIDE
+`smux@f6aba2c` (pre-fix) vs branch build, 3 interleaved rounds, `--max-secs 3`,
+~150 integer-ms samples/benchmark/side. Mean-based gate @10%: **12/12 PASS**, max
+regression +2.5% (`scrolling_top_small_region`), `dense_cells` −4.7%. The initial
+median-gate FAIL on `scrolling_fullscreen` (+14.3%) was a 1-ms bucket-crossing
+artifact (means 7.85 vs 7.93 ms, identical p10/p90) and drove the harness fix to
+gate on means. Raw samples: `benchmarks/results/vtebench_ab_*.dat`, verdicts in
+`vtebench_ab.csv`. Reproduce the base build with
+`git worktree add .ab-master f6aba2c && cargo build --release` therein.
+ASCII fast paths confirmed untouched by measurement, not just by reasoning.
