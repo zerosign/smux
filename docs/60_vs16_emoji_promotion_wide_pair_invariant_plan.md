@@ -207,3 +207,27 @@ scrollback:
 4. `fix(vte): VS16 promotion + adjacency guard in Mode-2027 clustering` — Phase C + tests 6–7.
 5. `fix(vte,session): ICH/DCH/ECH pair repair + compositor pane-edge clip` — Phase D remainder + Phase E.
 6. `test: fake-host width-model symmetry harness` — Phase F.11 + copy-mode/mouse mapping polish.
+
+---
+
+## 7. Implementation Status (branch `fix/vs16-emoji-wide-pair`)
+
+| Commit | Doc-60 Phase | Outcome |
+|---|---|---|
+| `8a1ecb1` | A — invariant ownership | `ScreenBuffer::{break_pair_at, place_wide_pair, pair_closed_range, is_spacer_at, snap_col_to_pair_start, truncate_row_edge, cell_phys}` + `wide_spacer_for`; `print_char`/`print_ascii_run` overwrites route through them |
+| `6d55c5d` | D — erase/shift repair | `erase_row_cols` pair-closes its range; ECH reuses it; ED no longer lies about the wide mask; DCH/ICH pair-atomic |
+| `14dbc7c` | B + C — VS16 promotion | `screen.rs` policy seams (`VS16`, `is_grapheme_extender`, `vs16_promotes`); `PaneGrid::{promote_vs16, promote_vs16_at_cursor, combine_grapheme}`; `CellExtras` anchor is `GridPos` + `anchor_pos()`; 13 tests |
+| `2de1794` | E — consumer hygiene | `FLAG_WIDE_SPACER` constant in bridge guard; `blit_pane_row` edge-clips clipped primaries |
+
+Tests: 123/123 pass (110 pre-existing + 13 new covering doc-60 §F items 1–7, 8–10 (erase/ECH/ED), 11–13 (DCH/ICH/REP)).
+
+**Design corrections made during implementation (supersede §3 of this plan):**
+
+1. **No repair pass exists.** The originally sketched `repair_pairs_after_shift` (full-row rescan) was rejected: `copy_within` is a uniform translation, so interior pairs *cannot* split; only the two cut ends can. ICH/DCH therefore **snap operation boundaries to pair boundaries** (`snap_col_to_pair_start` for the left cut, spacer absorption for DCH's right cut, `truncate_row_edge` for ICH's edge clip — the rule `resize_matrix` already used). WPI is preserved *by construction*, in O(1).
+2. **Ownership placement:** pure width/extender policy = free functions in `screen.rs` (stateless, sibling of `fast_char_width`); cell/mask mutation = `ScreenBuffer`; anchor state = `CellExtras` (physical `GridPos`); cross-structure orchestration (cells + cursor + mask + damage + viewport mirror) = `PaneGrid` methods, matching `erase_row_cols`/`scroll_up_one_line` precedent. `VteDispatcher::print_char` only sequences calls; the ASCII fast paths are untouched by construction (VS16 is never ASCII).
+3. `vs16_promotes` allows `FLAG_GRAPHEME` pool cells (their `codepoint` field holds a pool id, not a character), so the 2027 path promotes correctly.
+
+**Deferred (tracked, not silently dropped):**
+- Phase E copy-mode/mouse spacer→primary mapping (pre-existing CJK gap; needs its own interaction design pass).
+- Phase F.11 fake-host symmetry harness (requires a second width model; the direct WPI-assertion tests currently cover the same contract).
+- Doc 61 emoji-rich benchmark fixture guarding promotion throughput (belongs to the regression pipeline work).
