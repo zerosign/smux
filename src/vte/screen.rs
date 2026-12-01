@@ -194,7 +194,11 @@ impl ScreenBuffer {
         {
             let last_non_empty = (0..old_h)
                 .rev()
-                .find(|&r| cells[r * old_w..(r + 1) * old_w].iter().any(|c| c.codepoint != 0))
+                .find(|&r| {
+                    cells[r * old_w..(r + 1) * old_w]
+                        .iter()
+                        .any(|c| c.codepoint != 0)
+                })
                 .unwrap_or(0);
             let active_bottom = cursor.row.max(last_non_empty).min(old_h.saturating_sub(1));
             let off = (active_bottom + 1)
@@ -215,14 +219,18 @@ impl ScreenBuffer {
             let dst_start = r * new_size.width;
             new_cells[dst_start..dst_start + copy_w]
                 .copy_from_slice(&cells[src_start..src_start + copy_w]);
-            if new_size.width < old_w && copy_w > 0 && new_cells[dst_start + copy_w - 1].width == 2 {
+            if new_size.width < old_w && copy_w > 0 && new_cells[dst_start + copy_w - 1].width == 2
+            {
                 new_cells[dst_start + copy_w - 1] = TerminalCell::default();
             }
         }
 
         *cells = new_cells;
         *size = new_size;
-        *cursor = new_size.clamp_pos(GridPos::new(cursor.col, cursor.row.saturating_sub(scroll_off)));
+        *cursor = new_size.clamp_pos(GridPos::new(
+            cursor.col,
+            cursor.row.saturating_sub(scroll_off),
+        ));
         scroll_off
     }
 
@@ -239,13 +247,8 @@ impl ScreenBuffer {
     ) -> usize {
         self.normalize_rows();
         let mut size = self.size();
-        let scroll_off = Self::resize_matrix(
-            &mut self.cells,
-            &mut size,
-            cursor,
-            new_size,
-            scrollback,
-        );
+        let scroll_off =
+            Self::resize_matrix(&mut self.cells, &mut size, cursor, new_size, scrollback);
         self.width = size.width;
         self.height = size.height;
         self.scroll_top = 0;

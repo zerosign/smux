@@ -47,10 +47,10 @@ impl RenderGovernor {
             energy: 0,
             last_render_time: now,
             last_update_time: now,
-            fast_path_min_interval: Duration::from_millis(1),  // 1ms ceiling ensures sub-millisecond typing
+            fast_path_min_interval: Duration::from_millis(1), // 1ms ceiling ensures sub-millisecond typing
             batch_debounce_interval: Duration::from_millis(8), // ~125 FPS bulk stream batching
-            energy_fast_path_threshold: 300,                   // Threshold to qualify for fast-path
-            human_typing_threshold_bytes: 16,                  // Max bytes for single human key/arrow sequence
+            energy_fast_path_threshold: 300,                  // Threshold to qualify for fast-path
+            human_typing_threshold_bytes: 16, // Max bytes for single human key/arrow sequence
         }
     }
 

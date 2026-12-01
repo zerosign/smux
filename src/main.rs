@@ -1,29 +1,29 @@
 #![feature(portable_simd)]
 
-pub mod parser;
-pub mod cell;
-pub mod damage;
-pub mod ring;
 pub mod bsp;
+pub mod cell;
+pub mod choose_tree;
+pub mod clipboard;
+pub mod compositor;
+pub mod copy_mode;
 pub mod cursor;
+pub mod damage;
+pub mod ipc;
+pub mod keybindings;
+pub mod logger;
+pub mod mouse;
+pub mod osc_7501;
+pub mod parser;
 pub mod pen;
+pub mod pty;
+pub mod render_policy;
+pub mod ring;
+pub mod session;
 pub mod simd;
 pub mod sink;
-pub mod compositor;
 pub mod tabbar;
-pub mod clipboard;
-pub mod copy_mode;
-pub mod osc_7501;
-pub mod keybindings;
-pub mod mouse;
-pub mod vte;
-pub mod pty;
-pub mod session;
-pub mod choose_tree;
-pub mod ipc;
-pub mod logger;
-pub mod render_policy;
 pub mod theme;
+pub mod vte;
 
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::fd::{AsRawFd, BorrowedFd};
@@ -37,7 +37,7 @@ use crate::compositor::Viewport;
 use crate::ipc::{create_ipc_listener, run_client_command};
 use crate::keybindings::{Action, InputEvent, KeyState, TmuxKeybindingEngine};
 use crate::mouse::parse_sgr_mouse;
-use crate::pty::{open_nonblocking_pty, spawn_login_shell, TerminalGuard};
+use crate::pty::{TerminalGuard, open_nonblocking_pty, spawn_login_shell};
 use crate::render_policy::RenderDecision;
 use crate::session::Session;
 use crate::tabbar::TabBarPosition;
@@ -61,7 +61,10 @@ fn contains_cursor_mode_flip(bytes: &[u8]) -> bool {
 }
 
 #[inline]
-pub fn adjust_input_for_cursor_mode<'a>(bytes: &'a [u8], cursor_key_mode: bool) -> std::borrow::Cow<'a, [u8]> {
+pub fn adjust_input_for_cursor_mode<'a>(
+    bytes: &'a [u8],
+    cursor_key_mode: bool,
+) -> std::borrow::Cow<'a, [u8]> {
     if !cursor_key_mode || bytes.is_empty() || !contains_cursor_mode_flip(bytes) {
         return std::borrow::Cow::Borrowed(bytes);
     }
@@ -98,22 +101,50 @@ pub enum ArrowAction {
 
 pub fn parse_arrow_sequence(seq: &[u8]) -> Option<ArrowAction> {
     // 1. Shift / Alt / Shift+Alt / Shift+Ctrl + Arrow keys resize active pane (5 cells)
-    if seq.starts_with(b"\x1b[1;3A") || seq.starts_with(b"\x1b[1;2A") || seq.starts_with(b"\x1b[1;4A") || seq.starts_with(b"\x1b[1;6A") {
+    if seq.starts_with(b"\x1b[1;3A")
+        || seq.starts_with(b"\x1b[1;2A")
+        || seq.starts_with(b"\x1b[1;4A")
+        || seq.starts_with(b"\x1b[1;6A")
+    {
         Some(ArrowAction::Resize(ResizeDirection::Up, 5))
-    } else if seq.starts_with(b"\x1b[1;3B") || seq.starts_with(b"\x1b[1;2B") || seq.starts_with(b"\x1b[1;4B") || seq.starts_with(b"\x1b[1;6B") {
+    } else if seq.starts_with(b"\x1b[1;3B")
+        || seq.starts_with(b"\x1b[1;2B")
+        || seq.starts_with(b"\x1b[1;4B")
+        || seq.starts_with(b"\x1b[1;6B")
+    {
         Some(ArrowAction::Resize(ResizeDirection::Down, 5))
-    } else if seq.starts_with(b"\x1b[1;3C") || seq.starts_with(b"\x1b[1;2C") || seq.starts_with(b"\x1b[1;4C") || seq.starts_with(b"\x1b[1;6C") {
+    } else if seq.starts_with(b"\x1b[1;3C")
+        || seq.starts_with(b"\x1b[1;2C")
+        || seq.starts_with(b"\x1b[1;4C")
+        || seq.starts_with(b"\x1b[1;6C")
+    {
         Some(ArrowAction::Resize(ResizeDirection::Right, 5))
-    } else if seq.starts_with(b"\x1b[1;3D") || seq.starts_with(b"\x1b[1;2D") || seq.starts_with(b"\x1b[1;4D") || seq.starts_with(b"\x1b[1;6D") {
+    } else if seq.starts_with(b"\x1b[1;3D")
+        || seq.starts_with(b"\x1b[1;2D")
+        || seq.starts_with(b"\x1b[1;4D")
+        || seq.starts_with(b"\x1b[1;6D")
+    {
         Some(ArrowAction::Resize(ResizeDirection::Left, 5))
     // 2. Plain Arrows, SS3 Mode Arrows, and Ctrl+Arrows navigate active pane focus
-    } else if seq.starts_with(b"\x1b[A") || seq.starts_with(b"\x1bOA") || seq.starts_with(b"\x1b[1;5A") {
+    } else if seq.starts_with(b"\x1b[A")
+        || seq.starts_with(b"\x1bOA")
+        || seq.starts_with(b"\x1b[1;5A")
+    {
         Some(ArrowAction::Navigate(0, -1))
-    } else if seq.starts_with(b"\x1b[B") || seq.starts_with(b"\x1bOB") || seq.starts_with(b"\x1b[1;5B") {
+    } else if seq.starts_with(b"\x1b[B")
+        || seq.starts_with(b"\x1bOB")
+        || seq.starts_with(b"\x1b[1;5B")
+    {
         Some(ArrowAction::Navigate(0, 1))
-    } else if seq.starts_with(b"\x1b[C") || seq.starts_with(b"\x1bOC") || seq.starts_with(b"\x1b[1;5C") {
+    } else if seq.starts_with(b"\x1b[C")
+        || seq.starts_with(b"\x1bOC")
+        || seq.starts_with(b"\x1b[1;5C")
+    {
         Some(ArrowAction::Navigate(1, 0))
-    } else if seq.starts_with(b"\x1b[D") || seq.starts_with(b"\x1bOD") || seq.starts_with(b"\x1b[1;5D") {
+    } else if seq.starts_with(b"\x1b[D")
+        || seq.starts_with(b"\x1bOD")
+        || seq.starts_with(b"\x1b[1;5D")
+    {
         Some(ArrowAction::Navigate(-1, 0))
     } else {
         None
@@ -203,13 +234,14 @@ fn main() -> io::Result<()> {
             if w.ws_row > 0 { w.ws_row } else { 40 },
         )
     });
-    let cell_px = ws
-        .as_ref()
-        .map_or(crate::bsp::CellPx::DEFAULT, crate::bsp::CellPx::from_winsize);
+    let cell_px = ws.as_ref().map_or(
+        crate::bsp::CellPx::DEFAULT,
+        crate::bsp::CellPx::from_winsize,
+    );
 
     // Setup EventLoop
-    let mut event_loop: EventLoop<Session> = EventLoop::try_new()
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+    let mut event_loop: EventLoop<Session> =
+        EventLoop::try_new().map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
     let loop_handle = event_loop.handle();
 
     // Bind Unix Domain Socket for Control Plane API
@@ -226,12 +258,21 @@ fn main() -> io::Result<()> {
     );
     session.set_cell_px(cell_px);
 
-    log::info!("smux launched: size={}x{}, sock={}", cols, rows, sock_path.display());
+    log::info!(
+        "smux launched: size={}x{}, sock={}",
+        cols,
+        rows,
+        sock_path.display()
+    );
 
     // Initial Login Shell
     let pty_pair = open_nonblocking_pty(cols, rows.saturating_sub(1))?;
     let child_pid = spawn_login_shell(pty_pair.slave, &sock_path.to_string_lossy(), 1, 1, None)?;
-    let base_y = if session.tab_bar.position == TabBarPosition::Top { 1 } else { 0 };
+    let base_y = if session.tab_bar.position == TabBarPosition::Top {
+        1
+    } else {
+        0
+    };
     let viewport = Viewport::new(0, base_y, cols, rows.saturating_sub(1));
     session.add_pane(child_pid, pty_pair.master, viewport)?;
 
@@ -847,7 +888,12 @@ fn main() -> io::Result<()> {
         .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
 
     // Register SignalFd for SIGWINCH (window resize), SIGCHLD (child exit), SIGINT, SIGTERM
-    let signals = Signals::new(&[Signal::SIGWINCH, Signal::SIGCHLD, Signal::SIGINT, Signal::SIGTERM])?;
+    let signals = Signals::new(&[
+        Signal::SIGWINCH,
+        Signal::SIGCHLD,
+        Signal::SIGINT,
+        Signal::SIGTERM,
+    ])?;
     loop_handle
         .insert_source(signals, move |event, _metadata, session| {
             match event.signal() {
@@ -946,12 +992,30 @@ mod tests {
         assert_eq!(adjust_input_for_cursor_mode(raw, false).as_ref(), raw);
 
         // Application mode (cursor_key_mode = true) translates to SS3 codes
-        assert_eq!(adjust_input_for_cursor_mode(b"\x1b[A", true).as_ref(), b"\x1bOA");
-        assert_eq!(adjust_input_for_cursor_mode(b"\x1b[B", true).as_ref(), b"\x1bOB");
-        assert_eq!(adjust_input_for_cursor_mode(b"\x1b[C", true).as_ref(), b"\x1bOC");
-        assert_eq!(adjust_input_for_cursor_mode(b"\x1b[D", true).as_ref(), b"\x1bOD");
-        assert_eq!(adjust_input_for_cursor_mode(b"\x1b[H", true).as_ref(), b"\x1bOH");
-        assert_eq!(adjust_input_for_cursor_mode(b"\x1b[F", true).as_ref(), b"\x1bOF");
+        assert_eq!(
+            adjust_input_for_cursor_mode(b"\x1b[A", true).as_ref(),
+            b"\x1bOA"
+        );
+        assert_eq!(
+            adjust_input_for_cursor_mode(b"\x1b[B", true).as_ref(),
+            b"\x1bOB"
+        );
+        assert_eq!(
+            adjust_input_for_cursor_mode(b"\x1b[C", true).as_ref(),
+            b"\x1bOC"
+        );
+        assert_eq!(
+            adjust_input_for_cursor_mode(b"\x1b[D", true).as_ref(),
+            b"\x1bOD"
+        );
+        assert_eq!(
+            adjust_input_for_cursor_mode(b"\x1b[H", true).as_ref(),
+            b"\x1bOH"
+        );
+        assert_eq!(
+            adjust_input_for_cursor_mode(b"\x1b[F", true).as_ref(),
+            b"\x1bOF"
+        );
 
         // Non-arrow input is preserved even when cursor_key_mode is true
         let text = b"hello world\n";
@@ -961,33 +1025,93 @@ mod tests {
     #[test]
     fn test_parse_arrow_sequence_navigation_and_resizing() {
         // Plain Arrow Keys -> Navigate
-        assert_eq!(parse_arrow_sequence(b"\x1b[A"), Some(ArrowAction::Navigate(0, -1)));
-        assert_eq!(parse_arrow_sequence(b"\x1b[B"), Some(ArrowAction::Navigate(0, 1)));
-        assert_eq!(parse_arrow_sequence(b"\x1b[C"), Some(ArrowAction::Navigate(1, 0)));
-        assert_eq!(parse_arrow_sequence(b"\x1b[D"), Some(ArrowAction::Navigate(-1, 0)));
+        assert_eq!(
+            parse_arrow_sequence(b"\x1b[A"),
+            Some(ArrowAction::Navigate(0, -1))
+        );
+        assert_eq!(
+            parse_arrow_sequence(b"\x1b[B"),
+            Some(ArrowAction::Navigate(0, 1))
+        );
+        assert_eq!(
+            parse_arrow_sequence(b"\x1b[C"),
+            Some(ArrowAction::Navigate(1, 0))
+        );
+        assert_eq!(
+            parse_arrow_sequence(b"\x1b[D"),
+            Some(ArrowAction::Navigate(-1, 0))
+        );
 
         // SS3 Mode Arrow Keys -> Navigate
-        assert_eq!(parse_arrow_sequence(b"\x1bOA"), Some(ArrowAction::Navigate(0, -1)));
-        assert_eq!(parse_arrow_sequence(b"\x1bOB"), Some(ArrowAction::Navigate(0, 1)));
-        assert_eq!(parse_arrow_sequence(b"\x1bOC"), Some(ArrowAction::Navigate(1, 0)));
-        assert_eq!(parse_arrow_sequence(b"\x1bOD"), Some(ArrowAction::Navigate(-1, 0)));
+        assert_eq!(
+            parse_arrow_sequence(b"\x1bOA"),
+            Some(ArrowAction::Navigate(0, -1))
+        );
+        assert_eq!(
+            parse_arrow_sequence(b"\x1bOB"),
+            Some(ArrowAction::Navigate(0, 1))
+        );
+        assert_eq!(
+            parse_arrow_sequence(b"\x1bOC"),
+            Some(ArrowAction::Navigate(1, 0))
+        );
+        assert_eq!(
+            parse_arrow_sequence(b"\x1bOD"),
+            Some(ArrowAction::Navigate(-1, 0))
+        );
 
         // Ctrl + Arrow Keys -> Navigate
-        assert_eq!(parse_arrow_sequence(b"\x1b[1;5A"), Some(ArrowAction::Navigate(0, -1)));
-        assert_eq!(parse_arrow_sequence(b"\x1b[1;5B"), Some(ArrowAction::Navigate(0, 1)));
-        assert_eq!(parse_arrow_sequence(b"\x1b[1;5C"), Some(ArrowAction::Navigate(1, 0)));
-        assert_eq!(parse_arrow_sequence(b"\x1b[1;5D"), Some(ArrowAction::Navigate(-1, 0)));
+        assert_eq!(
+            parse_arrow_sequence(b"\x1b[1;5A"),
+            Some(ArrowAction::Navigate(0, -1))
+        );
+        assert_eq!(
+            parse_arrow_sequence(b"\x1b[1;5B"),
+            Some(ArrowAction::Navigate(0, 1))
+        );
+        assert_eq!(
+            parse_arrow_sequence(b"\x1b[1;5C"),
+            Some(ArrowAction::Navigate(1, 0))
+        );
+        assert_eq!(
+            parse_arrow_sequence(b"\x1b[1;5D"),
+            Some(ArrowAction::Navigate(-1, 0))
+        );
 
         // Alt / Shift + Arrow Keys -> Resize
-        assert_eq!(parse_arrow_sequence(b"\x1b[1;3A"), Some(ArrowAction::Resize(ResizeDirection::Up, 5)));
-        assert_eq!(parse_arrow_sequence(b"\x1b[1;3B"), Some(ArrowAction::Resize(ResizeDirection::Down, 5)));
-        assert_eq!(parse_arrow_sequence(b"\x1b[1;3C"), Some(ArrowAction::Resize(ResizeDirection::Right, 5)));
-        assert_eq!(parse_arrow_sequence(b"\x1b[1;3D"), Some(ArrowAction::Resize(ResizeDirection::Left, 5)));
+        assert_eq!(
+            parse_arrow_sequence(b"\x1b[1;3A"),
+            Some(ArrowAction::Resize(ResizeDirection::Up, 5))
+        );
+        assert_eq!(
+            parse_arrow_sequence(b"\x1b[1;3B"),
+            Some(ArrowAction::Resize(ResizeDirection::Down, 5))
+        );
+        assert_eq!(
+            parse_arrow_sequence(b"\x1b[1;3C"),
+            Some(ArrowAction::Resize(ResizeDirection::Right, 5))
+        );
+        assert_eq!(
+            parse_arrow_sequence(b"\x1b[1;3D"),
+            Some(ArrowAction::Resize(ResizeDirection::Left, 5))
+        );
 
-        assert_eq!(parse_arrow_sequence(b"\x1b[1;2A"), Some(ArrowAction::Resize(ResizeDirection::Up, 5)));
-        assert_eq!(parse_arrow_sequence(b"\x1b[1;2B"), Some(ArrowAction::Resize(ResizeDirection::Down, 5)));
-        assert_eq!(parse_arrow_sequence(b"\x1b[1;2C"), Some(ArrowAction::Resize(ResizeDirection::Right, 5)));
-        assert_eq!(parse_arrow_sequence(b"\x1b[1;2D"), Some(ArrowAction::Resize(ResizeDirection::Left, 5)));
+        assert_eq!(
+            parse_arrow_sequence(b"\x1b[1;2A"),
+            Some(ArrowAction::Resize(ResizeDirection::Up, 5))
+        );
+        assert_eq!(
+            parse_arrow_sequence(b"\x1b[1;2B"),
+            Some(ArrowAction::Resize(ResizeDirection::Down, 5))
+        );
+        assert_eq!(
+            parse_arrow_sequence(b"\x1b[1;2C"),
+            Some(ArrowAction::Resize(ResizeDirection::Right, 5))
+        );
+        assert_eq!(
+            parse_arrow_sequence(b"\x1b[1;2D"),
+            Some(ArrowAction::Resize(ResizeDirection::Left, 5))
+        );
 
         // Unrelated input -> None
         assert_eq!(parse_arrow_sequence(b"x"), None);

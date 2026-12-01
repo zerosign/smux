@@ -1,4 +1,4 @@
-use crate::bsp::{BspArena, BspNode, GridSize, NodeId, NULL_NODE, Rect, SplitAxis};
+use crate::bsp::{BspArena, BspNode, GridSize, NULL_NODE, NodeId, Rect, SplitAxis};
 use crate::cell::TerminalCell;
 use crate::damage::DamageTracker;
 
@@ -120,14 +120,25 @@ impl Compositor {
         &mut self.back[start..start + self.cols]
     }
 
-    pub fn draw_split_dividers(&mut self, bsp: &BspArena, active_pane_id: u32, theme: &crate::theme::Theme) {
+    pub fn draw_split_dividers(
+        &mut self,
+        bsp: &BspArena,
+        active_pane_id: u32,
+        theme: &crate::theme::Theme,
+    ) {
         if bsp.root == NULL_NODE {
             return;
         }
         self.draw_split_node(bsp, bsp.root, active_pane_id, theme);
     }
 
-    fn draw_split_node(&mut self, bsp: &BspArena, node_id: NodeId, active_pane_id: u32, theme: &crate::theme::Theme) {
+    fn draw_split_node(
+        &mut self,
+        bsp: &BspArena,
+        node_id: NodeId,
+        active_pane_id: u32,
+        theme: &crate::theme::Theme,
+    ) {
         if node_id >= bsp.nodes.len() {
             return;
         }
@@ -167,7 +178,11 @@ impl Compositor {
                     fg: u32,
                     bg: u32,
                 ) {
-                    let ch = if row[col].codepoint == cross_with as u32 { '┼' } else { glyph };
+                    let ch = if row[col].codepoint == cross_with as u32 {
+                        '┼'
+                    } else {
+                        glyph
+                    };
                     row[col] = TerminalCell::new(ch, fg, bg);
                 }
 

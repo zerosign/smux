@@ -81,7 +81,11 @@ impl TabBar {
             .iter()
             .enumerate()
             .map(|(idx, label)| {
-                let extra = if idx == active_idx { ACTIVE_PREFIX_COLS } else { 0 };
+                let extra = if idx == active_idx {
+                    ACTIVE_PREFIX_COLS
+                } else {
+                    0
+                };
                 (label.len() + extra) as u16
             })
             .collect();
@@ -172,22 +176,22 @@ mod tests {
 
         // Tab 0 is centered around middle
         let tab0_start = bar.items[0].start_col;
-        assert_eq!(bar.handle_click(tab0_start + 1), Some(TabBarAction::SelectTab(0)));
+        assert_eq!(
+            bar.handle_click(tab0_start + 1),
+            Some(TabBarAction::SelectTab(0))
+        );
 
         let tab1_start = bar.items[1].start_col;
-        assert_eq!(bar.handle_click(tab1_start + 1), Some(TabBarAction::SelectTab(1)));
+        assert_eq!(
+            bar.handle_click(tab1_start + 1),
+            Some(TabBarAction::SelectTab(1))
+        );
     }
 
     #[test]
     fn test_tabbar_numbered_labels() {
         let mut bar = TabBar::new(TabBarPosition::Bottom);
-        let tabs = [
-            (1, "#1"),
-            (2, "2"),
-            (3, ""),
-            (4, "logs"),
-            (5, "#dev"),
-        ];
+        let tabs = [(1, "#1"), (2, "2"), (3, ""), (4, "logs"), (5, "#dev")];
         bar.layout_tabs(&tabs, 0, 120);
 
         assert_eq!(bar.items[0].title, "#1");

@@ -73,7 +73,11 @@ fn find_next_diff_col_sse2(
 }
 
 #[inline(always)]
-fn find_next_diff_col(front_row: &[TerminalCell], back_row: &[TerminalCell], start_col: usize) -> usize {
+fn find_next_diff_col(
+    front_row: &[TerminalCell],
+    back_row: &[TerminalCell],
+    start_col: usize,
+) -> usize {
     let cols = front_row.len();
     let front_bytes: &[u8] = bytemuck::cast_slice(front_row);
     let back_bytes: &[u8] = bytemuck::cast_slice(back_row);
@@ -170,7 +174,9 @@ pub fn diff_and_render_rows_with_extras(
             }
 
             frame.ensure_sync_started();
-            frame.cursor.move_to(crate::bsp::Pos::new(col as u16, row as u16), frame.buf);
+            frame
+                .cursor
+                .move_to(crate::bsp::Pos::new(col as u16, row as u16), frame.buf);
 
             let run_start = col;
             while col < cols {
@@ -242,7 +248,9 @@ pub fn diff_and_render_rows_with_extras(
 
                 let cp = front_row[col].codepoint;
                 // Space run-length coalescing via ECH + CUF (\x1b[nX\x1b[nC) for >= 10 blanks
-                if (cp == 0 || cp == 32) && (cell_flags & (FLAG_UL_COLOR | FLAG_HYPERLINK | FLAG_GRAPHEME)) == 0 {
+                if (cp == 0 || cp == 32)
+                    && (cell_flags & (FLAG_UL_COLOR | FLAG_HYPERLINK | FLAG_GRAPHEME)) == 0
+                {
                     let mut blank_end = col + 1;
                     while blank_end < cols {
                         let c = &front_row[blank_end];
@@ -343,7 +351,11 @@ mod tests {
 
         diff_and_render_rows(&front, &mut back, &damage, cols, &mut scope);
         let out = String::from_utf8_lossy(scope.buf.as_bytes());
-        assert!(out.contains("A  B"), "Expected bridged output 'A  B', got {:?}", out);
+        assert!(
+            out.contains("A  B"),
+            "Expected bridged output 'A  B', got {:?}",
+            out
+        );
         assert_eq!(front, back);
     }
 
@@ -365,9 +377,19 @@ mod tests {
         scope.finish(crate::bsp::Pos::ZERO, crate::cursor::CursorStyle::DEFAULT);
 
         let out = String::from_utf8_lossy(buf.as_bytes());
-        assert!(out.contains("\x1b[?2026h"), "Expected sync start when cells changed");
-        assert!(out.contains("\x1b[25X\x1b[25C"), "Expected ECH+CUF, got {:?}", out);
-        assert!(out.contains("\x1b[?2026l"), "Expected sync end when cells changed");
+        assert!(
+            out.contains("\x1b[?2026h"),
+            "Expected sync start when cells changed"
+        );
+        assert!(
+            out.contains("\x1b[25X\x1b[25C"),
+            "Expected ECH+CUF, got {:?}",
+            out
+        );
+        assert!(
+            out.contains("\x1b[?2026l"),
+            "Expected sync end when cells changed"
+        );
 
         // Second pass with zero cell changes: lazy sync must omit 2026h/2026l
         let mut buf2 = FrameBuffer::new();
@@ -375,8 +397,16 @@ mod tests {
         diff_and_render_rows(&front, &mut back, &damage, cols, &mut scope2);
         scope2.finish(crate::bsp::Pos::ZERO, crate::cursor::CursorStyle::DEFAULT);
         let out2 = String::from_utf8_lossy(buf2.as_bytes());
-        assert!(!out2.contains("\x1b[?2026h"), "Did not expect 2026h on no-op frame: {:?}", out2);
-        assert!(!out2.contains("\x1b[?2026l"), "Did not expect 2026l on no-op frame: {:?}", out2);
+        assert!(
+            !out2.contains("\x1b[?2026h"),
+            "Did not expect 2026h on no-op frame: {:?}",
+            out2
+        );
+        assert!(
+            !out2.contains("\x1b[?2026l"),
+            "Did not expect 2026l on no-op frame: {:?}",
+            out2
+        );
     }
 
     #[test]
@@ -415,14 +445,41 @@ mod tests {
         let mut pen = Pen::DEFAULT;
         let mut scope = FrameScope::begin(&mut buf, &mut cursor, &mut pen);
 
-        diff_and_render_rows_with_extras(&front, &mut back, &damage, cols, &mut scope, Some(&extras));
+        diff_and_render_rows_with_extras(
+            &front,
+            &mut back,
+            &damage,
+            cols,
+            &mut scope,
+            Some(&extras),
+        );
         scope.finish(crate::bsp::Pos::ZERO, crate::cursor::CursorStyle::DEFAULT);
 
         let out = String::from_utf8_lossy(buf.as_bytes());
-        assert!(out.contains("\x1b[4:3m"), "Expected curly underline, got {:?}", out);
-        assert!(out.contains("\x1b[58;2;255;0;0m"), "Expected SGR 58 red, got {:?}", out);
-        assert!(out.contains("\x1b]8;;https://example.com\x1b\\"), "Expected OSC 8 open, got {:?}", out);
-        assert!(out.contains("👨‍💻"), "Expected grapheme cluster, got {:?}", out);
-        assert!(out.contains("\x1b[0m\x1b]8;;\x1b\\"), "Expected SGR 0 + OSC 8 close, got {:?}", out);
+        assert!(
+            out.contains("\x1b[4:3m"),
+            "Expected curly underline, got {:?}",
+            out
+        );
+        assert!(
+            out.contains("\x1b[58;2;255;0;0m"),
+            "Expected SGR 58 red, got {:?}",
+            out
+        );
+        assert!(
+            out.contains("\x1b]8;;https://example.com\x1b\\"),
+            "Expected OSC 8 open, got {:?}",
+            out
+        );
+        assert!(
+            out.contains("👨‍💻"),
+            "Expected grapheme cluster, got {:?}",
+            out
+        );
+        assert!(
+            out.contains("\x1b[0m\x1b]8;;\x1b\\"),
+            "Expected SGR 0 + OSC 8 close, got {:?}",
+            out
+        );
     }
 }

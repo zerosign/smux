@@ -18,12 +18,15 @@ use crate::parser::{CsiParams, TerminalHandler};
 use crate::pen::Pen;
 use crate::ring::Buffer;
 
-pub use host::HostEvent;
 use dcs_apc::DcsApcHandler;
 use extras::CellExtras;
+pub use host::HostEvent;
 use host::{HostBridge, OscHandler};
 use modes::{ModeHandler, TerminalModes, mode_bits};
-use screen::{Charset, CharsetState, CursorState, ScreenBuffer, ScreenMode, fast_char_width, map_dec_special_graphics};
+use screen::{
+    Charset, CharsetState, CursorState, ScreenBuffer, ScreenMode, fast_char_width,
+    map_dec_special_graphics,
+};
 use sgr::SgrHandler;
 
 /// Zero-overhead static-dispatch sink for terminal query replies (`DSR`, `DA`, `DECRQM`, `OSC 52`, `XTGETTCAP`, Kitty).
@@ -74,32 +77,58 @@ pub struct PaneGrid {
 
 impl PaneGrid {
     #[inline(always)]
-    pub fn width(&self) -> usize { self.screen.width }
+    pub fn width(&self) -> usize {
+        self.screen.width
+    }
     #[inline(always)]
-    pub fn height(&self) -> usize { self.screen.height }
+    pub fn height(&self) -> usize {
+        self.screen.height
+    }
     #[inline(always)]
-    pub fn cursor_pos(&self) -> crate::bsp::GridPos { self.cursor.pos }
+    pub fn cursor_pos(&self) -> crate::bsp::GridPos {
+        self.cursor.pos
+    }
     #[inline(always)]
-    pub fn cursor_col(&self) -> usize { self.cursor.pos.col }
+    pub fn cursor_col(&self) -> usize {
+        self.cursor.pos.col
+    }
     #[inline(always)]
-    pub fn cursor_row(&self) -> usize { self.cursor.pos.row }
+    pub fn cursor_row(&self) -> usize {
+        self.cursor.pos.row
+    }
     #[inline(always)]
-    pub fn cursor_style(&self) -> CursorStyle { self.cursor.style }
+    pub fn cursor_style(&self) -> CursorStyle {
+        self.cursor.style
+    }
     #[inline(always)]
-    pub fn modes(&self) -> &TerminalModes { &self.modes }
+    pub fn modes(&self) -> &TerminalModes {
+        &self.modes
+    }
     #[inline(always)]
-    pub fn is_alternate_screen(&self) -> bool { self.alt.is_alternate() }
+    pub fn is_alternate_screen(&self) -> bool {
+        self.alt.is_alternate()
+    }
     #[inline(always)]
-    pub fn host(&self) -> &HostBridge { &self.host }
+    pub fn host(&self) -> &HostBridge {
+        &self.host
+    }
     #[inline(always)]
-    pub fn host_mut(&mut self) -> &mut HostBridge { &mut self.host }
+    pub fn host_mut(&mut self) -> &mut HostBridge {
+        &mut self.host
+    }
     #[inline(always)]
-    pub fn has_extras(&self) -> bool { !self.extras.is_empty() }
+    pub fn has_extras(&self) -> bool {
+        !self.extras.is_empty()
+    }
     #[inline(always)]
-    pub fn grapheme_pool(&self) -> &[String] { self.extras.grapheme_pool() }
+    pub fn grapheme_pool(&self) -> &[String] {
+        self.extras.grapheme_pool()
+    }
 
     #[cfg(test)]
-    pub(crate) fn modes_mut(&mut self) -> &mut TerminalModes { &mut self.modes }
+    pub(crate) fn modes_mut(&mut self) -> &mut TerminalModes {
+        &mut self.modes
+    }
 
     pub fn collect_visible_extras<'a>(
         &'a self,
@@ -107,12 +136,8 @@ impl PaneGrid {
         screen_ul: &mut std::collections::HashMap<(usize, usize), u32>,
         screen_links: &mut std::collections::HashMap<(usize, usize), &'a str>,
     ) {
-        self.extras.collect_visible(
-            &self.screen.row_map,
-            rect,
-            screen_ul,
-            screen_links,
-        );
+        self.extras
+            .collect_visible(&self.screen.row_map, rect, screen_ul, screen_links);
     }
 
     pub fn new(size: crate::bsp::GridSize, pty_master_fd: i32) -> Self {
@@ -211,18 +236,12 @@ impl PaneGrid {
             return;
         }
         if self.alt.is_alternate() {
-            self.screen.resize(
-                new_size,
-                &mut self.cursor.pos,
-                None,
-            );
+            self.screen.resize(new_size, &mut self.cursor.pos, None);
             self.alt.resize_saved(new_size, scrollback);
         } else {
-            let scroll_off = self.screen.resize(
-                new_size,
-                &mut self.cursor.pos,
-                Some(scrollback),
-            );
+            let scroll_off = self
+                .screen
+                .resize(new_size, &mut self.cursor.pos, Some(scrollback));
             self.extras.shift_rows_up(scroll_off);
         }
 
@@ -267,7 +286,12 @@ impl PaneGrid {
     }
 
     #[inline(always)]
-    pub fn erase_row_cols(&mut self, row: usize, cols: std::ops::Range<usize>, viewport: &mut Viewport) {
+    pub fn erase_row_cols(
+        &mut self,
+        row: usize,
+        cols: std::ops::Range<usize>,
+        viewport: &mut Viewport,
+    ) {
         if row >= self.screen.height || cols.start >= cols.end {
             return;
         }
@@ -284,7 +308,13 @@ impl PaneGrid {
     }
 
     #[inline(always)]
-    fn finish_scroll_damage(&mut self, top: usize, bottom: usize, cleared: std::ops::Range<usize>, viewport: &mut Viewport) {
+    fn finish_scroll_damage(
+        &mut self,
+        top: usize,
+        bottom: usize,
+        cleared: std::ops::Range<usize>,
+        viewport: &mut Viewport,
+    ) {
         let empty = self.erase_cell();
         for r in cleared {
             let phys_r = self.screen.row_map[r];
@@ -444,7 +474,11 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                 }
             }
 
-            let avail = self.grid.screen.width.saturating_sub(self.grid.cursor.pos.col);
+            let avail = self
+                .grid
+                .screen
+                .width
+                .saturating_sub(self.grid.cursor.pos.col);
             if avail == 0 {
                 break;
             }
@@ -461,12 +495,16 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             if end_idx <= self.grid.screen.cells.len() {
                 // Ahead-of-time check: does this row contain any wide characters?
                 let has_wide = self.grid.is_row_wide(cur_row) && {
-                    if (start_idx > 0 && self.grid.screen.cells[start_idx].flags == FLAG_WIDE_SPACER)
-                        || (end_idx < self.grid.screen.cells.len() && self.grid.screen.cells[end_idx - 1].width == 2)
+                    if (start_idx > 0
+                        && self.grid.screen.cells[start_idx].flags == FLAG_WIDE_SPACER)
+                        || (end_idx < self.grid.screen.cells.len()
+                            && self.grid.screen.cells[end_idx - 1].width == 2)
                     {
                         true
                     } else {
-                        self.grid.screen.cells[start_idx..end_idx].iter().any(|c| c.flags != 0 || c.width > 1)
+                        self.grid.screen.cells[start_idx..end_idx]
+                            .iter()
+                            .any(|c| c.flags != 0 || c.width > 1)
                     }
                 };
 
@@ -476,7 +514,8 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                     let mut offset = 0;
                     let dst = &mut self.grid.screen.cells[start_idx..end_idx];
                     while offset + 4 <= to_write {
-                        let cps = std::simd::Simd::<u8, 4>::from_slice(&chunk[offset..offset + 4]).cast::<u32>();
+                        let cps = std::simd::Simd::<u8, 4>::from_slice(&chunk[offset..offset + 4])
+                            .cast::<u32>();
                         let mut c0 = cell;
                         let mut c1 = cell;
                         let mut c2 = cell;
@@ -501,7 +540,9 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                     let template = self.grid.cursor.pen.ascii_template;
                     for (offset, &b) in chunk.iter().enumerate() {
                         let cell_idx = start_idx + offset;
-                        if self.grid.screen.cells[cell_idx].flags == FLAG_WIDE_SPACER && (self.grid.cursor.pos.col + offset) > 0 {
+                        if self.grid.screen.cells[cell_idx].flags == FLAG_WIDE_SPACER
+                            && (self.grid.cursor.pos.col + offset) > 0
+                        {
                             self.grid.screen.cells[cell_idx - 1] = TerminalCell::default();
                         }
                         let was_wide = self.grid.screen.cells[cell_idx].width == 2;
@@ -515,7 +556,9 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                 }
 
                 self.viewport.damage.mark_row(cur_row);
-                if self.grid.cursor.pen.ascii_template.flags != 0 || self.grid.extras.has_cell_maps() {
+                if self.grid.cursor.pen.ascii_template.flags != 0
+                    || self.grid.extras.has_cell_maps()
+                {
                     let phys_r = self.grid.screen.row_map[cur_row];
                     let base_col = self.grid.cursor.pos.col;
                     for offset in 0..to_write {
@@ -526,7 +569,9 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                 self.grid.last_graphic_char = Some(chunk[to_write - 1] as char);
                 if self.grid.modes.grapheme_clustering() {
                     let phys_r = self.grid.screen.row_map[cur_row];
-                    self.grid.extras.note_grapheme_anchor(phys_r, self.grid.cursor.pos.col.saturating_sub(1));
+                    self.grid
+                        .extras
+                        .note_grapheme_anchor(phys_r, self.grid.cursor.pos.col.saturating_sub(1));
                 }
                 self.viewport.cursor_col = self.grid.cursor.pos.col as u16;
                 self.viewport.cursor_row = cur_row as u16;
@@ -578,10 +623,21 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
         let is_extender = c == '\u{200D}'
             || matches!(c, '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}' | '\u{1F3FB}'..='\u{1F3FF}')
             || char_w == 0;
-        let pending_zwj = self.grid.modes.grapheme_clustering() && self.grid.extras.has_pending_zwj();
+        let pending_zwj =
+            self.grid.modes.grapheme_clustering() && self.grid.extras.has_pending_zwj();
         if self.grid.modes.grapheme_clustering() && (is_extender || pending_zwj) {
-            if self.grid.extras.try_append_grapheme(&mut self.grid.screen.cells, self.grid.screen.width, c) {
-                self.viewport.damage.mark_row(self.grid.cursor.pos.row.min(self.grid.screen.height.saturating_sub(1)));
+            if self.grid.extras.try_append_grapheme(
+                &mut self.grid.screen.cells,
+                self.grid.screen.width,
+                c,
+            ) {
+                self.viewport.damage.mark_row(
+                    self.grid
+                        .cursor
+                        .pos
+                        .row
+                        .min(self.grid.screen.height.saturating_sub(1)),
+                );
                 return;
             }
             if char_w == 0 {
@@ -600,7 +656,8 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
         {
             if char_w == 2 && self.grid.cursor.pos.col + 1 == self.grid.screen.width {
                 // Wide char cannot fit in the final column; blank it out before wrapping
-                let pad_idx = self.grid.row_start(self.grid.cursor.pos.row) + self.grid.cursor.pos.col;
+                let pad_idx =
+                    self.grid.row_start(self.grid.cursor.pos.row) + self.grid.cursor.pos.col;
                 if pad_idx < self.grid.screen.cells.len() {
                     self.grid.screen.cells[pad_idx] = TerminalCell::default();
                     self.viewport.damage.mark_row(self.grid.cursor.pos.row);
@@ -624,7 +681,8 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
         if idx < self.grid.screen.cells.len() {
             // If the cell being overwritten was a wide char spacer (flags == 1),
             // clear the preceding primary cell so it doesn't leave an orphaned wide char.
-            if self.grid.screen.cells[idx].flags == FLAG_WIDE_SPACER && self.grid.cursor.pos.col > 0 {
+            if self.grid.screen.cells[idx].flags == FLAG_WIDE_SPACER && self.grid.cursor.pos.col > 0
+            {
                 self.grid.screen.cells[idx - 1] = TerminalCell::default();
             }
 
@@ -636,15 +694,19 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             cell.width = char_w as u8;
             self.grid.screen.cells[idx] = cell;
             let phys_r = self.grid.screen.row_map[self.grid.cursor.pos.row];
-            self.grid.record_cell_extras(phys_r, self.grid.cursor.pos.col);
+            self.grid
+                .record_cell_extras(phys_r, self.grid.cursor.pos.col);
             if self.grid.modes.grapheme_clustering() {
-                self.grid.extras.note_grapheme_anchor(phys_r, self.grid.cursor.pos.col);
+                self.grid
+                    .extras
+                    .note_grapheme_anchor(phys_r, self.grid.cursor.pos.col);
             }
 
             if char_w == 2 {
                 self.grid.mark_row_wide(self.grid.cursor.pos.row);
                 if idx + 1 < self.grid.screen.cells.len() {
-                    let mut spacer = TerminalCell::new(' ', self.grid.cursor.pen.fg, self.grid.cursor.pen.bg);
+                    let mut spacer =
+                        TerminalCell::new(' ', self.grid.cursor.pen.fg, self.grid.cursor.pen.bg);
                     spacer.attr = self.grid.cursor.pen.attr;
                     spacer.width = 0;
                     spacer.flags = FLAG_WIDE_SPACER;
@@ -726,7 +788,13 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
         .dispatch_apc(payload);
     }
 
-    fn dcs_dispatch(&mut self, params: &CsiParams, intermediates: &[u8], action: u8, payload: &[u8]) {
+    fn dcs_dispatch(
+        &mut self,
+        params: &CsiParams,
+        intermediates: &[u8],
+        action: u8,
+        payload: &[u8],
+    ) {
         DcsApcHandler {
             host: &mut self.grid.host,
             reply: PtyReplyFd(self.grid.pty_master_fd),
@@ -736,12 +804,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
         .dispatch_dcs(params, intermediates, action, payload);
     }
 
-    fn csi_dispatch(
-        &mut self,
-        params: &CsiParams,
-        intermediates: &[u8],
-        action: u8,
-    ) {
+    fn csi_dispatch(&mut self, params: &CsiParams, intermediates: &[u8], action: u8) {
         let is_private = params.has_prefix_question || intermediates.first() == Some(&b'?');
 
         match action {
@@ -750,11 +813,13 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                 let row = params.get(0, 1) as usize;
                 let col = params.get(1, 1) as usize;
                 self.grid.cursor.pos.row = if self.grid.modes.origin_mode() {
-                    (self.grid.screen.scroll_top + row.saturating_sub(1)).min(self.grid.screen.scroll_bottom)
+                    (self.grid.screen.scroll_top + row.saturating_sub(1))
+                        .min(self.grid.screen.scroll_bottom)
                 } else {
                     (row.saturating_sub(1)).min(self.grid.screen.height.saturating_sub(1))
                 };
-                self.grid.cursor.pos.col = (col.saturating_sub(1)).min(self.grid.screen.width.saturating_sub(1));
+                self.grid.cursor.pos.col =
+                    (col.saturating_sub(1)).min(self.grid.screen.width.saturating_sub(1));
                 self.viewport.cursor_col = self.grid.cursor.pos.col as u16;
                 self.viewport.cursor_row = self.grid.cursor.pos.row as u16;
             }
@@ -767,19 +832,26 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             // Cursor Down (CUD) / VPR
             b'B' | b'e' => {
                 let n = params.get(0, 1) as usize;
-                self.grid.cursor.pos.row = (self.grid.cursor.pos.row + n.max(1)).min(self.grid.screen.height.saturating_sub(1));
+                self.grid.cursor.pos.row = (self.grid.cursor.pos.row + n.max(1))
+                    .min(self.grid.screen.height.saturating_sub(1));
                 self.viewport.cursor_row = self.grid.cursor.pos.row as u16;
             }
             // Cursor Forward (CUF) / HPR
             b'C' | b'a' => {
                 let n = params.get(0, 1) as usize;
-                self.grid.cursor.pos.col = (self.grid.cursor.pos.col + n.max(1)).min(self.grid.screen.width.saturating_sub(1));
+                self.grid.cursor.pos.col = (self.grid.cursor.pos.col + n.max(1))
+                    .min(self.grid.screen.width.saturating_sub(1));
                 self.viewport.cursor_col = self.grid.cursor.pos.col as u16;
             }
             // Cursor Back (CUB)
             b'D' => {
                 let n = params.get(0, 1) as usize;
-                let clamped = self.grid.cursor.pos.col.min(self.grid.screen.width.saturating_sub(1));
+                let clamped = self
+                    .grid
+                    .cursor
+                    .pos
+                    .col
+                    .min(self.grid.screen.width.saturating_sub(1));
                 self.grid.cursor.pos.col = clamped.saturating_sub(n.max(1));
                 self.viewport.cursor_col = self.grid.cursor.pos.col as u16;
             }
@@ -787,7 +859,8 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             b'E' => {
                 let n = params.get(0, 1) as usize;
                 self.grid.cursor.pos.col = 0;
-                self.grid.cursor.pos.row = (self.grid.cursor.pos.row + n.max(1)).min(self.grid.screen.height.saturating_sub(1));
+                self.grid.cursor.pos.row = (self.grid.cursor.pos.row + n.max(1))
+                    .min(self.grid.screen.height.saturating_sub(1));
                 self.viewport.cursor_col = 0;
                 self.viewport.cursor_row = self.grid.cursor.pos.row as u16;
             }
@@ -817,7 +890,8 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                         for r in 0..cur_row {
                             self.grid.erase_row_cols(r, 0..w, self.viewport);
                         }
-                        self.grid.erase_row_cols(cur_row, 0..(cur_col + 1), self.viewport);
+                        self.grid
+                            .erase_row_cols(cur_row, 0..(cur_col + 1), self.viewport);
                         self.grid.clear_row_wide(cur_row);
                     }
                     2 => {
@@ -839,7 +913,9 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                 let cur_col = self.grid.cursor.pos.col.min(w.saturating_sub(1));
                 match params.get(0, 0) {
                     0 => self.grid.erase_row_cols(cur_row, cur_col..w, self.viewport),
-                    1 => self.grid.erase_row_cols(cur_row, 0..(cur_col + 1), self.viewport),
+                    1 => self
+                        .grid
+                        .erase_row_cols(cur_row, 0..(cur_col + 1), self.viewport),
                     2 => self.grid.erase_row_cols(cur_row, 0..w, self.viewport),
                     _ => {}
                 }
@@ -847,16 +923,20 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             // Cursor Character Absolute (CHA) / HPA
             b'G' | b'\x60' => {
                 let col = params.get(0, 1) as usize;
-                self.grid.cursor.pos.col = col.saturating_sub(1).min(self.grid.screen.width.saturating_sub(1));
+                self.grid.cursor.pos.col = col
+                    .saturating_sub(1)
+                    .min(self.grid.screen.width.saturating_sub(1));
                 self.viewport.cursor_col = self.grid.cursor.pos.col as u16;
             }
             // Line Position Absolute (VPA)
             b'd' => {
                 let row = params.get(0, 1) as usize;
                 self.grid.cursor.pos.row = if self.grid.modes.origin_mode() {
-                    (self.grid.screen.scroll_top + row.saturating_sub(1)).min(self.grid.screen.scroll_bottom)
+                    (self.grid.screen.scroll_top + row.saturating_sub(1))
+                        .min(self.grid.screen.scroll_bottom)
                 } else {
-                    row.saturating_sub(1).min(self.grid.screen.height.saturating_sub(1))
+                    row.saturating_sub(1)
+                        .min(self.grid.screen.height.saturating_sub(1))
                 };
                 self.viewport.cursor_row = self.grid.cursor.pos.row as u16;
             }
@@ -864,8 +944,14 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             b'r' if !is_private => {
                 let top = params.get(0, 1) as usize;
                 let bot = params.get(1, self.grid.screen.height as u16) as usize;
-                let top = if top == 0 { 0 } else { top.saturating_sub(1) }.min(self.grid.screen.height.saturating_sub(1));
-                let bot = if bot == 0 { self.grid.screen.height.saturating_sub(1) } else { bot.saturating_sub(1) }.min(self.grid.screen.height.saturating_sub(1));
+                let top = if top == 0 { 0 } else { top.saturating_sub(1) }
+                    .min(self.grid.screen.height.saturating_sub(1));
+                let bot = if bot == 0 {
+                    self.grid.screen.height.saturating_sub(1)
+                } else {
+                    bot.saturating_sub(1)
+                }
+                .min(self.grid.screen.height.saturating_sub(1));
                 if top < bot {
                     self.grid.screen.scroll_top = top;
                     self.grid.screen.scroll_bottom = bot;
@@ -883,14 +969,16 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                 let n = params.get(0, 1) as usize;
                 let top = self.grid.screen.scroll_top;
                 let bot = self.grid.screen.scroll_bottom;
-                self.grid.scroll_up_region(top, bot, n.max(1), self.scrollback, self.viewport);
+                self.grid
+                    .scroll_up_region(top, bot, n.max(1), self.scrollback, self.viewport);
             }
             // Scroll Down (SD)
             b'T' => {
                 let n = params.get(0, 1) as usize;
                 let top = self.grid.screen.scroll_top;
                 let bot = self.grid.screen.scroll_bottom;
-                self.grid.scroll_down_region(top, bot, n.max(1), self.viewport);
+                self.grid
+                    .scroll_down_region(top, bot, n.max(1), self.viewport);
             }
             // Insert Line (IL)
             b'L' => {
@@ -958,11 +1046,17 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                         self.write_pty_response(resp.as_bytes());
                     }
                     16 => {
-                        let resp = format!("\x1b[6;{};{}t", self.grid.cell_px.height, self.grid.cell_px.width);
+                        let resp = format!(
+                            "\x1b[6;{};{}t",
+                            self.grid.cell_px.height, self.grid.cell_px.width
+                        );
                         self.write_pty_response(resp.as_bytes());
                     }
                     18 => {
-                        let resp = format!("\x1b[8;{};{}t", self.grid.screen.height, self.grid.screen.width);
+                        let resp = format!(
+                            "\x1b[8;{};{}t",
+                            self.grid.screen.height, self.grid.screen.width
+                        );
                         self.write_pty_response(resp.as_bytes());
                     }
                     _ => {}
@@ -1014,7 +1108,9 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             b'm' if params.has_prefix_greater => {
                 // xterm modifyOtherKeys: CSI > 4 ; <mode> m
                 if params.get(0, 0) == 4 {
-                    self.grid.modes.set_modify_other_keys(params.get(1, 0) as u8);
+                    self.grid
+                        .modes
+                        .set_modify_other_keys(params.get(1, 0) as u8);
                 }
             }
             b'm' => {
@@ -1027,7 +1123,8 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             // Repeat Preceding Graphic Character (REP: \x1b[Ps b)
             b'b' => {
                 if let Some(ch) = self.grid.last_graphic_char {
-                    let count = (params.get(0, 1).max(1) as usize).min(self.grid.screen.width * self.grid.screen.height);
+                    let count = (params.get(0, 1).max(1) as usize)
+                        .min(self.grid.screen.width * self.grid.screen.height);
                     for _ in 0..count {
                         self.print_char(ch);
                     }
@@ -1038,33 +1135,56 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                 if params.has_prefix_greater || intermediates.first() == Some(&b'>') {
                     let response = b"\x1b[>0;10;0c";
                     self.write_pty_response(response);
-                    log::trace!("Replied to DA2 query from PTY fd {}", self.grid.pty_master_fd);
+                    log::trace!(
+                        "Replied to DA2 query from PTY fd {}",
+                        self.grid.pty_master_fd
+                    );
                 } else {
                     let response = b"\x1b[?62;1;2;4;6;9;15;22c";
                     self.write_pty_response(response);
-                    log::trace!("Replied to DA1 query from PTY fd {}", self.grid.pty_master_fd);
+                    log::trace!(
+                        "Replied to DA1 query from PTY fd {}",
+                        self.grid.pty_master_fd
+                    );
                 }
             }
             // Device Status Report (DSR / CPR - \x1b[5n, \x1b[6n, \x1b[?996n)
             b'n' => {
                 let code = params.get(0, 0);
                 if is_private && code == 996 {
-                    let scheme = if self.grid.host.is_light_theme() { 2 } else { 1 };
+                    let scheme = if self.grid.host.is_light_theme() {
+                        2
+                    } else {
+                        1
+                    };
                     let response = format!("\x1b[?997;{}n", scheme);
                     self.write_pty_response(response.as_bytes());
                 } else if code == 5 {
                     let response = b"\x1b[0n";
                     self.write_pty_response(response);
-                    log::trace!("Replied to DSR 5n status query from PTY fd {}", self.grid.pty_master_fd);
+                    log::trace!(
+                        "Replied to DSR 5n status query from PTY fd {}",
+                        self.grid.pty_master_fd
+                    );
                 } else if code == 6 {
-                    let col = self.grid.cursor.pos.col.min(self.grid.screen.width.saturating_sub(1)) + 1;
+                    let col = self
+                        .grid
+                        .cursor
+                        .pos
+                        .col
+                        .min(self.grid.screen.width.saturating_sub(1))
+                        + 1;
                     let response = if is_private {
                         format!("\x1b[?{};{}R", self.grid.cursor.pos.row + 1, col)
                     } else {
                         format!("\x1b[{};{}R", self.grid.cursor.pos.row + 1, col)
                     };
                     self.write_pty_response(response.as_bytes());
-                    log::trace!("Replied to CPR query from PTY fd {}: {}", self.grid.pty_master_fd, response);
+                    log::trace!(
+                        "Replied to CPR query from PTY fd {}: {}",
+                        self.grid.pty_master_fd,
+                        response
+                    );
                 }
             }
             // Save Cursor (ANSI.SYS / SCO: \x1b[s)
@@ -1084,7 +1204,8 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                 && !params.has_prefix_greater
                 && !params.has_prefix_less
                 && !params.has_prefix_equals
-                && intermediates.is_empty() => {
+                && intermediates.is_empty() =>
+            {
                 self.grid.cursor.restore(self.grid.screen.size());
                 self.viewport.sync_cursor(self.grid.cursor.pos);
             }
@@ -1093,7 +1214,11 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                 let flags = self.grid.modes.kitty_query_flags();
                 let response = format!("\x1b[?{}u", flags);
                 self.write_pty_response(response.as_bytes());
-                log::trace!("Replied to Kitty keyboard query from PTY fd {}: {}", self.grid.pty_master_fd, response);
+                log::trace!(
+                    "Replied to Kitty keyboard query from PTY fd {}: {}",
+                    self.grid.pty_master_fd,
+                    response
+                );
             }
             // XTRESTORE (\x1b[? Ps u): restore saved DEC private mode values
             b'u' if is_private => {
@@ -1112,7 +1237,9 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                 self.grid.modes.kitty_pop(params.get(0, 1).max(1) as usize);
             }
             b'u' if params.has_prefix_equals || intermediates.first() == Some(&b'=') => {
-                self.grid.modes.kitty_set(params.get(0, 0) as u8, params.get(1, 1));
+                self.grid
+                    .modes
+                    .kitty_set(params.get(0, 0) as u8, params.get(1, 1));
             }
             // Mode Set/Reset (DECSET / DECRST)
             b'h' if is_private => {
@@ -1195,7 +1322,8 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             b'p' if intermediates.first() == Some(&b'$') => {
                 if is_private {
                     let mode = params.get(0, 0);
-                    let is_known = matches!(mode, 25 | 47 | 1047 | 1049) || TerminalModes::dec_mode_bit(mode).is_some();
+                    let is_known = matches!(mode, 25 | 47 | 1047 | 1049)
+                        || TerminalModes::dec_mode_bit(mode).is_some();
                     let state = if is_known {
                         if self.dec_mode_value(mode) { 1 } else { 2 } // 1 = set, 2 = reset
                     } else {
@@ -1203,7 +1331,11 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                     };
                     let response = format!("\x1b[?{};{}$y", mode, state);
                     self.write_pty_response(response.as_bytes());
-                    log::trace!("Replied to DECRQM query for mode {} -> state {}", mode, state);
+                    log::trace!(
+                        "Replied to DECRQM query for mode {} -> state {}",
+                        mode,
+                        state
+                    );
                 }
             }
             _ => {}

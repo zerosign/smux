@@ -7,10 +7,9 @@ use super::extras::CellExtras;
 pub fn xterm_256_to_rgb(idx: u8) -> u32 {
     if idx < 16 {
         const ANSI16: [u32; 16] = [
-            0x000000FF, 0xCC0000FF, 0x4E9A06FF, 0xC4A000FF,
-            0x3465A4FF, 0x75507BFF, 0x06989AFF, 0xD3D7CFFF,
-            0x555753FF, 0xEF2929FF, 0x8AE234FF, 0xFCE94FFF,
-            0x729FCFFF, 0xAD7FA8FF, 0x34E2E2FF, 0xEEEEECFF,
+            0x000000FF, 0xCC0000FF, 0x4E9A06FF, 0xC4A000FF, 0x3465A4FF, 0x75507BFF, 0x06989AFF,
+            0xD3D7CFFF, 0x555753FF, 0xEF2929FF, 0x8AE234FF, 0xFCE94FFF, 0x729FCFFF, 0xAD7FA8FF,
+            0x34E2E2FF, 0xEEEEECFF,
         ];
         return ANSI16[idx as usize];
     }

@@ -38,7 +38,11 @@ pub mod color {
     #[inline(always)]
     pub const fn unpack_rgb(c: u32) -> Option<(u8, u8, u8)> {
         if (c & TAG_MASK) == TAG_RGB {
-            Some((((c >> 16) & 0xFF) as u8, ((c >> 8) & 0xFF) as u8, (c & 0xFF) as u8))
+            Some((
+                ((c >> 16) & 0xFF) as u8,
+                ((c >> 8) & 0xFF) as u8,
+                (c & 0xFF) as u8,
+            ))
         } else {
             None
         }
@@ -60,10 +64,18 @@ pub mod color {
         match c & TAG_MASK {
             TAG_ANSI => ColorKind::Ansi((c & 0xFF) as u8),
             TAG_256 => ColorKind::Indexed256((c & 0xFF) as u8),
-            TAG_RGB => ColorKind::Rgb(((c >> 16) & 0xFF) as u8, ((c >> 8) & 0xFF) as u8, (c & 0xFF) as u8),
+            TAG_RGB => ColorKind::Rgb(
+                ((c >> 16) & 0xFF) as u8,
+                ((c >> 8) & 0xFF) as u8,
+                (c & 0xFF) as u8,
+            ),
             _ if (c & 0xFF) == 0xFF => {
                 // Legacy RGBA format: (r << 24) | (g << 16) | (b << 8) | 0xFF
-                ColorKind::Rgb(((c >> 24) & 0xFF) as u8, ((c >> 16) & 0xFF) as u8, ((c >> 8) & 0xFF) as u8)
+                ColorKind::Rgb(
+                    ((c >> 24) & 0xFF) as u8,
+                    ((c >> 16) & 0xFF) as u8,
+                    ((c >> 8) & 0xFF) as u8,
+                )
             }
             _ => ColorKind::Default,
         }
@@ -267,16 +279,25 @@ mod tests {
 
         // 256 color FG (196) -> \x1b[38;5;196m
         pen.sync(color::indexed256(196), color::ansi(8), 0, &mut out);
-        assert_eq!(std::str::from_utf8(out.as_slice()).unwrap(), "\x1b[38;5;196m");
+        assert_eq!(
+            std::str::from_utf8(out.as_slice()).unwrap(),
+            "\x1b[38;5;196m"
+        );
         out.clear();
 
         // 24-bit TrueColor FG and BG -> \x1b[38;2;...m\x1b[48;2;...m
         pen.sync(color::rgb(10, 20, 30), color::rgb(40, 50, 60), 0, &mut out);
-        assert_eq!(std::str::from_utf8(out.as_slice()).unwrap(), "\x1b[38;2;10;20;30m\x1b[48;2;40;50;60m");
+        assert_eq!(
+            std::str::from_utf8(out.as_slice()).unwrap(),
+            "\x1b[38;2;10;20;30m\x1b[48;2;40;50;60m"
+        );
         out.clear();
 
         // Reset to default
         pen.sync(color::DEFAULT_FG, color::DEFAULT_BG, 0, &mut out);
-        assert_eq!(std::str::from_utf8(out.as_slice()).unwrap(), "\x1b[39m\x1b[49m");
+        assert_eq!(
+            std::str::from_utf8(out.as_slice()).unwrap(),
+            "\x1b[39m\x1b[49m"
+        );
     }
 }

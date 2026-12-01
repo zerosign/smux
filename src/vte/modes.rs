@@ -1,9 +1,9 @@
 use crate::cell::TerminalCell;
 use crate::compositor::Viewport;
 
+use super::ReplySink;
 use super::host::HostBridge;
 use super::screen::{CursorState, SavedPrimaryGrid, ScreenBuffer, ScreenMode};
-use super::ReplySink;
 
 pub(super) mod mode_bits {
     pub(crate) const MOUSE_REPORTING: u32 = 1 << 0;
@@ -29,19 +29,71 @@ struct ModeSpec {
 }
 
 const MODE_SPECS: &[ModeSpec] = &[
-    ModeSpec { dec_num: 1, bit: mode_bits::CURSOR_KEY_MODE, reset_on_soft: true },
-    ModeSpec { dec_num: 6, bit: mode_bits::ORIGIN_MODE, reset_on_soft: true },
-    ModeSpec { dec_num: 7, bit: mode_bits::AUTO_WRAP, reset_on_soft: true },
-    ModeSpec { dec_num: 1000, bit: mode_bits::MOUSE_REPORTING, reset_on_soft: true },
-    ModeSpec { dec_num: 1002, bit: mode_bits::MOUSE_REPORTING, reset_on_soft: true },
-    ModeSpec { dec_num: 1003, bit: mode_bits::MOUSE_REPORTING, reset_on_soft: true },
-    ModeSpec { dec_num: 1004, bit: mode_bits::FOCUS_REPORTING, reset_on_soft: true },
-    ModeSpec { dec_num: 1006, bit: mode_bits::MOUSE_REPORTING, reset_on_soft: true },
-    ModeSpec { dec_num: 2004, bit: mode_bits::BRACKETED_PASTE, reset_on_soft: true },
-    ModeSpec { dec_num: 2026, bit: mode_bits::SYNC_OUTPUT, reset_on_soft: false },
-    ModeSpec { dec_num: 2027, bit: mode_bits::GRAPHEME_CLUSTERING, reset_on_soft: true },
-    ModeSpec { dec_num: 2031, bit: mode_bits::COLOR_SCHEME_REPORTING, reset_on_soft: true },
-    ModeSpec { dec_num: 2048, bit: mode_bits::IN_BAND_RESIZE, reset_on_soft: true },
+    ModeSpec {
+        dec_num: 1,
+        bit: mode_bits::CURSOR_KEY_MODE,
+        reset_on_soft: true,
+    },
+    ModeSpec {
+        dec_num: 6,
+        bit: mode_bits::ORIGIN_MODE,
+        reset_on_soft: true,
+    },
+    ModeSpec {
+        dec_num: 7,
+        bit: mode_bits::AUTO_WRAP,
+        reset_on_soft: true,
+    },
+    ModeSpec {
+        dec_num: 1000,
+        bit: mode_bits::MOUSE_REPORTING,
+        reset_on_soft: true,
+    },
+    ModeSpec {
+        dec_num: 1002,
+        bit: mode_bits::MOUSE_REPORTING,
+        reset_on_soft: true,
+    },
+    ModeSpec {
+        dec_num: 1003,
+        bit: mode_bits::MOUSE_REPORTING,
+        reset_on_soft: true,
+    },
+    ModeSpec {
+        dec_num: 1004,
+        bit: mode_bits::FOCUS_REPORTING,
+        reset_on_soft: true,
+    },
+    ModeSpec {
+        dec_num: 1006,
+        bit: mode_bits::MOUSE_REPORTING,
+        reset_on_soft: true,
+    },
+    ModeSpec {
+        dec_num: 2004,
+        bit: mode_bits::BRACKETED_PASTE,
+        reset_on_soft: true,
+    },
+    ModeSpec {
+        dec_num: 2026,
+        bit: mode_bits::SYNC_OUTPUT,
+        reset_on_soft: false,
+    },
+    ModeSpec {
+        dec_num: 2027,
+        bit: mode_bits::GRAPHEME_CLUSTERING,
+        reset_on_soft: true,
+    },
+    ModeSpec {
+        dec_num: 2031,
+        bit: mode_bits::COLOR_SCHEME_REPORTING,
+        reset_on_soft: true,
+    },
+    ModeSpec {
+        dec_num: 2048,
+        bit: mode_bits::IN_BAND_RESIZE,
+        reset_on_soft: true,
+    },
 ];
 
 const fn soft_reset_mask() -> u32 {
@@ -102,25 +154,45 @@ impl TerminalModes {
     }
 
     #[inline(always)]
-    pub fn mouse_reporting(&self) -> bool { self.has(mode_bits::MOUSE_REPORTING) }
+    pub fn mouse_reporting(&self) -> bool {
+        self.has(mode_bits::MOUSE_REPORTING)
+    }
     #[inline(always)]
-    pub fn cursor_key_mode(&self) -> bool { self.has(mode_bits::CURSOR_KEY_MODE) }
+    pub fn cursor_key_mode(&self) -> bool {
+        self.has(mode_bits::CURSOR_KEY_MODE)
+    }
     #[inline(always)]
-    pub fn bracketed_paste(&self) -> bool { self.has(mode_bits::BRACKETED_PASTE) }
+    pub fn bracketed_paste(&self) -> bool {
+        self.has(mode_bits::BRACKETED_PASTE)
+    }
     #[inline(always)]
-    pub fn focus_reporting(&self) -> bool { self.has(mode_bits::FOCUS_REPORTING) }
+    pub fn focus_reporting(&self) -> bool {
+        self.has(mode_bits::FOCUS_REPORTING)
+    }
     #[inline(always)]
-    pub fn sync_output(&self) -> bool { self.has(mode_bits::SYNC_OUTPUT) }
+    pub fn sync_output(&self) -> bool {
+        self.has(mode_bits::SYNC_OUTPUT)
+    }
     #[inline(always)]
-    pub fn color_scheme_reporting(&self) -> bool { self.has(mode_bits::COLOR_SCHEME_REPORTING) }
+    pub fn color_scheme_reporting(&self) -> bool {
+        self.has(mode_bits::COLOR_SCHEME_REPORTING)
+    }
     #[inline(always)]
-    pub(super) fn auto_wrap(&self) -> bool { self.has(mode_bits::AUTO_WRAP) }
+    pub(super) fn auto_wrap(&self) -> bool {
+        self.has(mode_bits::AUTO_WRAP)
+    }
     #[inline(always)]
-    pub(super) fn origin_mode(&self) -> bool { self.has(mode_bits::ORIGIN_MODE) }
+    pub(super) fn origin_mode(&self) -> bool {
+        self.has(mode_bits::ORIGIN_MODE)
+    }
     #[inline(always)]
-    pub(super) fn in_band_resize(&self) -> bool { self.has(mode_bits::IN_BAND_RESIZE) }
+    pub(super) fn in_band_resize(&self) -> bool {
+        self.has(mode_bits::IN_BAND_RESIZE)
+    }
     #[inline(always)]
-    pub(super) fn grapheme_clustering(&self) -> bool { self.has(mode_bits::GRAPHEME_CLUSTERING) }
+    pub(super) fn grapheme_clustering(&self) -> bool {
+        self.has(mode_bits::GRAPHEME_CLUSTERING)
+    }
 
     #[cfg(test)]
     pub(crate) fn set_focus_reporting(&mut self, enable: bool) {
@@ -150,7 +222,11 @@ impl TerminalModes {
     }
 
     pub(super) fn xtrestore(&self, mode: u16) -> Option<bool> {
-        self.xtsaved_dec.iter().rev().find(|(m, _)| *m == mode).map(|&(_, v)| v)
+        self.xtsaved_dec
+            .iter()
+            .rev()
+            .find(|(m, _)| *m == mode)
+            .map(|&(_, v)| v)
     }
 
     #[inline(always)]

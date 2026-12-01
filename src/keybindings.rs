@@ -36,7 +36,9 @@ pub struct PrefixTable {
 
 impl PrefixTable {
     pub const fn new() -> Self {
-        Self { actions: [None; 128] }
+        Self {
+            actions: [None; 128],
+        }
     }
 
     pub fn bind(&mut self, ascii: char, action: Action) {
@@ -172,7 +174,10 @@ mod tests {
         let mut engine = TmuxKeybindingEngine::default_tmux();
 
         // Fast path typing
-        assert_eq!(engine.process_byte(b'a'), Some(InputEvent::PassThrough(b'a')));
+        assert_eq!(
+            engine.process_byte(b'a'),
+            Some(InputEvent::PassThrough(b'a'))
+        );
         assert_eq!(engine.state, KeyState::Normal);
 
         // Prefix key
@@ -180,33 +185,60 @@ mod tests {
         assert_eq!(engine.state, KeyState::PrefixActive);
 
         // Vertical split
-        assert_eq!(engine.process_byte(b'%'), Some(InputEvent::Execute(Action::SplitVertical)));
+        assert_eq!(
+            engine.process_byte(b'%'),
+            Some(InputEvent::Execute(Action::SplitVertical))
+        );
         assert_eq!(engine.state, KeyState::Normal);
 
         // Enter copy mode
         assert_eq!(engine.process_byte(0x02), None);
-        assert_eq!(engine.process_byte(b'['), Some(InputEvent::Execute(Action::EnterCopyMode)));
+        assert_eq!(
+            engine.process_byte(b'['),
+            Some(InputEvent::Execute(Action::EnterCopyMode))
+        );
 
         // Choose Tree (Ctrl+B w)
         assert_eq!(engine.process_byte(0x02), None);
-        assert_eq!(engine.process_byte(b'w'), Some(InputEvent::Execute(Action::ChooseTree)));
+        assert_eq!(
+            engine.process_byte(b'w'),
+            Some(InputEvent::Execute(Action::ChooseTree))
+        );
 
         // Rename Tab (Ctrl+B r / R / ,)
         assert_eq!(engine.process_byte(0x02), None);
-        assert_eq!(engine.process_byte(b'r'), Some(InputEvent::Execute(Action::RenameTab)));
+        assert_eq!(
+            engine.process_byte(b'r'),
+            Some(InputEvent::Execute(Action::RenameTab))
+        );
         assert_eq!(engine.process_byte(0x02), None);
-        assert_eq!(engine.process_byte(b'R'), Some(InputEvent::Execute(Action::RenameTab)));
+        assert_eq!(
+            engine.process_byte(b'R'),
+            Some(InputEvent::Execute(Action::RenameTab))
+        );
         assert_eq!(engine.process_byte(0x02), None);
-        assert_eq!(engine.process_byte(b','), Some(InputEvent::Execute(Action::RenameTab)));
+        assert_eq!(
+            engine.process_byte(b','),
+            Some(InputEvent::Execute(Action::RenameTab))
+        );
 
         // Force close pane (Ctrl+B x); graceful close moved to Ctrl+B X
         assert_eq!(engine.process_byte(0x02), None);
-        assert_eq!(engine.process_byte(b'x'), Some(InputEvent::Execute(Action::ForceClosePane)));
+        assert_eq!(
+            engine.process_byte(b'x'),
+            Some(InputEvent::Execute(Action::ForceClosePane))
+        );
         assert_eq!(engine.process_byte(0x02), None);
-        assert_eq!(engine.process_byte(b'X'), Some(InputEvent::Execute(Action::ClosePane)));
+        assert_eq!(
+            engine.process_byte(b'X'),
+            Some(InputEvent::Execute(Action::ClosePane))
+        );
 
         // Double prefix sends literal 0x02
         assert_eq!(engine.process_byte(0x02), None);
-        assert_eq!(engine.process_byte(0x02), Some(InputEvent::PassThrough(0x02)));
+        assert_eq!(
+            engine.process_byte(0x02),
+            Some(InputEvent::PassThrough(0x02))
+        );
     }
 }

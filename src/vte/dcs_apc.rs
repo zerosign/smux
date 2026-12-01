@@ -3,8 +3,8 @@ use std::sync::OnceLock;
 use crate::bsp::GridPos;
 use crate::parser::CsiParams;
 
-use super::host::{HostBridge, HostEvent};
 use super::ReplySink;
+use super::host::{HostBridge, HostEvent};
 
 pub(super) fn host_supports_kitty_graphics() -> bool {
     static SUPPORTED: OnceLock<bool> = OnceLock::new();
@@ -80,13 +80,25 @@ impl<'a, R: ReplySink> DcsApcHandler<'a, R> {
                     self.reply.write_reply(resp.as_bytes());
                 }
             } else {
-                self.host.push_event(HostEvent::ApcForward(payload.to_vec()));
+                self.host
+                    .push_event(HostEvent::ApcForward(payload.to_vec()));
             }
-            log::trace!("Kitty Graphics APC action={} id={} ({} bytes)", action as char, id, payload.len());
+            log::trace!(
+                "Kitty Graphics APC action={} id={} ({} bytes)",
+                action as char,
+                id,
+                payload.len()
+            );
         }
     }
 
-    pub(super) fn dispatch_dcs(&mut self, params: &CsiParams, intermediates: &[u8], action: u8, payload: &[u8]) {
+    pub(super) fn dispatch_dcs(
+        &mut self,
+        params: &CsiParams,
+        intermediates: &[u8],
+        action: u8,
+        payload: &[u8],
+    ) {
         // Sixel Graphics: DCS P1 ; P2 ; P3 q <sixel_data> ST
         if intermediates.is_empty() && action == b'q' {
             let mut seq = Vec::with_capacity(payload.len() + 24);

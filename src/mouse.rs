@@ -101,14 +101,12 @@ fn parse_next_u16(buf: &[u8], cursor: &mut usize) -> Option<u16> {
     let mut val: u16 = 0;
     let start = *cursor;
     while *cursor < buf.len() && buf[*cursor].is_ascii_digit() {
-        val = val.checked_mul(10)?.checked_add((buf[*cursor] - b'0') as u16)?;
+        val = val
+            .checked_mul(10)?
+            .checked_add((buf[*cursor] - b'0') as u16)?;
         *cursor += 1;
     }
-    if *cursor == start {
-        None
-    } else {
-        Some(val)
-    }
+    if *cursor == start { None } else { Some(val) }
 }
 
 pub fn virtualize_mouse_for_pane(event: &MouseEvent, pane_rect: Rect) -> Option<String> {
@@ -122,7 +120,10 @@ pub fn virtualize_mouse_for_pane(event: &MouseEvent, pane_rect: Rect) -> Option<
         MouseEventKind::Drag(b) => b.sgr_code() + 32,
         MouseEventKind::Move => 35,
     };
-    Some(format!("\x1b[<{};{};{}{}", btn_code, local.col, local.row, trailer))
+    Some(format!(
+        "\x1b[<{};{};{}{}",
+        btn_code, local.col, local.row, trailer
+    ))
 }
 
 #[cfg(test)]
@@ -151,8 +152,12 @@ mod tests {
         // Test WheelDown virtualization
         let wheel_down_input = b"\x1b[<65;20;10M";
         let (wheel_down_evt, _) = parse_sgr_mouse(wheel_down_input).unwrap();
-        assert_eq!(wheel_down_evt.kind, MouseEventKind::Press(MouseButton::WheelDown));
-        let wheel_down_virt = virtualize_mouse_for_pane(&wheel_down_evt, Rect::new(10, 5, 40, 20)).unwrap();
+        assert_eq!(
+            wheel_down_evt.kind,
+            MouseEventKind::Press(MouseButton::WheelDown)
+        );
+        let wheel_down_virt =
+            virtualize_mouse_for_pane(&wheel_down_evt, Rect::new(10, 5, 40, 20)).unwrap();
         assert_eq!(wheel_down_virt, "\x1b[<65;10;5M");
     }
 }

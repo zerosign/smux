@@ -2,9 +2,9 @@ use std::io;
 use std::os::fd::OwnedFd;
 use std::os::unix::process::CommandExt;
 
-use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
-use rustix::pty::{ioctl_tiocgptpeer, openpt, unlockpt, OpenptFlags};
-use rustix::termios::{tcgetattr, tcsetattr, tcsetwinsize, OptionalActions, Termios, Winsize};
+use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+use rustix::pty::{OpenptFlags, ioctl_tiocgptpeer, openpt, unlockpt};
+use rustix::termios::{OptionalActions, Termios, Winsize, tcgetattr, tcsetattr, tcsetwinsize};
 
 pub struct PtyPair {
     pub master: OwnedFd,
@@ -107,7 +107,9 @@ impl TerminalGuard {
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         // Exit alternate screen, disable bracketed paste, restore cursor, disable SGR mouse, reset title
-        print!("\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?2004l\x1b[?25h\x1b[0 q\x1b[?1049l\x1b]2;\x07");
+        print!(
+            "\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?2004l\x1b[?25h\x1b[0 q\x1b[?1049l\x1b]2;\x07"
+        );
         let _ = io::Write::flush(&mut io::stdout());
         let _ = tcsetattr(
             rustix::stdio::stdin(),

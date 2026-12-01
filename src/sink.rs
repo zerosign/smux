@@ -1,7 +1,7 @@
+use rustix::event::{PollFd, PollFlags, poll};
+use rustix::io::{Errno, write, writev};
 use std::io::{self, IoSlice};
 use std::os::fd::OwnedFd;
-use rustix::event::{poll, PollFd, PollFlags};
-use rustix::io::{write, writev, Errno};
 
 use crate::cursor::{CursorStyle, PhysicalCursor};
 use crate::pen::Pen;
@@ -171,19 +171,11 @@ impl<'a> FrameScope<'a> {
         self.cursor.invalidate();
     }
 
-    pub fn finish(
-        mut self,
-        target_pos: crate::bsp::Pos,
-        target_style: CursorStyle,
-    ) {
+    pub fn finish(mut self, target_pos: crate::bsp::Pos, target_style: CursorStyle) {
         self.finish_internal(target_pos, target_style);
     }
 
-    fn finish_internal(
-        &mut self,
-        target_pos: crate::bsp::Pos,
-        target_style: CursorStyle,
-    ) {
+    fn finish_internal(&mut self, target_pos: crate::bsp::Pos, target_style: CursorStyle) {
         if self.finished {
             return;
         }

@@ -1,11 +1,11 @@
 use std::path::PathBuf;
 
 use crate::bsp::GridPos;
-use crate::osc_7501::{parse_osc_7501, PaneRecordStore};
+use crate::osc_7501::{PaneRecordStore, parse_osc_7501};
 
+use super::ReplySink;
 use super::extras::CellExtras;
 use super::screen::CursorState;
-use super::ReplySink;
 
 /// Frame-transient host-terminal output event emitted during PTY parsing and drained on render.
 #[derive(Debug, PartialEq, Eq)]
@@ -44,13 +44,21 @@ impl HostBridge {
         std::mem::take(&mut self.sixel_cleared)
     }
     #[inline(always)]
-    pub fn cwd(&self) -> Option<&PathBuf> { self.cwd.as_ref() }
+    pub fn cwd(&self) -> Option<&PathBuf> {
+        self.cwd.as_ref()
+    }
     #[inline(always)]
-    pub fn osc9_progress(&self) -> Option<(u8, u8)> { self.osc9_progress }
+    pub fn osc9_progress(&self) -> Option<(u8, u8)> {
+        self.osc9_progress
+    }
     #[inline(always)]
-    pub fn is_light_theme(&self) -> bool { self.is_light_theme }
+    pub fn is_light_theme(&self) -> bool {
+        self.is_light_theme
+    }
     #[inline(always)]
-    pub fn set_light_theme(&mut self, is_light: bool) { self.is_light_theme = is_light; }
+    pub fn set_light_theme(&mut self, is_light: bool) {
+        self.is_light_theme = is_light;
+    }
     #[inline(always)]
     pub fn drain_events(&mut self) -> std::vec::Drain<'_, HostEvent> {
         self.pending_events.drain(..)
@@ -71,11 +79,17 @@ impl HostBridge {
     }
 
     #[cfg(test)]
-    pub(crate) fn semantic_prompts(&self) -> &[(usize, u8, Option<i32>)] { &self.semantic_prompts }
+    pub(crate) fn semantic_prompts(&self) -> &[(usize, u8, Option<i32>)] {
+        &self.semantic_prompts
+    }
     #[cfg(test)]
-    pub(crate) fn pointer_shape(&self) -> Option<&str> { self.pointer_shape.as_deref() }
+    pub(crate) fn pointer_shape(&self) -> Option<&str> {
+        self.pointer_shape.as_deref()
+    }
     #[cfg(test)]
-    pub(crate) fn pending_events(&self) -> &[HostEvent] { &self.pending_events }
+    pub(crate) fn pending_events(&self) -> &[HostEvent] {
+        &self.pending_events
+    }
 
     pub fn clear_on_reset(&mut self) {
         let is_light = self.is_light_theme;
@@ -117,28 +131,50 @@ impl<'a, R: ReplySink> OscHandler<'a, R> {
             }
             8 => {
                 // OSC 8: Hyperlinks (\x1b]8;<params>;<uri>\x1b\)
-                let Ok(s) = std::str::from_utf8(payload) else { return; };
-                let Some((_params, uri)) = s.split_once(';') else { return; };
+                let Ok(s) = std::str::from_utf8(payload) else {
+                    return;
+                };
+                let Some((_params, uri)) = s.split_once(';') else {
+                    return;
+                };
                 self.extras.set_hyperlink(uri);
                 self.sync_pen_flags();
             }
             9 => {
                 // OSC 9;4;<state>[;<progress>] — ConEmu/WT Progress Bar
-                let Ok(s) = std::str::from_utf8(payload) else { return; };
+                let Ok(s) = std::str::from_utf8(payload) else {
+                    return;
+                };
                 let mut parts = s.split(';');
                 if parts.next() != Some("4") {
                     return;
                 }
-                let Some(state) = parts.next().and_then(|v| v.parse::<u8>().ok()) else { return; };
-                let progress = parts.next().and_then(|v| v.parse::<u8>().ok()).unwrap_or(0).min(100);
-                self.host.osc9_progress = if state == 0 { None } else { Some((state, progress)) };
+                let Some(state) = parts.next().and_then(|v| v.parse::<u8>().ok()) else {
+                    return;
+                };
+                let progress = parts
+                    .next()
+                    .and_then(|v| v.parse::<u8>().ok())
+                    .unwrap_or(0)
+                    .min(100);
+                self.host.osc9_progress = if state == 0 {
+                    None
+                } else {
+                    Some((state, progress))
+                };
             }
             133 => {
                 // OSC 133: Semantic Prompts (A, B, C, D[;code], L)
-                let Ok(s) = std::str::from_utf8(payload) else { return; };
+                let Ok(s) = std::str::from_utf8(payload) else {
+                    return;
+                };
                 let mut parts = s.split(';');
-                let Some(kind_str) = parts.next() else { return; };
-                let Some(&kind) = kind_str.as_bytes().first() else { return; };
+                let Some(kind_str) = parts.next() else {
+                    return;
+                };
+                let Some(&kind) = kind_str.as_bytes().first() else {
+                    return;
+                };
                 let exit_code = if kind == b'D' {
                     parts.next().and_then(|c| c.parse::<i32>().ok())
                 } else {
@@ -152,7 +188,9 @@ impl<'a, R: ReplySink> OscHandler<'a, R> {
             }
             777 => {
                 // OSC 777;notify;<title>;<message>
-                let Ok(s) = std::str::from_utf8(payload) else { return; };
+                let Ok(s) = std::str::from_utf8(payload) else {
+                    return;
+                };
                 let mut parts = s.splitn(3, ';');
                 if parts.next() != Some("notify") {
                     return;
@@ -163,8 +201,12 @@ impl<'a, R: ReplySink> OscHandler<'a, R> {
             }
             52 => {
                 // OSC 52: Clipboard Manipulation (\x1b]52;c;<base64>\x1b\ or query \x1b]52;c;?\x1b\)
-                let Ok(s) = std::str::from_utf8(payload) else { return; };
-                let Some((target, data)) = s.split_once(';') else { return; };
+                let Ok(s) = std::str::from_utf8(payload) else {
+                    return;
+                };
+                let Some((target, data)) = s.split_once(';') else {
+                    return;
+                };
                 if data == "?" {
                     let response = format!("\x1b]52;{};\x1b\\", target);
                     self.reply.write_reply(response.as_bytes());
@@ -179,7 +221,11 @@ impl<'a, R: ReplySink> OscHandler<'a, R> {
                 // OSC 22: Pointer shape (Foot / Kitty / Neovim)
                 if let Ok(shape) = std::str::from_utf8(payload) {
                     let shape_s = shape.to_string();
-                    self.host.pointer_shape = if shape_s.is_empty() { None } else { Some(shape_s.clone()) };
+                    self.host.pointer_shape = if shape_s.is_empty() {
+                        None
+                    } else {
+                        Some(shape_s.clone())
+                    };
                     self.host.push_event(HostEvent::PointerShape(shape_s));
                 }
             }
@@ -190,7 +236,8 @@ impl<'a, R: ReplySink> OscHandler<'a, R> {
             }
             11 => {
                 if payload == b"?" {
-                    let (r, g, b) = crate::pen::color::unpack_rgb(self.cursor.pen.bg).unwrap_or((0, 0, 0));
+                    let (r, g, b) =
+                        crate::pen::color::unpack_rgb(self.cursor.pen.bg).unwrap_or((0, 0, 0));
                     let response = format!(
                         "\x1b]11;rgb:{:02x}{:02x}/{:02x}{:02x}/{:02x}{:02x}\x1b\\",
                         r, r, g, g, b, b
@@ -213,11 +260,7 @@ pub fn parse_osc_7_path(uri: &str) -> Option<PathBuf> {
 
     let decoded = url_decode(path_str);
     let p = PathBuf::from(decoded);
-    if p.is_absolute() {
-        Some(p)
-    } else {
-        None
-    }
+    if p.is_absolute() { Some(p) } else { None }
 }
 
 fn url_decode(s: &str) -> String {

@@ -157,11 +157,17 @@ impl CellExtras {
     }
 
     #[cfg(test)]
-    pub(crate) fn ul_color(&self) -> u32 { self.ul_color }
+    pub(crate) fn ul_color(&self) -> u32 {
+        self.ul_color
+    }
     #[cfg(test)]
-    pub(crate) fn active_hyperlink(&self) -> Option<u16> { self.active_hyperlink }
+    pub(crate) fn active_hyperlink(&self) -> Option<u16> {
+        self.active_hyperlink
+    }
     #[cfg(test)]
-    pub(crate) fn hyperlinks(&self) -> &[String] { &self.hyperlinks }
+    pub(crate) fn hyperlinks(&self) -> &[String] {
+        &self.hyperlinks
+    }
 
     #[inline(always)]
     pub fn clear_row(&mut self, phys_r: usize) {

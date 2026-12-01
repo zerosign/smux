@@ -46,7 +46,10 @@ impl Default for CellPx {
 }
 
 impl CellPx {
-    pub const DEFAULT: Self = Self { width: 8, height: 16 };
+    pub const DEFAULT: Self = Self {
+        width: 8,
+        height: 16,
+    };
 
     #[inline(always)]
     pub const fn new(width: u16, height: u16) -> Self {
@@ -127,7 +130,12 @@ pub struct Rect {
 
 impl Rect {
     pub const fn new(x: u16, y: u16, width: u16, height: u16) -> Self {
-        Self { x, y, width, height }
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
     }
 
     #[inline(always)]
@@ -286,9 +294,14 @@ impl std::fmt::Display for BspError {
         match self {
             BspError::TargetNotFound(id) => write!(f, "Target pane {id} not found"),
             BspError::PaneTooSmall { axis, available } => {
-                write!(f, "Pane space {available} too small to split along {axis:?}")
+                write!(
+                    f,
+                    "Pane space {available} too small to split along {axis:?}"
+                )
             }
-            BspError::NoParentSplit(id) => write!(f, "Target pane {id} has no parent split to toggle"),
+            BspError::NoParentSplit(id) => {
+                write!(f, "Target pane {id} has no parent split to toggle")
+            }
         }
     }
 }
@@ -351,7 +364,8 @@ impl BspArena {
             BspNode::Empty => false,
             BspNode::Leaf { pane_id, .. } => *pane_id == target_pane_id,
             BspNode::Split { left, right, .. } => {
-                self.contains_pane(*left, target_pane_id) || self.contains_pane(*right, target_pane_id)
+                self.contains_pane(*left, target_pane_id)
+                    || self.contains_pane(*right, target_pane_id)
             }
         }
     }
@@ -419,7 +433,13 @@ impl BspArena {
 
         let parent_node = self.nodes[parent_idx].clone();
         let (sibling_idx, parent_rect, grand_parent) = match parent_node {
-            BspNode::Split { left, right, rect, parent, .. } => {
+            BspNode::Split {
+                left,
+                right,
+                rect,
+                parent,
+                ..
+            } => {
                 let sib = if left == leaf_idx { right } else { left };
                 (sib, rect, parent)
             }
@@ -556,13 +576,24 @@ impl BspArena {
         self.find_divider_in_node(self.root, col, row)
     }
 
-    fn find_divider_in_node(&self, node_idx: NodeId, col: u16, row: u16) -> Option<(NodeId, SplitAxis)> {
+    fn find_divider_in_node(
+        &self,
+        node_idx: NodeId,
+        col: u16,
+        row: u16,
+    ) -> Option<(NodeId, SplitAxis)> {
         if node_idx >= self.nodes.len() {
             return None;
         }
         match &self.nodes[node_idx] {
             BspNode::Empty | BspNode::Leaf { .. } => None,
-            BspNode::Split { axis, left, right, rect, .. } => {
+            BspNode::Split {
+                axis,
+                left,
+                right,
+                rect,
+                ..
+            } => {
                 let left_id = *left;
                 let right_id = *right;
                 let left_rect = self.nodes[left_id].rect();
@@ -600,7 +631,9 @@ impl BspArena {
             return;
         }
         let (rect, axis) = match &mut self.nodes[node_idx] {
-            BspNode::Split { ratio, rect, axis, .. } => {
+            BspNode::Split {
+                ratio, rect, axis, ..
+            } => {
                 let available = match axis {
                     SplitAxis::Vertical => rect.width.saturating_sub(1),
                     SplitAxis::Horizontal => rect.height.saturating_sub(1),
@@ -644,7 +677,10 @@ impl BspArena {
                 None
             }
         } {
-            if let BspNode::Split { axis, ratio, rect, .. } = self.nodes[parent_idx] {
+            if let BspNode::Split {
+                axis, ratio, rect, ..
+            } = self.nodes[parent_idx]
+            {
                 if axis == target_axis {
                     let available = match axis {
                         SplitAxis::Vertical => rect.width.saturating_sub(1),
@@ -687,14 +723,23 @@ impl BspArena {
         }
         match self.nodes[node_idx] {
             BspNode::Empty => {}
-            BspNode::Leaf { pane_id, parent, .. } => {
+            BspNode::Leaf {
+                pane_id, parent, ..
+            } => {
                 self.nodes[node_idx] = BspNode::Leaf {
                     pane_id,
                     parent,
                     rect: bounds,
                 };
             }
-            BspNode::Split { axis, ratio, parent, left, right, .. } => {
+            BspNode::Split {
+                axis,
+                ratio,
+                parent,
+                left,
+                right,
+                ..
+            } => {
                 let (rect1, rect2) = bounds.split_with_divider(axis, ratio);
                 self.nodes[node_idx] = BspNode::Split {
                     axis,
@@ -753,7 +798,10 @@ mod tests {
     #[test]
     fn test_bsp_arena_index_split_and_pruning() {
         let mut arena = BspArena::new(1, Rect::new(0, 0, 120, 40));
-        assert_eq!(arena.collect_leaf_rects(), vec![(1, Rect::new(0, 0, 120, 40))]);
+        assert_eq!(
+            arena.collect_leaf_rects(),
+            vec![(1, Rect::new(0, 0, 120, 40))]
+        );
 
         let (r1, r2) = arena.split_pane(1, 2, SplitAxis::Horizontal, 0.5).unwrap();
         assert_eq!(r1, Rect::new(0, 0, 120, 20));
@@ -771,7 +819,10 @@ mod tests {
 
         let active2 = arena.remove_pane(2);
         assert_eq!(active2, Some(1));
-        assert_eq!(arena.collect_leaf_rects(), vec![(1, Rect::new(0, 0, 120, 40))]);
+        assert_eq!(
+            arena.collect_leaf_rects(),
+            vec![(1, Rect::new(0, 0, 120, 40))]
+        );
     }
 
     #[test]
@@ -783,7 +834,10 @@ mod tests {
         assert_eq!(r2.x, 61);
 
         // Divider is at col 60, rows 0..40
-        assert_eq!(arena.find_divider_at(60, 10), Some((arena.root, SplitAxis::Vertical)));
+        assert_eq!(
+            arena.find_divider_at(60, 10),
+            Some((arena.root, SplitAxis::Vertical))
+        );
         assert_eq!(arena.find_divider_at(59, 10), None);
         assert_eq!(arena.find_divider_at(61, 10), None);
 
@@ -856,6 +910,12 @@ mod tests {
 
         // Toggling to Vertical requires at least 3 columns (available >= 2)
         let res = arena.toggle_split_axis(1);
-        assert!(matches!(res, Err(BspError::PaneTooSmall { axis: SplitAxis::Vertical, .. })));
+        assert!(matches!(
+            res,
+            Err(BspError::PaneTooSmall {
+                axis: SplitAxis::Vertical,
+                ..
+            })
+        ));
     }
 }

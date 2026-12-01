@@ -12,8 +12,16 @@ fn encode_base64(bytes: &[u8]) -> String {
         let packed = (b0 << 16) | (b1 << 8) | b2;
         encoded.push(B64[((packed >> 18) & 0x3F) as usize] as char);
         encoded.push(B64[((packed >> 12) & 0x3F) as usize] as char);
-        encoded.push(if chunk.len() > 1 { B64[((packed >> 6) & 0x3F) as usize] as char } else { '=' });
-        encoded.push(if chunk.len() > 2 { B64[(packed & 0x3F) as usize] as char } else { '=' });
+        encoded.push(if chunk.len() > 1 {
+            B64[((packed >> 6) & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+        encoded.push(if chunk.len() > 2 {
+            B64[(packed & 0x3F) as usize] as char
+        } else {
+            '='
+        });
     }
     encoded
 }
@@ -32,7 +40,6 @@ pub fn copy_to_wayland_pipe_fallback(text: &str) {
         .stderr(Stdio::null())
         .spawn()
     {
-
         if let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(text.as_bytes());
         }

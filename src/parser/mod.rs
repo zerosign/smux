@@ -40,7 +40,13 @@ pub trait TerminalHandler {
     fn apc_dispatch(&mut self, payload: &[u8]);
 
     /// DCS (Device Control String) dispatch: `\x1bP ... \x1b\`
-    fn dcs_dispatch(&mut self, params: &CsiParams, intermediates: &[u8], action: u8, payload: &[u8]);
+    fn dcs_dispatch(
+        &mut self,
+        params: &CsiParams,
+        intermediates: &[u8],
+        action: u8,
+        payload: &[u8],
+    );
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -319,7 +325,11 @@ impl SmuxParser {
                         0x40..=0x7E => {
                             // Final action character (e.g. 'm', 'H', 'J', 'K')
                             self.params.finalize();
-                            handler.csi_dispatch(&self.params, &self.intermediates[..self.inter_len as usize], b);
+                            handler.csi_dispatch(
+                                &self.params,
+                                &self.intermediates[..self.inter_len as usize],
+                                b,
+                            );
                             self.state = ParserState::Ground;
                         }
                         0x1B => {
@@ -360,7 +370,11 @@ impl SmuxParser {
                             }
                             0x40..=0x7E => {
                                 self.params.finalize();
-                                handler.csi_dispatch(&self.params, &self.intermediates[..self.inter_len as usize], b);
+                                handler.csi_dispatch(
+                                    &self.params,
+                                    &self.intermediates[..self.inter_len as usize],
+                                    b,
+                                );
                                 self.state = ParserState::Ground;
                                 break;
                             }
@@ -393,7 +407,11 @@ impl SmuxParser {
                         }
                         0x40..=0x7E => {
                             self.params.finalize();
-                            handler.csi_dispatch(&self.params, &self.intermediates[..self.inter_len as usize], b);
+                            handler.csi_dispatch(
+                                &self.params,
+                                &self.intermediates[..self.inter_len as usize],
+                                b,
+                            );
                             self.state = ParserState::Ground;
                         }
                         0x1B => {
@@ -560,7 +578,12 @@ impl SmuxParser {
                         if b == 0x1B {
                             self.state = ParserState::DcsEscape;
                         } else {
-                            handler.dcs_dispatch(&self.params, &self.intermediates[..self.inter_len as usize], self.dcs_action, &self.string_buf);
+                            handler.dcs_dispatch(
+                                &self.params,
+                                &self.intermediates[..self.inter_len as usize],
+                                self.dcs_action,
+                                &self.string_buf,
+                            );
                             self.state = ParserState::Ground;
                         }
                     }
@@ -571,7 +594,12 @@ impl SmuxParser {
                     i += 1;
 
                     if b == b'\\' {
-                        handler.dcs_dispatch(&self.params, &self.intermediates[..self.inter_len as usize], self.dcs_action, &self.string_buf);
+                        handler.dcs_dispatch(
+                            &self.params,
+                            &self.intermediates[..self.inter_len as usize],
+                            self.dcs_action,
+                            &self.string_buf,
+                        );
                         self.state = ParserState::Ground;
                     } else {
                         self.state = ParserState::Escape;
@@ -687,7 +715,14 @@ mod tests {
             self.apc_calls.push(payload.to_vec());
         }
 
-        fn dcs_dispatch(&mut self, _params: &CsiParams, _intermediates: &[u8], _action: u8, _payload: &[u8]) {}
+        fn dcs_dispatch(
+            &mut self,
+            _params: &CsiParams,
+            _intermediates: &[u8],
+            _action: u8,
+            _payload: &[u8],
+        ) {
+        }
     }
 
     #[test]

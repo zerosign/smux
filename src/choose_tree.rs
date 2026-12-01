@@ -1,8 +1,8 @@
-use std::os::fd::OwnedFd;
 use crate::bsp::{GridSize, Rect};
 use crate::cell::TerminalCell;
 use crate::compositor::{Compositor, RowCursor, Widget};
 use crate::theme::Theme;
+use std::os::fd::OwnedFd;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChooseTreeTarget {
@@ -96,7 +96,11 @@ impl ChooseTreeState {
             .contains(col_1based.saturating_sub(1), row_1based.saturating_sub(1))
     }
 
-    pub fn handle_mouse_click(&mut self, col_1based: u16, row_1based: u16) -> Option<ChooseTreeTarget> {
+    pub fn handle_mouse_click(
+        &mut self,
+        col_1based: u16,
+        row_1based: u16,
+    ) -> Option<ChooseTreeTarget> {
         let c = col_1based.saturating_sub(1);
         let r = row_1based.saturating_sub(1);
         if self.bounds.contains(c, r)
@@ -116,7 +120,12 @@ impl ChooseTreeState {
 
 impl ChooseTreeState {
     fn layout_box(&mut self, screen: GridSize, header_len: usize) -> usize {
-        let max_entry_len = self.entries.iter().map(|e| e.display_len()).max().unwrap_or(30);
+        let max_entry_len = self
+            .entries
+            .iter()
+            .map(|e| e.display_len())
+            .max()
+            .unwrap_or(30);
         let desired_w = (max_entry_len.max(header_len) + 4).min(screen.width.saturating_sub(2));
         let box_w = desired_w.max(header_len + 4);
 
@@ -186,11 +195,19 @@ impl ChooseTreeState {
             return;
         };
 
-        let bg = if is_selected { theme.overlay_selected_bg } else { theme.overlay_inner_bg };
+        let bg = if is_selected {
+            theme.overlay_selected_bg
+        } else {
+            theme.overlay_inner_bg
+        };
         let white = crate::pen::color::rgb(255, 255, 255);
 
         let prefix = if is_selected { "▶ " } else { "  " };
-        let prefix_fg = if is_selected { white } else { theme.overlay_title };
+        let prefix_fg = if is_selected {
+            white
+        } else {
+            theme.overlay_title
+        };
         cursor.write_str(prefix, prefix_fg, bg, is_selected);
 
         let title_fg = if is_selected {
@@ -206,7 +223,11 @@ impl ChooseTreeState {
         cursor.write_str(&entry.title, title_fg, bg, title_bold);
         cursor.write_str(" ", white, bg, false);
 
-        let detail_fg = if is_selected { theme.overlay_detail_selected } else { theme.overlay_detail };
+        let detail_fg = if is_selected {
+            theme.overlay_detail_selected
+        } else {
+            theme.overlay_detail
+        };
         cursor.write_str(&entry.detail, detail_fg, bg, false);
 
         if entry.is_active {
@@ -216,7 +237,6 @@ impl ChooseTreeState {
         }
         cursor.fill(bg);
     }
-
 }
 
 impl Widget for ChooseTreeState {
@@ -282,7 +302,8 @@ impl Widget for ChooseTreeState {
         // 3. Bottom border + optional "[▼ more]"
         let bot_y = box_y + box_h - 1;
         if bot_y < screen.height {
-            let bot_more = (self.scroll_offset + content_h < self.entries.len()).then_some("[▼ more]");
+            let bot_more =
+                (self.scroll_offset + content_h < self.entries.len()).then_some("[▼ more]");
             self.draw_border_row(compositor, bot_y, screen.width, '└', '┘', bot_more, theme);
             compositor.damage.mark_row(bot_y);
         }
@@ -321,7 +342,10 @@ mod tests {
                 depth: 0,
             },
             ChooseTreeEntry {
-                target: ChooseTreeTarget::Pane { tab_idx: 0, pane_id: 1 },
+                target: ChooseTreeTarget::Pane {
+                    tab_idx: 0,
+                    pane_id: 1,
+                },
                 title: "Pane #1".into(),
                 detail: "[120x40]".into(),
                 is_active: true,
@@ -343,11 +367,20 @@ mod tests {
 
         state.move_down();
         assert_eq!(state.selected_idx, 1);
-        assert_eq!(state.current_target(), Some(ChooseTreeTarget::Pane { tab_idx: 0, pane_id: 1 }));
+        assert_eq!(
+            state.current_target(),
+            Some(ChooseTreeTarget::Pane {
+                tab_idx: 0,
+                pane_id: 1
+            })
+        );
 
         state.move_down();
         assert_eq!(state.selected_idx, 2);
-        assert_eq!(state.current_target(), Some(ChooseTreeTarget::StashedPane { pane_id: 2 }));
+        assert_eq!(
+            state.current_target(),
+            Some(ChooseTreeTarget::StashedPane { pane_id: 2 })
+        );
 
         state.move_bottom();
         assert_eq!(state.selected_idx, 2);

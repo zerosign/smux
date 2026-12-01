@@ -3,9 +3,14 @@ use std::collections::HashMap;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProgramState {
     Idle,
-    Working { progress: Option<u8> },
+    Working {
+        progress: Option<u8>,
+    },
     Done,
-    Blocked { kind: Option<BlockedKind>, progress: Option<u8> },
+    Blocked {
+        kind: Option<BlockedKind>,
+        progress: Option<u8>,
+    },
     Error,
 }
 
@@ -207,9 +212,9 @@ pub fn parse_osc_7501(payload: &[u8]) -> Option<Osc7501Command> {
             }
             "app" => {
                 if val.len() <= 32
-                    && val
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '+' || c == '-')
+                    && val.chars().all(|c| {
+                        c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '+' || c == '-'
+                    })
                 {
                     app_str = Some(val);
                 }
@@ -243,7 +248,9 @@ pub fn parse_osc_7501(payload: &[u8]) -> Option<Osc7501Command> {
 
     let parsed_state = match state {
         "idle" => ProgramState::Idle,
-        "working" => ProgramState::Working { progress: progress_val },
+        "working" => ProgramState::Working {
+            progress: progress_val,
+        },
         "done" => ProgramState::Done,
         "error" => ProgramState::Error,
         "blocked" => {
@@ -253,7 +260,10 @@ pub fn parse_osc_7501(payload: &[u8]) -> Option<Osc7501Command> {
                 Some("auth") => Some(BlockedKind::Auth),
                 _ => None,
             };
-            ProgramState::Blocked { kind, progress: progress_val }
+            ProgramState::Blocked {
+                kind,
+                progress: progress_val,
+            }
         }
         _ => return None,
     };

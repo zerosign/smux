@@ -59,7 +59,9 @@ impl CsiParams {
     pub fn push_digit(&mut self, digit: u8) {
         let idx = self.count as usize;
         if idx < MAX_PARAMS {
-            self.values[idx] = self.values[idx].saturating_mul(10).saturating_add(digit as u16);
+            self.values[idx] = self.values[idx]
+                .saturating_mul(10)
+                .saturating_add(digit as u16);
             self.has_val[idx] = true;
         }
     }
