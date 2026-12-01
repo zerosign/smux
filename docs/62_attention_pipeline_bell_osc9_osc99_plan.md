@@ -167,3 +167,12 @@ Branch-count reduction pass (post-review): badge fold via `Option::max` chains
 linear OSC 9 arm, single `paint_badge` helper (draw branches had duplicated the
 8-line block verbatim), and the hidden-pane drain writes `frame_buffer`
 directly (disjoint-field borrows — the staging `Vec` was unjustified).
+
+## 7. Merge Verification (2026-12-01)
+
+Merged to master (ff of attention + selection, rebase-then-ff; combined tree
+133/133 tests). vtebench A/B via `benchmarks/bench_vtebench_ab.py`, pre-merge
+build vs merged master, 2 paired rounds: **12/12 PASS**, max regression +2.1%
+(dense_cells, noise), improvements on `unicode` (-5.4%) and `light_cells`
+(-7.4%). The per-frame attention pass (all-pane drain + tab_attention fold)
+is measurement-free at this scale, as designed.
