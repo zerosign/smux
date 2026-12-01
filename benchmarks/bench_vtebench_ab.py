@@ -142,7 +142,7 @@ def main():
     ap.add_argument("--vtebench", default=DEFAULT_VTEBENCH)
     ap.add_argument("--benchmarks", default=DEFAULT_BENCHDIR)
     ap.add_argument("--runs", type=int, default=3, help="paired runs per binary")
-    ap.add_argument("--max-secs", type=float, default=3.0, help="vtebench per-benchmark budget")
+    ap.add_argument("--max-secs", type=int, default=3, help="vtebench per-benchmark budget")
     ap.add_argument("--warmup", type=int, default=1)
     ap.add_argument("--threshold", type=float, default=10.0, help="%% median regression that FAILs")
     ap.add_argument("--timeout", type=float, default=240.0, help="per-run hard timeout (s)")
