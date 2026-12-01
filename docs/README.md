@@ -313,3 +313,14 @@ For Linux/Wayland coding workflows (Neovim + LSP + `Niri` / `srun`), **`foot` is
 
 58. **[3-Way Benchmarks (`smux` vs `tmux` vs `zellij`) & Day-to-Day Metrics Guide](file:///home/zerosign/Repositories/devtool/console/smux/docs/58_3way_benchmarks_and_metrics_guide.md)**
     - Explains what each benchmark metric (`Bytes Rendered`, `task-clock`, `cycles`, `instructions`, `min/P50/P90/P99` typing latency, `Ctrl+C` reaction) means in everyday terminal and Neovim workflows, and records all observed 3-way and checkpoint benchmark numbers.
+
+59. **[Emoji Presentation (VS16), Nerd Font PUA, and Width Alignment](file:///home/zerosign/Repositories/devtool/console/smux/docs/59_emoji_presentation_vs16_and_nerd_font_width_alignment.md)**
+    - Root-cause analysis of orphaned characters and horizontal phase drift when running `opencode` and emoji-rich CLIs: `U+FE0F` silently dropped, grid width 1 vs host width 2.
+    - Problem specification superseded in implementation details by doc 60 (VS16-always-wide rule, erase pair repair).
+
+60. **[VS16 Emoji Promotion & Wide-Pair Invariant — Implementation Plan](file:///home/zerosign/Repositories/devtool/console/smux/docs/60_vs16_emoji_promotion_wide_pair_invariant_plan.md)**
+    - Contract-first plan: the Wide-Pair Invariant as a `ScreenBuffer` API, unconditional VS16 promotion (matching `tmux` `variation-selector-always-wide` default and OpenTUI's 2-cell assumption), Mode-2027 anchor promotion, erase/shift pair repair, and a fake-host width-model symmetry test harness.
+
+61. **[Lag & Throughput Regression Tracking — Inventory, Gaps, and Pipeline](file:///home/zerosign/Repositories/devtool/console/smux/docs/61_lag_throughput_regression_tracking_pipeline.md)**
+    - Inventory of the existing harnesses (`run_benchmarks.py`, `bench_event_loop.py`, `bench_3way.py`, `vtebench`, docs 49/58) and the gaps (no machine-readable baselines, no commit attribution, no gate command, no microbenches, no CI policy).
+    - Six-phase pipeline: shared `bench_common.py`, `baseline.json` budgets, bisect-able `regression_check.py`, pre-push hook cadence, `divan` in-process microbenches, split hosted/local CI — plus the concrete guardrails it provides to the doc-60 VS16 work.
