@@ -102,6 +102,18 @@ impl PaneRecordStore {
         }
     }
 
+    /// Single-glyph tab-bar badge for a 7501 state (docs/62 §2.2); the word
+    /// form `format_status_badge` remains for detail surfaces. Idle: no badge.
+    pub fn badge_glyph(state: ProgramState) -> Option<char> {
+        match state {
+            ProgramState::Blocked { .. } => Some('⚠'),
+            ProgramState::Error => Some('✗'),
+            ProgramState::Done => Some('✓'),
+            ProgramState::Working { .. } => Some('⏳'),
+            ProgramState::Idle => None,
+        }
+    }
+
     pub fn most_urgent_state(&self) -> Option<ProgramState> {
         let mut best: Option<ProgramState> = self.root.as_ref().map(|r| r.state);
         for rec in self.sub_records.values() {

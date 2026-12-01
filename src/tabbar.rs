@@ -20,6 +20,8 @@ pub enum TabBarAction {
 pub struct TabItem {
     pub tab_idx: usize,
     pub title: String,
+    /// Attention badge glyph (docs/62 §2.2): bell ●, 7501 ⚠/✗/✓/⏳.
+    pub badge: Option<char>,
     pub start_col: u16,
     pub end_col: u16,
 }
@@ -60,8 +62,14 @@ impl TabBar {
         }
     }
 
-    pub fn layout_tabs(&mut self, tabs: &[(u32, &str)], active_idx: usize, screen_cols: u16) {
+    pub fn layout_tabs(
+        &mut self,
+        tabs: &[(u32, &str, Option<char>)],
+        active_idx: usize,
+        screen_cols: u16,
+    ) {
         const ACTIVE_PREFIX_COLS: usize = 2; // "● "
+        const BADGE_COLS: usize = 2; // " ⚠"
         const TAB_GAP_COLS: u16 = 2;
         const FALLBACK_START_COL: u16 = 2;
 
@@ -74,7 +82,7 @@ impl TabBar {
 
         let labels: Vec<String> = tabs
             .iter()
-            .map(|&(id, title)| Self::format_tab_label(id, title))
+            .map(|&(id, title, _)| Self::format_tab_label(id, title))
             .collect();
 
         let lengths: Vec<u16> = labels
@@ -86,7 +94,8 @@ impl TabBar {
                 } else {
                     0
                 };
-                (label.len() + extra) as u16
+                let badge = if tabs[idx].2.is_some() { BADGE_COLS } else { 0 };
+                (label.len() + extra + badge) as u16
             })
             .collect();
 
@@ -107,6 +116,10 @@ impl TabBar {
             self.items.push(TabItem {
                 tab_idx: idx,
                 title: label,
+                // Suppression of the watched pane's own signals happens at the
+                // Session derivation; a hidden split in the ACTIVE tab still
+                // earns its tab a badge (docs/62).
+                badge: tabs.get(idx).and_then(|t| t.2),
                 start_col: curr_col,
                 end_col,
             });
@@ -125,6 +138,19 @@ impl TabBar {
             }
         }
         None
+    }
+
+    #[inline(always)]
+    fn paint_badge(cursor: &mut RowCursor<'_>, item: &TabItem, theme: &Theme) {
+        if let Some(glyph) = item.badge {
+            cursor.write_str(" ", 0xFFFFFFFF, theme.tab_bar_bg, false);
+            cursor.write_str(
+                glyph.encode_utf8(&mut [0u8; 4]),
+                theme.attention_badge,
+                theme.tab_bar_bg,
+                true,
+            );
+        }
     }
 }
 
@@ -149,13 +175,18 @@ impl Widget for TabBar {
 
         for item in &self.items {
             let mut cursor = RowCursor::new(front_bar, item.start_col as usize, screen.width);
-            if item.tab_idx == self.active_idx {
+            let active = item.tab_idx == self.active_idx;
+            let (fg, bold) = if active {
+                (theme.tab_active_fg, true)
+            } else {
+                (theme.tab_inactive_fg, false)
+            };
+            if active {
                 cursor.write_str("●", theme.tab_bullet, theme.tab_bar_bg, true);
                 cursor.write_str(" ", 0xFFFFFFFF, theme.tab_bar_bg, false);
-                cursor.write_str(&item.title, theme.tab_active_fg, theme.tab_bar_bg, true);
-            } else {
-                cursor.write_str(&item.title, theme.tab_inactive_fg, theme.tab_bar_bg, false);
             }
+            cursor.write_str(&item.title, fg, theme.tab_bar_bg, bold);
+            Self::paint_badge(&mut cursor, item, theme);
         }
         compositor.damage.mark_row(tab_row);
     }
@@ -168,7 +199,7 @@ mod tests {
     #[test]
     fn test_tabbar_hit_testing() {
         let mut bar = TabBar::new(TabBarPosition::Bottom);
-        let tabs = [(1, "#1"), (2, "#2")];
+        let tabs = [(1, "#1", None), (2, "#2", None)];
         bar.layout_tabs(&tabs, 0, 80);
 
         assert_eq!(bar.items[0].title, "#1");
@@ -191,7 +222,13 @@ mod tests {
     #[test]
     fn test_tabbar_numbered_labels() {
         let mut bar = TabBar::new(TabBarPosition::Bottom);
-        let tabs = [(1, "#1"), (2, "2"), (3, ""), (4, "logs"), (5, "#dev")];
+        let tabs = [
+            (1, "#1", None),
+            (2, "2", None),
+            (3, "", None),
+            (4, "logs", None),
+            (5, "#dev", None),
+        ];
         bar.layout_tabs(&tabs, 0, 120);
 
         assert_eq!(bar.items[0].title, "#1");
@@ -200,4 +237,51 @@ mod tests {
         assert_eq!(bar.items[3].title, "#4:logs");
         assert_eq!(bar.items[4].title, "#dev");
     }
+}
+
+#[test]
+fn test_tabbar_attention_badges() {
+    let mut bar = TabBar::new(TabBarPosition::Bottom);
+    let plain = [(1, "build", None), (2, "logs", None), (3, "chat", None)];
+    bar.layout_tabs(&plain, 0, 120);
+    assert!(bar.items.iter().all(|i| i.badge.is_none()));
+    let plain_widths: Vec<u16> = bar.items.iter().map(|i| i.end_col - i.start_col).collect();
+
+    let badged = [
+        (1, "build", Some('●')), // active tab: badge suppressed by contract
+        (2, "logs", Some('⚠')),
+        (3, "chat", None),
+    ];
+    bar.layout_tabs(&badged, 0, 120);
+    assert_eq!(
+        bar.items[0].badge,
+        Some('●'),
+        "layout is dumb on purpose: Session decides what earns a badge"
+    );
+    assert_eq!(bar.items[1].badge, Some('⚠'));
+    let badged_widths: Vec<u16> = bar.items.iter().map(|i| i.end_col - i.start_col).collect();
+    assert_eq!(
+        badged_widths[1],
+        plain_widths[1] + 2,
+        "badge reserves ' glyph' columns"
+    );
+
+    let mut compositor = Compositor::new(120, 3);
+    let theme = Theme::default();
+    bar.draw(&mut compositor, &theme);
+    let row = compositor.front_row(2); // Bottom position, rows=3
+    let rendered: String = row
+        .iter()
+        .filter_map(|c| char::from_u32(c.codepoint))
+        .collect();
+    assert!(
+        rendered.contains('⚠'),
+        "badge glyph painted, got {:?}",
+        rendered
+    );
+    assert!(
+        row.iter()
+            .any(|c| c.codepoint == '⚠' as u32 && c.fg_color == theme.attention_badge),
+        "badge painted with attention color"
+    );
 }

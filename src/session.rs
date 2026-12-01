@@ -353,6 +353,8 @@ pub struct Session {
     /// lets the attention drain distinguish "bell while watched" from
     /// "bell arrived before focus arrived" (docs/62 §2.1).
     prev_active_key: Option<(usize, u32)>,
+    /// Last rendered per-tab attention badges; a diff dirties the tab bar.
+    prev_badges: Vec<Option<char>>,
     /// Timestamp of the last stdin input, used for hybrid idle `epoll_wait` timeout.
     pub last_input_at: Option<std::time::Instant>,
     pub cell_px: CellPx,
@@ -417,6 +419,7 @@ impl Session {
             tab_bar_dirty: true,
             tab_bar_had_overlay: false,
             prev_active_key: None,
+            prev_badges: Vec::new(),
             last_input_at: None,
             cell_px: CellPx::DEFAULT,
         }
@@ -1785,6 +1788,38 @@ impl Session {
         format!("\x1b]777;notify;{};{}\x07", safe_title, safe_msg)
     }
 
+    /// Per-tab attention badges (docs/62 §2.2): derived every frame from
+    /// latches + 7501 urgency over each tab's UNWATCHED panes — never stored,
+    /// so focus/ack changes clear a badge within the same frame it disappears.
+    fn tab_attention_badges(&self) -> Vec<Option<char>> {
+        self.tabs
+            .iter()
+            .enumerate()
+            .map(|(tab_idx, tab)| {
+                tab.panes
+                    .iter()
+                    .filter(|(pane_id, _)| {
+                        !(tab_idx == self.active_tab_idx && **pane_id == tab.active_pane_id)
+                    })
+                    .map(|(_, pane)| Self::pane_attention(pane))
+                    .max()
+                    .flatten()
+                    .map(|(_, glyph)| glyph)
+            })
+            .collect()
+    }
+
+    /// Highest-scoring (score, glyph) for one pane; Bell (6) outranks every
+    /// 7501 state because it is an explicit user signal.
+    fn pane_attention(pane: &Pane) -> Option<(u8, char)> {
+        let bell = pane.grid.host().bell_latched().then_some((6, '●'));
+        let status = pane.program_status.most_urgent_state().and_then(|state| {
+            PaneRecordStore::badge_glyph(state)
+                .map(|glyph| (PaneRecordStore::urgency_score(state), glyph))
+        });
+        bell.max(status)
+    }
+
     pub fn render_frame(&mut self) -> io::Result<()> {
         if !self.needs_render {
             return Ok(());
@@ -1800,9 +1835,21 @@ impl Session {
             .and_then(|cm| cm.search_input.as_ref().map(|s| format!("/{}", s)));
         let has_overlay = self.tab_renaming.is_some() || search_prompt.is_some();
 
+        // Attention badge diff against last frame: any change dirties the bar
+        // (badge sources change via pty data => needs_render already set).
+        let badges = self.tab_attention_badges();
+        if badges != self.prev_badges {
+            self.prev_badges = badges.clone();
+            self.tab_bar_dirty = true;
+        }
+
         if self.tab_bar_dirty || has_overlay || self.tab_bar_had_overlay {
-            let tabs_meta: Vec<(u32, &str)> =
-                self.tabs.iter().map(|t| (t.id, t.title.as_str())).collect();
+            let tabs_meta: Vec<(u32, &str, Option<char>)> = self
+                .tabs
+                .iter()
+                .enumerate()
+                .map(|(i, t)| (t.id, t.title.as_str(), badges.get(i).copied().flatten()))
+                .collect();
             self.tab_bar
                 .layout_tabs(&tabs_meta, self.active_tab_idx, self.screen_cols);
             self.tab_bar.draw(&mut self.compositor, &self.theme);
@@ -2134,14 +2181,11 @@ impl Session {
                 // Hidden pane: attributed notifications out, stale presentation
                 // dropped, bell latches kept for the tab badge (docs/62 §2.2).
                 let label = Session::attention_label(tab_id, pane);
-                let mut seqs = Vec::new();
                 for event in pane.grid.host_mut().drain_events() {
                     if let HostEvent::Notification { title, msg } = event {
-                        seqs.push(Session::attention_seq(&label, &title, &msg));
+                        let seq = Session::attention_seq(&label, &title, &msg);
+                        self.frame_buffer.write_str(&seq);
                     }
-                }
-                for seq in seqs {
-                    self.frame_buffer.write_str(&seq);
                 }
             }
         }
@@ -4729,9 +4773,9 @@ mod tests {
 #[cfg(test)]
 mod attention_tests {
     use super::*;
-    use calloop::EventLoop;
     use crate::parser::SmuxParser;
     use crate::vte::VteDispatcher;
+    use calloop::EventLoop;
 
     fn feed(pane_id: u32, session: &mut Session, bytes: &[u8]) {
         let mut parser = SmuxParser::new();
@@ -4800,10 +4844,7 @@ mod attention_tests {
         feed(p1, &mut session, b"\x07");
         let out = render_and_drain(&mut session, &stdout_r);
         assert!(
-            session.tabs[0].panes[&p1]
-                .grid
-                .host()
-                .bell_latched(),
+            session.tabs[0].panes[&p1].grid.host().bell_latched(),
             "background bell must survive as badge source"
         );
         assert!(
@@ -4815,10 +4856,7 @@ mod attention_tests {
         session.tabs[0].active_pane_id = p1;
         let out = render_and_drain(&mut session, &stdout_r);
         assert!(
-            !session.tabs[0].panes[&p1]
-                .grid
-                .host()
-                .bell_latched(),
+            !session.tabs[0].panes[&p1].grid.host().bell_latched(),
             "visiting the pane acknowledges its bell"
         );
         assert!(!out.contains(&0x07), "no retrospective BEL replay");
@@ -4830,11 +4868,28 @@ mod attention_tests {
             out.contains(&0x07),
             "active-pane bell must forward raw BEL to the host"
         );
+        assert!(!session.tabs[0].panes[&p1].grid.host().bell_latched());
+
+        // 5. 7501 Blocked in a hidden pane -> tab badge "⚠" painted.
+        session.tabs[0].active_pane_id = p2;
+        feed(
+            p1,
+            &mut session,
+            b"\x1b]7501;state=blocked:kind=question\x07",
+        );
+        let out = render_and_drain(&mut session, &stdout_r);
         assert!(
-            !session.tabs[0].panes[&p1]
-                .grid
-                .host()
-                .bell_latched()
+            String::from_utf8_lossy(&out).contains('⚠'),
+            "7501 blocked pane must badge its tab, got {:?}",
+            String::from_utf8_lossy(&out)
+        );
+
+        // 6. Visiting the pane removes the badge (watched pane never badges).
+        session.tabs[0].active_pane_id = p1;
+        let out = render_and_drain(&mut session, &stdout_r);
+        assert!(
+            !String::from_utf8_lossy(&out).contains('⚠'),
+            "badge must vanish once the pane is watched"
         );
     }
 }

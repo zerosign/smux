@@ -29,6 +29,8 @@ pub struct Theme {
     pub overlay_detail_selected: u32,
     pub overlay_active_badge: u32,
     pub overlay_stashed_badge: u32,
+    /// Attention badge glyph color for tab-bar nudges (docs/62).
+    pub attention_badge: u32,
     pub overlay_more_indicator: u32,
 
     // Copy-Mode Selection
@@ -168,6 +170,7 @@ impl Theme {
             overlay_detail_selected: color::rgb(0xbb, 0x9a, 0xf7), // Light purple (#bb9af7)
             overlay_active_badge: color::rgb(0x9e, 0xce, 0x6a), // Green (#9ece6a)
             overlay_stashed_badge: color::rgb(0xe0, 0xaf, 0x68), // Warm orange/yellow (#e0af68)
+            attention_badge: color::rgb(0xdb, 0x4b, 0x4b),     // Tokyo Night red (#db4b4b)
             overlay_more_indicator: color::rgb(0xe0, 0xaf, 0x68),
             selection_bg: color::rgb(0x28, 0x34, 0x57),
             selection_fg: color::rgb(255, 255, 255),
@@ -195,6 +198,7 @@ impl Theme {
             overlay_detail_selected: color::rgb(0xcb, 0xa6, 0xf7), // Mauve (#cba6f7)
             overlay_active_badge: color::rgb(0xa6, 0xe3, 0xa1), // Green (#a6e3a1)
             overlay_stashed_badge: color::rgb(0xf9, 0xe2, 0xaf), // Yellow (#f9e2af)
+            attention_badge: color::rgb(0xf3, 0x8b, 0xa8),     // Catppuccin red (#f38ba8)
             overlay_more_indicator: color::rgb(0xf9, 0xe2, 0xaf),
             selection_bg: color::rgb(0x45, 0x47, 0x5a),
             selection_fg: color::rgb(0xf5, 0xe0, 0xdc),
@@ -222,6 +226,7 @@ impl Theme {
             overlay_detail_selected: color::rgb(0xd3, 0x86, 0x9b), // Bright Purple (#d3869b)
             overlay_active_badge: color::rgb(0xb8, 0xbb, 0x26), // Bright Green (#b8bb26)
             overlay_stashed_badge: color::rgb(0xfa, 0xbd, 0x2f), // Bright Yellow (#fabd2f)
+            attention_badge: color::rgb(0xfb, 0x49, 0x34),     // Gruvbox red (#fb4934)
             overlay_more_indicator: color::rgb(0xfa, 0xbd, 0x2f),
             selection_bg: color::rgb(0x50, 0x49, 0x45),
             selection_fg: color::rgb(0xfb, 0xf1, 0xc7),
@@ -249,6 +254,7 @@ impl Theme {
             overlay_detail_selected: color::rgb(0xb4, 0x8e, 0xad), // Aurora Purple (#b48ead)
             overlay_active_badge: color::rgb(0xa3, 0xbe, 0x8c),    // Aurora Green (#a3be8c)
             overlay_stashed_badge: color::rgb(0xeb, 0xcb, 0x8b),   // Aurora Yellow (#ebcb8b)
+            attention_badge: color::rgb(0xbf, 0x61, 0x6a),         // Aurora red (#bf616a)
             overlay_more_indicator: color::rgb(0xeb, 0xcb, 0x8b),
             selection_bg: color::rgb(0x4c, 0x56, 0x6a),
             selection_fg: color::rgb(0xec, 0xef, 0xf4),
@@ -276,6 +282,7 @@ impl Theme {
             overlay_detail_selected: color::rgb(255, 255, 255), // White
             overlay_active_badge: color::ansi(2), // ANSI Green
             overlay_stashed_badge: color::ansi(3), // ANSI Yellow
+            attention_badge: color::ansi(1), // ANSI Red
             overlay_more_indicator: color::ansi(3),
             selection_bg: color::ansi(4),
             selection_fg: color::rgb(255, 255, 255),
@@ -303,6 +310,7 @@ impl Theme {
             overlay_detail_selected: color::rgb(0x86, 0x25, 0xec), // Purple (#8625ec)
             overlay_active_badge: color::rgb(0x22, 0x86, 0x3a),    // Green (#22863a)
             overlay_stashed_badge: color::rgb(0xb2, 0x7a, 0x00),   // Dark gold/yellow (#b27a00)
+            attention_badge: color::rgb(0xc9, 0x1a, 0x22),         // Dark red (#c91a22)
             overlay_more_indicator: color::rgb(0xb2, 0x7a, 0x00),
             selection_bg: color::rgb(0xe0, 0xe0, 0xe0),
             selection_fg: color::rgb(0x1a, 0x1a, 0x1a),
@@ -330,6 +338,7 @@ impl Theme {
             overlay_detail_selected: color::rgb(0xbb, 0x9a, 0xf7),
             overlay_active_badge: color::rgb(0x9e, 0xce, 0x6a),
             overlay_stashed_badge: color::rgb(0xe0, 0xaf, 0x68),
+            attention_badge: color::rgb(0xdb, 0x4b, 0x4b),
             overlay_more_indicator: color::rgb(0xe0, 0xaf, 0x68),
             selection_bg: color::rgb(0x28, 0x34, 0x57),
             selection_fg: color::rgb(255, 255, 255),

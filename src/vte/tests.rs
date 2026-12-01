@@ -1234,10 +1234,13 @@ fn test_ich_edge_truncation() {
 fn test_osc9_text_becomes_notification() {
     let (grid, _, _) = feed_streams(20, 5, &["\x1b]9;opencode needs input\x07"]);
     let evs = grid.host.pending_events();
-    assert!(matches!(
-        &evs[0],
-        HostEvent::Notification { title, msg } if title.is_empty() && msg == "opencode needs input"
-    ), "OSC 9;text must normalize to Notification");
+    assert!(
+        matches!(
+            &evs[0],
+            HostEvent::Notification { title, msg } if title.is_empty() && msg == "opencode needs input"
+        ),
+        "OSC 9;text must normalize to Notification"
+    );
 }
 
 #[test]
@@ -1266,7 +1269,10 @@ fn test_osc99_two_stage_title_body() {
     let (grid, _, _) = feed_streams(
         20,
         5,
-        &["\x1b]99;i=7:d=0;Deploy\x1b\\", "\x1b]99;i=7:p=body;waiting on y/n\x1b\\"],
+        &[
+            "\x1b]99;i=7:d=0;Deploy\x1b\\",
+            "\x1b]99;i=7:p=body;waiting on y/n\x1b\\",
+        ],
     );
     let evs = grid.host.pending_events();
     assert!(matches!(
@@ -1291,7 +1297,10 @@ fn test_osc99_id_mismatch_discards_stale_title() {
     let (grid, _, _) = feed_streams(
         20,
         5,
-        &["\x1b]99;i=1:d=0;Stale\x1b\\", "\x1b]99;i=2:p=body;Fresh\x1b\\"],
+        &[
+            "\x1b]99;i=1:d=0;Stale\x1b\\",
+            "\x1b]99;i=2:p=body;Fresh\x1b\\",
+        ],
     );
     let evs = grid.host.pending_events();
     assert!(matches!(

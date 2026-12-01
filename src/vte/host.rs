@@ -189,33 +189,31 @@ impl<'a, R: ReplySink> OscHandler<'a, R> {
                 };
                 let mut parts = s.split(';');
                 let first = parts.next().unwrap_or("");
-                if first != "4" {
-                    let numeric_prefix =
-                        first.bytes().next().is_some_and(|b| b.is_ascii_digit())
-                            && parts.next().is_some();
-                    if numeric_prefix || s.is_empty() {
+                if first == "4" {
+                    let Some(state) = parts.next().and_then(|v| v.parse::<u8>().ok()) else {
                         return;
-                    }
+                    };
+                    let progress = parts
+                        .next()
+                        .and_then(|v| v.parse::<u8>().ok())
+                        .unwrap_or(0)
+                        .min(100);
+                    self.host.osc9_progress = if state == 0 {
+                        None
+                    } else {
+                        Some((state, progress))
+                    };
+                    return;
+                }
+                let numeric_family = first.bytes().next().is_some_and(|b| b.is_ascii_digit())
+                    && parts.next().is_some();
+                if !numeric_family && !s.is_empty() {
                     // title is filled with pane context at the Session drain (docs/62).
                     self.host.push_event(HostEvent::Notification {
                         title: String::new(),
                         msg: s.to_string(),
                     });
-                    return;
                 }
-                let Some(state) = parts.next().and_then(|v| v.parse::<u8>().ok()) else {
-                    return;
-                };
-                let progress = parts
-                    .next()
-                    .and_then(|v| v.parse::<u8>().ok())
-                    .unwrap_or(0)
-                    .min(100);
-                self.host.osc9_progress = if state == 0 {
-                    None
-                } else {
-                    Some((state, progress))
-                };
             }
             133 => {
                 // OSC 133: Semantic Prompts (A, B, C, D[;code], L)
@@ -275,9 +273,9 @@ impl<'a, R: ReplySink> OscHandler<'a, R> {
                         _ => {} // u=, f=, w=, a= carry host hint semantics we do not model
                     }
                 }
-                match kind {
-                    "close" => self.host.kitty_note = None,
-                    "body" => {
+                match (kind, done) {
+                    ("close", _) => self.host.kitty_note = None,
+                    ("body", _) => {
                         let title = match self.host.kitty_note.take() {
                             Some(note) if id.is_none_or(|i| note.id == i) => note.title,
                             _ => String::new(),
@@ -287,19 +285,20 @@ impl<'a, R: ReplySink> OscHandler<'a, R> {
                             msg: text.to_string(),
                         });
                     }
-                    _ => {
-                        if done {
-                            self.host.push_event(HostEvent::Notification {
-                                title: String::new(),
-                                msg: text.to_string(),
-                            });
-                            self.host.kitty_note = None;
-                        } else {
-                            self.host.kitty_note = Some(KittyNoteState {
-                                id: id.unwrap_or_default().to_string(),
-                                title: text.to_string(),
-                            });
-                        }
+                    // Single-stage (`d=1` or no `d`): the payload is the message.
+                    (_, true) => {
+                        self.host.kitty_note = None;
+                        self.host.push_event(HostEvent::Notification {
+                            title: String::new(),
+                            msg: text.to_string(),
+                        });
+                    }
+                    // `d=0` title stage: accumulate until the body arrives.
+                    (_, false) => {
+                        self.host.kitty_note = Some(KittyNoteState {
+                            id: id.unwrap_or_default().to_string(),
+                            title: text.to_string(),
+                        });
                     }
                 }
             }
