@@ -53,11 +53,51 @@ New module `src/vte/sixel.rs` — one state machine per pane, inside
   clears (`note_screen_clear` → also raises the existing full-invalidation
   latch), RIS (default rebuild). A new image re-arms with its own rect.
 
+### 2.1 Estimating the image envelope from the stream (`vte/sixel.rs`)
+
+The overlay rect needs one question answered: *which cells might carry
+pixels?* No pixel decode is required — only the envelope. Two sources, in
+trust order:
+
+1. **Declared — DECGCR raster header** `"<nx>;<ny>;<wpx>;<hpx>` at payload
+   start. chafa (hence rmpc) always emits it; fields 3/4 are authoritative.
+   A *malformed* header still returns `None` rather than falling through:
+   measuring header bytes as graphics would be confidently wrong.
+2. **Measured — `PaintCursor`**: a small struct owning the sixel movement
+   rules, driven by a token-routing loop:
+
+   | stream token | cursor intent | geometry |
+   |---|---|---|
+   | `?` / `0-9` graphic char | `paint(1)` | one 6px column |
+   | `!N<char>` repeat | `paint(N)` | N columns (RSG) |
+   | `$` | `carriage_return()` | rewind, same band |
+   | `-` | `next_band()` | rewind + stack band |
+   | `+` | `stack_band()` | stack band, keep column |
+   | `#<digits>` | (skipped) | GCO color params are not pixels |
+
+   `extent_px()` converts the envelope at sixel's fixed raster rate:
+   `widest × 6px` by `(stacked_bands + 1) × 6px` — first band implicit.
+
+**Why every ambiguity resolves toward over-counting:** the overlay is only
+ever consumed by forced re-emission. A too-wide rect costs a few redundant
+cells (terminal redraws what it already shows — invisible). A too-narrow
+rect *misses an erase* — exactly the stale-art bug this doc exists to fix.
+Hence: `paint()` tracks the max immediately (so `+` cannot lose a wide
+band), trailing `+` bands count, and leftover GCO digits (e.g. `#1;3;5;6`
+palette params) are allowed to over-count columns. Known deliberate gap:
+interlaced output (`P1=1|2`) doubles effective band height — chafa never
+emits it; if some future client does, multiply `stacked_bands` at the DCS
+param level, not inside the cursor.
+
+Pixel→cell conversion is *not* here: `CellPx::cover_rect` owns that
+(it already owned every other px↔cell formula).
+
 ## 3. Placement Decisions (navigation map)
 
 | Concern | Owner | API |
 |---|---|---|
-| Wire format size parsing | `vte/sixel.rs` | `image_pixels()`, `declared_raster_size()`, `measure_paint_runs()` |
+| Wire format size parsing | `vte/sixel.rs` | `image_pixels()` = declared ∨ measured |
+| Sixel cursor movement envelope | `vte/sixel.rs::PaintCursor` | `paint` / `carriage_return` / `next_band` / `stack_band` / `extent_px` |
 | px ↔ cell geometry | `bsp::CellPx` | `cover_rect()` |
 | pane-local → screen mapping | `bsp::Rect` | `translated()`, `clip()` |
 | lifecycle + latches | `vte::sixel::SixelState` (in `HostBridge`) | `arm_from_payload`, `note_screen_clear`, `take_cleared`, `disarm`, `overlay` |

@@ -131,6 +131,7 @@ Implemented in `src/parser/` and `src/vte.rs`.
 
 ### 2.5 APC Sequences (`\x1b_ <payload> (\x07 | \x1b\\)`)
 - **Kitty Graphics (`APC G ...`)**: Parsed and isolated cleanly in `apc_dispatch` without corrupting pane cells (`src/vte.rs`).
+- **Sixel (`DCS ... q ... ST`)**: Captured, re-encoded, and forwarded at the emitting cursor position. Because the grid never models pixels, a per-pane `SixelState` overlay (docs/63) makes later cell writes over the covered rect force re-emission — that is how graphics get erased.
 
 ---
 

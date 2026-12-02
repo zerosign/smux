@@ -105,16 +105,104 @@ pub(super) fn image_pixels(payload: &[u8]) -> Option<(usize, usize)> {
     if payload.first() == Some(&b'"') {
         return declared_raster_size(payload);
     }
-    let (columns, bands) = measure_paint_runs(payload);
-    if columns == 0 {
-        return None;
-    }
-    Some((columns * SIXEL_COLUMN_PX, bands * SIXEL_BAND_PX))
+    measure_paint_runs(payload).extent_px()
 }
 
 /// One sixel graphic column / one band covers exactly 6 pixels.
 const SIXEL_COLUMN_PX: usize = 6;
 const SIXEL_BAND_PX: usize = 6;
+
+/// The paint envelope of a sixel data stream: tracks the raster cursor and
+/// the widest band it reached, without decoding pixel values. Movement rules
+/// are Sixel's own: '$' rewinds within a band, '-' stacks the next band,
+/// '+' stacks without rewinding, and each graphic char paints one column.
+#[derive(Default)]
+struct PaintCursor {
+    /// Column position inside the current band.
+    col: usize,
+    /// Highest column reached by any band so far.
+    widest: usize,
+    /// Extra bands stacked beyond the implicit first one.
+    stacked_bands: usize,
+}
+
+impl PaintCursor {
+    /// Paint `n` graphic columns; tracks the max immediately so `+`
+    /// (stack-without-rewind) cannot lose a wide band.
+    #[inline(always)]
+    fn paint(&mut self, n: usize) {
+        self.col += n;
+        self.widest = self.widest.max(self.col);
+    }
+
+    #[inline(always)]
+    fn carriage_return(&mut self) {
+        self.col = 0;
+    }
+
+    #[inline(always)]
+    fn next_band(&mut self) {
+        self.col = 0;
+        self.stacked_bands += 1;
+    }
+
+    #[inline(always)]
+    fn stack_band(&mut self) {
+        self.stacked_bands += 1;
+    }
+
+    /// Coverage in pixels; `None` when nothing was ever painted. The first
+    /// band is implicit, and over-estimating trailing bands is harmless —
+    /// the overlay may only ever force redundant re-emission, never miss one.
+    fn extent_px(&self) -> Option<(usize, usize)> {
+        if self.widest == 0 {
+            return None;
+        }
+        Some((
+            self.widest * SIXEL_COLUMN_PX,
+            (self.stacked_bands + 1) * SIXEL_BAND_PX,
+        ))
+    }
+}
+
+/// Count what the stream paints — columns and bands — routing each token to
+/// the matching `PaintCursor` intent. '#' GCO digits are parameters, not
+/// pixels; everything else (separators, ST) is stepped over.
+fn measure_paint_runs(payload: &[u8]) -> PaintCursor {
+    let mut cur = PaintCursor::default();
+    let mut i = 0;
+    while i < payload.len() {
+        match payload[i] {
+            b'$' => cur.carriage_return(),
+            b'-' => cur.next_band(),
+            b'+' => cur.stack_band(),
+            b'?' | b'0'..=b'9' => cur.paint(1),
+            b'#' => {
+                i += 1;
+                while i < payload.len() && payload[i].is_ascii_digit() {
+                    i += 1;
+                }
+                continue;
+            }
+            b'!' => {
+                i += 1;
+                let mut n = 0usize;
+                while i < payload.len() && payload[i].is_ascii_digit() {
+                    n = n * 10 + (payload[i] - b'0') as usize;
+                    i += 1;
+                }
+                if i < payload.len() {
+                    cur.paint(n);
+                    i += 1;
+                }
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    cur
+}
 
 /// DECGCR: `"<nx>;<ny>;<width_px>;<height_px>` — four numeric fields; the
 /// image size is fields 3 and 4. Anything else is not a raster header.
@@ -132,61 +220,6 @@ fn declared_raster_size(payload: &[u8]) -> Option<(usize, usize)> {
     let width = fields.next()??;
     let height = fields.next()??;
     Some((width, height))
-}
-
-/// Count painted columns/bands: each graphic char paints one 6px column;
-/// '$' returns to the line start, '-' ends the band (CR+LF), '+' stacks a
-/// new band without rewinding; `!N<char>` repeats a column N times. '#'
-/// introduces a color — its digits are parameters, not graphics.
-fn measure_paint_runs(payload: &[u8]) -> (usize, usize) {
-    let mut cursor_cols = 0usize;
-    let mut widest_row_cols = 0usize;
-    let mut bands = 1usize;
-    let mut i = 0;
-    while i < payload.len() {
-        match payload[i] {
-            b'$' => {
-                widest_row_cols = widest_row_cols.max(cursor_cols);
-                cursor_cols = 0;
-                i += 1;
-            }
-            b'-' => {
-                widest_row_cols = widest_row_cols.max(cursor_cols);
-                cursor_cols = 0;
-                bands += 1;
-                i += 1;
-            }
-            b'+' => {
-                bands += 1;
-                i += 1;
-            }
-            b'#' => {
-                i += 1;
-                while i < payload.len() && payload[i].is_ascii_digit() {
-                    i += 1;
-                }
-            }
-            b'!' => {
-                i += 1;
-                let mut n = 0usize;
-                while i < payload.len() && payload[i].is_ascii_digit() {
-                    n = n * 10 + (payload[i] - b'0') as usize;
-                    i += 1;
-                }
-                if i < payload.len() {
-                    cursor_cols += n;
-                    i += 1;
-                }
-            }
-            b'?' | b'0'..=b'9' => {
-                cursor_cols += 1;
-                i += 1;
-            }
-            _ => i += 1,
-        }
-    }
-    widest_row_cols = widest_row_cols.max(cursor_cols);
-    (widest_row_cols, bands)
 }
 
 #[cfg(test)]
