@@ -26,8 +26,9 @@ pub struct HostBridge {
     pointer_shape: Option<String>,
     pending_events: Vec<HostEvent>,
     is_light_theme: bool,
-    emitted_sixel: bool,
-    sixel_cleared: bool,
+    /// Pane-local Sixel lifecycle: emitted/clear latches and the host-covered
+    /// cell rect, consolidated on one state machine (docs/63).
+    sixel: crate::vte::sixel::SixelState,
     /// Level-latched BEL from this pane (docs/62). A latch, never a queue:
     /// bell floods stay O(1) and idempotent. Consumed by Session's attention
     /// drain via `take_bell_latch` following the `take_sixel_cleared` pattern.
@@ -47,15 +48,38 @@ pub struct KittyNoteState {
 impl HostBridge {
     #[inline(always)]
     pub fn clear_sixel_if_emitted(&mut self) {
-        if self.emitted_sixel {
-            self.emitted_sixel = false;
-            self.sixel_cleared = true;
-        }
+        self.sixel.note_screen_clear();
+    }
+
+    /// DCS capture arm: measures the payload and re-arms the lifecycle with
+    /// the cell rect it covers (see `vte::sixel`).
+    #[inline(always)]
+    pub(super) fn arm_sixel(
+        &mut self,
+        payload: &[u8],
+        pos: crate::bsp::GridPos,
+        screen: crate::bsp::GridSize,
+        cell_px: crate::bsp::CellPx,
+    ) {
+        self.sixel.arm_from_payload(payload, pos, screen, cell_px);
+    }
+
+    /// Pane-local rect currently carrying forwarded Sixel pixels (docs/63).
+    #[inline(always)]
+    pub fn sixel_overlay(&self) -> Option<crate::bsp::Rect> {
+        self.sixel.overlay()
+    }
+
+    /// Scroll-region content shift: pane-local coordinates go stale, and the
+    /// scroll's wholesale row damage overwrites host pixels.
+    #[inline(always)]
+    pub(super) fn disarm_sixel_overlay(&mut self) {
+        self.sixel.disarm();
     }
 
     #[inline(always)]
     pub fn take_sixel_cleared(&mut self) -> bool {
-        std::mem::take(&mut self.sixel_cleared)
+        self.sixel.take_cleared()
     }
 
     #[inline(always)]
@@ -103,9 +127,6 @@ impl HostBridge {
     }
 
     pub(super) fn push_event(&mut self, event: HostEvent) {
-        if matches!(event, HostEvent::Sixel { .. }) {
-            self.emitted_sixel = true;
-        }
         if self.pending_events.len() < 96 {
             self.pending_events.push(event);
         }

@@ -91,6 +91,23 @@ impl Compositor {
         }
     }
 
+    /// Surgical sibling of `invalidate_sixel` (docs/63): marks one screen rect
+    /// as "host content unknown" so the next diff re-emits those cells even if
+    /// the grid thinks they are unchanged — how forwarded Sixel pixels get
+    /// deleted when an app overwrites the area with the same blanks it had
+    /// before the image was drawn.
+    pub fn force_reemit(&mut self, rect: Rect) {
+        let last_row = rect.bottom().min(self.rows as u16);
+        for r in (rect.y as usize).min(self.rows)..last_row as usize {
+            let row = &mut self.back[r * self.cols..(r + 1) * self.cols];
+            let c0 = (rect.x as usize).min(self.cols);
+            let c1 = (rect.right() as usize).min(self.cols);
+            if c0 < c1 {
+                row[c0..c1].fill(TerminalCell::SENTINEL);
+            }
+        }
+    }
+
     #[inline(always)]
     pub const fn size(&self) -> GridSize {
         GridSize::new(self.cols, self.rows)

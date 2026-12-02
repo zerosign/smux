@@ -1945,11 +1945,26 @@ impl Session {
             let inner_h = clipped.height as usize;
 
             if pane.viewport.scroll_offset == 0 {
-                // Live Screen from PaneGrid - INCREMENTAL DAMAGE BLIT
+                // Live Screen from PaneGrid - INCREMENTAL DAMAGE BLIT.
+                // Sixel overlay enforcement (docs/63): the host carries pixels
+                // our grid never modeled, so a grid-damage row crossing the
+                // overlay must re-emit even where cells look unchanged. Rows
+                // only force when actually damaged — the frame that installs
+                // an image does not wipe it, a later "clear with spaces" does.
                 let max_rows = inner_h.min(pane.grid.height());
+                let overlay = pane.grid.host().sixel_overlay();
                 for r in pane.viewport.damage.iter_rows() {
                     if r < max_rows {
                         blit_pane_row(&mut self.compositor, clipped, r, pane.grid.row_cells(r));
+                        if let Some(ov) = overlay
+                            && r >= ov.y as usize
+                            && (r as u16) < ov.bottom()
+                        {
+                            let strip =
+                                Rect::new(clipped.x + ov.x, clipped.y + r as u16, ov.width, 1)
+                                    .clip(clipped);
+                            self.compositor.force_reemit(strip);
+                        }
                     }
                 }
             } else {
@@ -1959,6 +1974,9 @@ impl Session {
                     let line_cells = pane.get_abs_line_cells(start_line + r);
                     blit_pane_row(&mut self.compositor, clipped, r, line_cells);
                 }
+                // Overlay forcing is skipped while scrollback is viewed: the
+                // pane-local rect no longer maps to screen rows. Scrolling
+                // live content drops the overlay via finish_scroll_damage.
             }
             pane.viewport.damage.clear();
 
@@ -5025,5 +5043,55 @@ mod attention_tests {
         );
         // p1 is no longer in tab 0's map after stashing; silence unused warning paths.
         let _ = p1;
+    }
+
+    #[test]
+    fn sixel_art_is_erased_by_later_unchanged_cells() {
+        // docs/63 reproduction: rmpc "clears" album art by writing spaces over
+        // cells the grid already believes are blank; the overlay force must
+        // still re-emit them so the host deletes the pixels.
+        let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
+        let (stdout_r, stdout_w) =
+            rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+        let mut session = Session::new(event_loop.handle(), stdout_w, 80, 24, String::new());
+        let (r1, _w1) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+        let p1 = session
+            .add_pane(401, r1, Viewport::new(0, 1, 80, 23))
+            .unwrap();
+
+        feed(
+            p1,
+            &mut session,
+            b"\x1b[4;11H\x1bP0;1;q\"1;1;40;32#0~\x1b\\",
+        );
+        let out1 = render_and_drain(&mut session, &stdout_r);
+        let f1 = String::from_utf8_lossy(&out1);
+        assert!(
+            f1.contains("\x1bP0;1q\"1;1;40;32"),
+            "image must be forwarded to the host"
+        );
+        assert!(
+            session.tabs[0].panes[&p1]
+                .grid
+                .host()
+                .sixel_overlay()
+                .is_some(),
+            "armed overlay must be retained after the image frame"
+        );
+
+        // Same-looking blank writes over the art area must force re-emission
+        // (ECH runs of 10 cells starting at the image columns).
+        feed(
+            p1,
+            &mut session,
+            b"\x1b[4;11H          \x1b[5;11H          ",
+        );
+        let out2 = render_and_drain(&mut session, &stdout_r);
+        let f2 = String::from_utf8_lossy(&out2);
+        assert!(
+            f2.contains("\x1b[10X") && f2.contains("\x1b[6;11H"),
+            "unchanged blanks over live graphics must still reach the host, got {:?}",
+            f2
+        );
     }
 }

@@ -4,6 +4,7 @@ pub mod host;
 pub mod modes;
 pub mod screen;
 pub mod sgr;
+pub mod sixel;
 
 #[cfg(test)]
 mod tests;
@@ -394,6 +395,10 @@ impl PaneGrid {
             self.clear_row_extras(phys_r);
             self.screen.row_cells_mut(r).fill(empty);
         }
+        // Scrolling re-emits every region row with shifted content, which
+        // overwrites any host graphics there; the overlay rect's coordinates
+        // are stale afterwards, so drop it rather than mis-force (docs/63).
+        self.host.disarm_sixel_overlay();
         if self.screen.has_wide_chars {
             for r in top..=bottom {
                 self.screen.mark_row_wide(r);
@@ -830,6 +835,8 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             reply: PtyReplyFd(self.grid.pty_master_fd),
             cursor_pos: self.grid.cursor.pos,
             kitty_graphics: dcs_apc::host_supports_kitty_graphics(),
+            cell_px: self.grid.cell_px,
+            screen: self.grid.screen.size(),
         }
         .dispatch_apc(payload);
     }
@@ -846,6 +853,8 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
             reply: PtyReplyFd(self.grid.pty_master_fd),
             cursor_pos: self.grid.cursor.pos,
             kitty_graphics: dcs_apc::host_supports_kitty_graphics(),
+            cell_px: self.grid.cell_px,
+            screen: self.grid.screen.size(),
         }
         .dispatch_dcs(params, intermediates, action, payload);
     }

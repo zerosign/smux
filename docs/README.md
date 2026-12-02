@@ -328,3 +328,7 @@ For Linux/Wayland coding workflows (Neovim + LSP + `Niri` / `srun`), **`foot` is
 62. **[Attention Pipeline (Bell, OSC 9/777/99) — E2E Flow Audit & Plan](file:///home/zerosign/Repositories/devtool/console/smux/docs/62_attention_pipeline_bell_osc9_osc99_plan.md)**
     - Code-verified audit: BEL swallowed, OSC 9 mis-scoped, OSC 99 unhandled, notifications from background panes queued forever (active-pane-only drain), and the docs-38 urgency machinery existing with no consumer.
     - Design: presentational vs attention drain split, `HostBridge.bell_latched` (latch, never a queue), pane-attributed OSC 777 re-emission, derived per-tab attention badge (the one real contract change: `TabItem { title, badge }`), documented Wayland drop policy for CSI `1t/5t` and OSC 1337.
+
+63. **[Sixel Overlay Lifecycle — Stale Album Art Under Multiplexed Diffing](file:///home/zerosign/Repositories/devtool/console/smux/docs/63_sixel_overlay_lifecycle.md)**
+    - Root cause: two diff layers (rmpc + smux) with the multiplexer blind to host-side pixels it forwarded; `clear_area`'s spaces hit cells the grid already believed blank.
+    - Fix as contract: `SixelState` lifecycle (arm/force/disarm) owned per pane, `CellPx::cover_rect` geometry, `Compositor::force_reemit` for damaged rows crossing live overlays; E2E test proves later blank writes erase art.

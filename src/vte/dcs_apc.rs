@@ -1,6 +1,6 @@
 use std::sync::OnceLock;
 
-use crate::bsp::GridPos;
+use crate::bsp::{CellPx, GridPos, GridSize};
 use crate::parser::CsiParams;
 
 use super::ReplySink;
@@ -50,6 +50,8 @@ pub(super) struct DcsApcHandler<'a, R: ReplySink> {
     pub(super) reply: R,
     pub(super) cursor_pos: GridPos,
     pub(super) kitty_graphics: bool,
+    pub(super) cell_px: CellPx,
+    pub(super) screen: GridSize,
 }
 
 impl<'a, R: ReplySink> DcsApcHandler<'a, R> {
@@ -112,6 +114,10 @@ impl<'a, R: ReplySink> DcsApcHandler<'a, R> {
             seq.push(b'q');
             seq.extend_from_slice(payload);
             seq.extend_from_slice(b"\x1b\\");
+            // Track host-side coverage so the next render force-reemits over
+            // it; foot then deletes the graphics the app meant to erase.
+            self.host
+                .arm_sixel(payload, self.cursor_pos, self.screen, self.cell_px);
             self.host.push_event(HostEvent::Sixel {
                 pos: self.cursor_pos,
                 data: seq,

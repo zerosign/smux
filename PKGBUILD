@@ -1,6 +1,6 @@
 # Maintainer: zerosign
 pkgname=smux-git
-pkgver=0.1.0.r81.g876b2e4
+pkgver=0.1.0.r106.gf74c4df
 pkgrel=1
 pkgdesc="High-performance single-threaded terminal multiplexer written in Rust with std::simd and rustix"
 arch=('x86_64')

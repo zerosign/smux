@@ -1,6 +1,6 @@
 use super::sgr::xterm_256_to_rgb;
 use super::*;
-use crate::bsp::{GridPos, GridSize};
+use crate::bsp::{CellPx, GridPos, GridSize};
 use crate::parser::SmuxParser;
 use std::os::fd::AsRawFd;
 
@@ -810,6 +810,8 @@ fn test_vte_kitty_kbd_stack_and_apc_graphics_query() {
         reply: PtyReplyFd(pipe_w.as_raw_fd()),
         cursor_pos: GridPos::ZERO,
         kitty_graphics: false,
+        cell_px: CellPx::DEFAULT,
+        screen: GridSize::new(80, 24),
     }
     .dispatch_apc(b"Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA");
     assert!(rustix::io::read(&pipe_r, &mut buf).is_err());
@@ -819,6 +821,8 @@ fn test_vte_kitty_kbd_stack_and_apc_graphics_query() {
         reply: PtyReplyFd(pipe_w.as_raw_fd()),
         cursor_pos: GridPos::ZERO,
         kitty_graphics: true,
+        cell_px: CellPx::DEFAULT,
+        screen: GridSize::new(80, 24),
     }
     .dispatch_apc(b"Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA");
     let n3 = rustix::io::read(&pipe_r, &mut buf).unwrap();
@@ -1325,4 +1329,47 @@ fn test_bell_latches_and_reset_clears() {
     let (mut grid, _, _) = feed_streams(20, 5, &["\x07"]);
     grid.reset_to_initial_state(&mut Viewport::new(0, 0, 20, 5));
     assert!(!grid.host.bell_latched());
+}
+
+#[test]
+fn test_sixel_overlay_registered_from_decgcr() {
+    // Default CellPx 8x16: 40x64px at cursor (col 9, row 2) => 5x4 cells.
+    let (grid, _, _) = feed_streams(40, 10, &["\x1b[3;10H\x1bP0;1;q\"1;1;40;64#0~\x1b\\"]);
+    let ov = grid
+        .host()
+        .sixel_overlay()
+        .expect("DECGCR sixel must arm overlay");
+    assert_eq!((ov.x, ov.y, ov.width, ov.height), (9, 2, 5, 4));
+}
+
+#[test]
+fn test_sixel_overlay_replaced_and_survives_plain_writes() {
+    let (mut grid, _, _) = feed_streams(40, 10, &["\x1b[3;10H\x1bP0;1;q\"1;1;40;64#0~\x1b\\"]);
+    let first = grid.host().sixel_overlay();
+    // A plain grid write must NOT disarm the overlay (that is render-side).
+    feed_streams_in(&mut grid, "\x1b[3;10Hhello");
+    assert_eq!(grid.host().sixel_overlay(), first);
+    // A new image replaces it.
+    feed_streams_in(&mut grid, "\x1b[1;1H\x1bP0;1;q\"1;1;16;16#0~\x1b\\");
+    assert_eq!(
+        grid.host().sixel_overlay().map(|r| (r.x, r.y)),
+        Some((0, 0))
+    );
+}
+
+fn feed_streams_in(grid: &mut PaneGrid, s: &str) {
+    // local continuation helper for overlay state-machine tests
+    let mut scrollback = Buffer::new(100, grid.width()).unwrap();
+    let mut viewport = Viewport::new(0, 0, grid.width() as u16, grid.height() as u16);
+    let mut status = PaneRecordStore::new();
+    let mut parser = SmuxParser::new();
+    {
+        let mut dispatcher = VteDispatcher {
+            grid,
+            scrollback: &mut scrollback,
+            viewport: &mut viewport,
+            status_store: &mut status,
+        };
+        parser.advance(&mut dispatcher, s.as_bytes());
+    }
 }
