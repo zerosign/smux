@@ -4,3 +4,5 @@ perf.data.old
 *.log
 
 __pycache__/
+/pkg/
+*.pkg.tar.zst
