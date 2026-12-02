@@ -63,17 +63,24 @@ trust order:
    start. chafa (hence rmpc) always emits it; fields 3/4 are authoritative.
    A *malformed* header still returns `None` rather than falling through:
    measuring header bytes as graphics would be confidently wrong.
-2. **Measured — `PaintCursor`**: a small struct owning the sixel movement
-   rules, driven by a token-routing loop:
+2. **Measured** — two collaborating pieces, one byte stream:
+   - `sixel_ops(payload)` borrows the payload and yields `SixelOp` tokens
+     (DEC grammar lives *here* and nowhere else): `!N<char>` becomes one
+     `Paint(N)` — and only if a real graphic char follows the count, so
+     `!12$` keeps its `$`; `#reg[;comp...]` GCO color parameters (including
+     `;`-digit continuations) are absorbed as a single `Control` token.
+   - `PaintCursor` folds tokens into an envelope via `apply(op)` —
+     `paint` / `carriage_return` / `next_band` / `stack_band` — with no raw
+     byte handling, so it can never misread a parameter as pixels.
 
-   | stream token | cursor intent | geometry |
-   |---|---|---|
-   | `?` / `0-9` graphic char | `paint(1)` | one 6px column |
-   | `!N<char>` repeat | `paint(N)` | N columns (RSG) |
-   | `$` | `carriage_return()` | rewind, same band |
-   | `-` | `next_band()` | rewind + stack band |
-   | `+` | `stack_band()` | stack band, keep column |
-   | `#<digits>` | (skipped) | GCO color params are not pixels |
+   | stream token | op | cursor effect | geometry |
+   |---|---|---|---|
+   | `?` / `0-9` | `Paint(1)` | `paint(1)` | one 6px column |
+   | `!N<char>` | `Paint(N)` | `paint(N)` | N columns (repeat) |
+   | `$` | `CarriageReturn` | `carriage_return()` | rewind, same band |
+   | `-` | `NextBand` | `next_band()` | rewind + stack band |
+   | `+` | `StackBand` | `stack_band()` | stack band, keep column |
+   | `#…` params / ESC / ST | `Control` | — | no envelope effect |
 
    `extent_px()` converts the envelope at sixel's fixed raster rate:
    `widest × 6px` by `(stacked_bands + 1) × 6px` — first band implicit.
@@ -83,8 +90,9 @@ ever consumed by forced re-emission. A too-wide rect costs a few redundant
 cells (terminal redraws what it already shows — invisible). A too-narrow
 rect *misses an erase* — exactly the stale-art bug this doc exists to fix.
 Hence: `paint()` tracks the max immediately (so `+` cannot lose a wide
-band), trailing `+` bands count, and leftover GCO digits (e.g. `#1;3;5;6`
-palette params) are allowed to over-count columns. Known deliberate gap:
+band) and trailing `+` bands count. GCO precision was affordable once the
+lexer owned the grammar: palette digits no longer over-count at all, while
+unknown controls still fall to the safe (wide) side. Known deliberate gap:
 interlaced output (`P1=1|2`) doubles effective band height — chafa never
 emits it; if some future client does, multiply `stacked_bands` at the DCS
 param level, not inside the cursor.
@@ -97,7 +105,8 @@ Pixel→cell conversion is *not* here: `CellPx::cover_rect` owns that
 | Concern | Owner | API |
 |---|---|---|
 | Wire format size parsing | `vte/sixel.rs` | `image_pixels()` = declared ∨ measured |
-| Sixel cursor movement envelope | `vte/sixel.rs::PaintCursor` | `paint` / `carriage_return` / `next_band` / `stack_band` / `extent_px` |
+| Sixel DEC grammar (token lexing) | `vte/sixel.rs::sixel_ops` | `SixelOp` over borrowed payload, no index bookkeeping |
+| Sixel cursor movement envelope | `vte/sixel.rs::PaintCursor` | `apply(op)` / `paint` / `carriage_return` / `next_band` / `stack_band` / `extent_px` |
 | px ↔ cell geometry | `bsp::CellPx` | `cover_rect()` |
 | pane-local → screen mapping | `bsp::Rect` | `translated()`, `clip()` |
 | lifecycle + latches | `vte::sixel::SixelState` (in `HostBridge`) | `arm_from_payload`, `note_screen_clear`, `take_cleared`, `disarm`, `overlay` |
