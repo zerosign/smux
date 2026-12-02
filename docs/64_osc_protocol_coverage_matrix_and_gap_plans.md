@@ -42,8 +42,33 @@ etc.) are *future-proofing seams only* — today they describe foot.
 | **OSC 633 / OSC 1337** | **NO** (VS Code / macOS iTerm2) | n/a |
 
 **Effect on this doc:** plan item G4 (7501 host relay) is **rejected R6**;
-everything else in §2 survives because it is either foot-native (G1) or
-smux-surface-only (G2a/G2b/G3).
+G3 (IPC attention push) is **rejected R7** (see §0.1); everything else in §2
+survives because it is either foot-native (G1) or smux-surface-only (G2a/G2b).
+
+---
+
+## 0.1 Architecture Policy: smux-as-is (no client/server protocol surface)
+
+`smux` is a **clientless, sessionless single binary** (docs/19/39). Applied as
+a protocol gate:
+
+> **No new protocol may require persistent protocol-level sessions —
+> subscriptions, streaming commands, attach/detach semantics, or any
+> server-managed client state.** External integration stays within the
+> existing control plane shape: one command → one JSON reply → connection
+> closed (docs/40), or pure PTY-stream sequences.
+
+Boundary note: the existing Unix-socket control plane (`list-tabs`,
+`split-h`, …) *stays* — one-shot commands are how smux is used "as it is".
+What this policy forbids is extending it into pub/sub: the moment waybar/niri
+needs a *live stream*, smux would owe subscriber lifetimes, backpressure,
+and reconnect semantics — i.e., become a server with clients. Polling
+`list-tabs` from outside costs one line-delimited command; freshness is the
+poller's concern, not a protocol we must grow.
+
+**Effect on this doc:** G3 (IPC attention push stream) → rejected as R7.
+The attention *data* it would have carried is already exposed statelessly
+via `list-tabs`/`list-tree` `"attention"` fields (docs/62, shipped).
 
 ---
 
@@ -71,16 +96,16 @@ smux-surface-only (G2a/G2b/G3).
 | **OSC 633** VS Code | ✗ | — | — | **REJECTED** (R1) | — |
 | **OSC 1337** iTerm2 notify/image | ✗ | — | — | **REJECTED** (R2) | docs/62 §2.4 |
 | **`DCS tmux;` pass-through** | ✗ (unknown DCS → swallowed) | — | — | **REJECTED** (R4) | grammar-verified |
-| IPC attention **push** | — | — | pull-only (`list-tabs`/`list-tree` fields) | **GAP** (G3) | docs/62 §2.4 seam |
+| IPC attention | — | `prev_attention` diff exists | pull-only (`list-tabs`/`list-tree` fields, shipped) | **FULL-as-designed**; push stream rejected R7 (§0.1) | docs/62 §2.4 seam |
 | `notify-send` fallback | — | — | — | **REJECTED** (R3) | docs/62 |
 
 ---
 
-## 2. The three real gaps worth planning
+## 2. The real gaps worth planning (after §0/§0.1 filters)
 
-G1 (52 relay) and G2/G4 (133 + 7501 wiring) are **inconsistencies we already
+G1 (52 relay) and G2 (133 + 7501 wiring) are **inconsistencies we already
 created**: we now have an attention pipeline and semantic-prompt ingestion but
-disconnected tails. G3 completes the IPC story we started.
+disconnected tails. G3/G4 survive only as sketches — rejected by policy.
 
 ### G1 — OSC 52 SET relay (child → host clipboard)
 
@@ -144,29 +169,14 @@ parse it, so the two features co-occur); needs a scrollback-visible rule.
 **Effort: M.** Tests: prompt list built from fed streams; jump clamps at
 boundaries; exit badge.
 
-### G3 — IPC attention **push** (event stream, not polling)
+### ~~G3 — IPC attention push stream~~ → REJECTED as R7 (§0.1)
 
-**Problem:** waybar/niri hooks can read `"attention":"blocked"` — but only if
-they poll `list-tabs`. The paste's whole premise ("terminal surfaces state to
-the outside") argues for push.
-
-**Design (bounded, latch-honest):**
-- `ipc.rs`: new command `events` → upgrades that connection to a
-  line-delimited stream: `{"attention":{"tab":2,"pane":5,"state":"blocked"}}`.
-- Session: attention pass already computes `tab_attention()` per frame — diff
-  against `prev_attention` (field EXISTS from docs/62); emit transitions
-  (None→Some, Some(a)→Some(b), Some→None) to subscribers.
-- **Backpressure rule = the bell-latch rule:** one pending attention frame per
-  subscriber (last-wins), never queue (floods must not grow memory). Slow
-  clients lose intermediate states, never block the mux.
-- calloop: `Sender` per subscriber registered once; loop already single-threaded.
-**Pros:** zero-poll desktop integration; exact same derived data as badges
-(one truth). **Cons:** IPC protocol addition = docs/40 version surface;
-subscriber lifetime across tab close (cleanup on disconnect).
-**Propagation:** `ipc.rs` (+command, +registry map `SocketId→Sender`),
-`session.rs` (diff in attention pass — the hook point is already inside the
-frame loop), docs/40+57 (+command row). **Effort: M.** Test: subscribe, drive
-blocked/bell/clear through a pane grid, assert line transitions + last-wins.
+Design sketch retained for the record only (would need: `events` command
+upgrading a connection to a stream; `SocketId→Sender` registry; last-wins
+pending-frame backpressure; subscriber lifetime across tab close). Rejected
+because those three bullets are, precisely, client/server machinery — and
+the state it would carry is already readable one-shot via `list-tabs`
+attention fields (docs/62).
 
 ### ~~G4 — OSC 7501 host relay~~ → REJECTED as R6 (foot-first policy)
 
@@ -185,6 +195,7 @@ normalized record with base64 caps. Until then foot discards it — emitting
 | R4 | `DCS tmux;…` pass-through | apps only emit it when `$TMUX` is set — we deliberately don't; raw pass-through would also bypass grid/attention semantics (the opposite of our architecture). If someday needed: decode-double-esc → dispatch inner OSC *through our own parser*, never raw forward. |
 | R5 | OSC 52 query relay | needs async host→PTY reply plumbing AND lets any child read the real clipboard (prompt-injection exfil). Empty reply (status quo) is the safe lie. |
 | R6 | OSC 7501 re-emit to host | **foot does not implement 7501** (§0 evidence) — host-facing emission with no consumer violates the foot-first policy. Design sketch retained above G4 for a hypothetical future host. |
+| R7 | IPC attention push stream (pub/sub) | §0.1: persistent subscribers = smux becoming a server with clients. Stateless one-shot `list-tabs`/`list-tree` attention reads (shipped) cover the same consumers; cadence belongs to the poller. |
 
 ---
 
@@ -197,7 +208,7 @@ stations; a new protocol is complete only when all relevant ones exist:
 1. PARSE     host.rs / modes.rs dispatch arm         (wire grammar; caps; sanitization)
 2. STATE     HostBridge field OR CellExtras sidecar  (level-latch > queue; bounded)
 3. CLASSIFY  presentational vs attention vs egress   (session drain table)
-4. SURFACE   frame bytes / badge / IPC field / push  (derived per frame, never stored truth)
+4. SURFACE   frame bytes / badge / IPC one-shot read (derived per frame, never stored truth)
 5. RECORD    docs/57 row + matrix here + tests       (vte dispatch test ⇒ E2E byte assertion)
 ```
 
@@ -207,7 +218,7 @@ stations; a new protocol is complete only when all relevant ones exist:
 |---|---|---|---|---|
 | 1 | G2a 7501 auto-clear wiring | XS | — | stale badges vanish (correctness) |
 | 2 | G1 OSC 52 relay | S | — | nvim/agents copy-out works |
-| 3 | G3 IPC attention push | M | — | event-driven waybar/niri |
+| 3 | ~~G3 IPC attention push~~ | — | rejected R7 | `list-tabs` polling covers it (§0.1) |
 | 4 | G2b prompt jump + exit | M | G2a nice-to-have | tmux-class shell integration (foot itself shows 133 marks are meaningful) |
 
 **G4 removed from the plan** (now R6): the sequencing list contains no
