@@ -74,8 +74,8 @@ impl SixelState {
         self.overlay = None;
     }
 
-    /// A new image was forwarded, emitted at `pos`: measure it, convert to
-    /// covered cells, and re-arm (the single entry point renderers call).
+    /// A new image was forwarded, emitted at `pos`: size it from the stream,
+    /// convert to covered cells, and re-arm (the single entry point).
     #[inline(always)]
     pub fn arm_from_payload(
         &mut self,
@@ -90,32 +90,143 @@ impl SixelState {
     }
 }
 
-/// Pixel size of a sixel image, from one of two components:
-///
-/// 1. **Declared**: a DECGCR raster header (`"1;1;<w>;<h>`) states the
-///    size directly — chafa/rmpc always emit one. Trust it.
-/// 2. **Measured**: otherwise count what the stream *paints* —
-///    `(columns, bands)` of sixel graphics — and convert at sixel's fixed
-///    raster rate of 6px per column and per band. Over-counting (a coarse
-///    measure) is safe: it only forces extra re-emission, never a missed
-///    erase. Under-counting is not, hence the conservative rules below.
-pub(super) fn image_pixels(payload: &[u8]) -> Option<(usize, usize)> {
-    // A raster header is authoritative even when malformed: we cannot know
-    // the size, and scanning header bytes as graphics would over-report.
-    if payload.first() == Some(&b'"') {
-        return declared_raster_size(payload);
-    }
-    measure_paint_runs(payload).extent_px()
-}
-
 /// One sixel graphic column / one band covers exactly 6 pixels.
 const SIXEL_COLUMN_PX: usize = 6;
 const SIXEL_BAND_PX: usize = 6;
 
-/// The paint envelope of a sixel data stream: tracks the raster cursor and
-/// the widest band it reached, without decoding pixel values. Movement rules
-/// are Sixel's own: '$' rewinds within a band, '-' stacks the next band,
-/// '+' stacks without rewinding, and each graphic char paints one column.
+/// Pixel extent of a sixel image: one fold pass over the data stream.
+/// A declared raster header (`"…`, DEC's DECGCR) wins when present — it is
+/// exact — otherwise the paint runs are measured (conservative, see
+/// `PaintCursor`). Grammar is DEC's; the trust order is ours.
+pub(super) fn image_pixels(payload: &[u8]) -> Option<(usize, usize)> {
+    let mut envelope = PaintCursor::default();
+    for op in (SixelLexer { rest: payload }) {
+        envelope.apply(op);
+    }
+    envelope.extent_px()
+}
+
+/// DEC data-stream grammar position. Every byte resolves to exactly one op;
+/// parameter bytes (`!N<char>`, `#reg[;comp…]`, `"a;b;c;d`) are consumed by
+/// the lexer, so `PaintCursor` never sees raw digits it could misread.
+#[derive(Debug, PartialEq, Eq)]
+enum SixelOp {
+    Paint(usize),
+    CarriageReturn,
+    NextBand,
+    StackBand,
+    /// DECGCR `"nx;ny;wpx;hpx`: authoritative declared image size.
+    Raster {
+        width_px: usize,
+        height_px: usize,
+    },
+    /// Color controls / unrecognized bytes: no envelope effect.
+    Control,
+}
+
+/// DEC's shared numeric-parameter grammar: the longest leading run of
+/// `digit[;digit]*`. One rule, two callers — the `"` arm parses those fields
+/// as raster sizes, the `#` arm skips them as color parameters.
+fn numeric_field_span(bytes: &[u8]) -> &[u8] {
+    let end = bytes
+        .iter()
+        .position(|&b| !(b.is_ascii_digit() || b == b';'))
+        .unwrap_or(bytes.len());
+    &bytes[..end]
+}
+
+/// Sixel graphic chars are the range 0x3F–0x7A (`?`, `@`, `A`–`Z`,
+/// `[ \ ] ^ _ \``, `a`–`z`); the bitmap bits ride their ASCII value.
+/// Digits are *parameter-only* — never standalone graphics.
+#[inline(always)]
+fn is_graphic(b: u8) -> bool {
+    matches!(b, 0x3F..=0x7A)
+}
+
+/// Borrowed token stream over the payload: iteration shrinks a slice, so no
+/// index bookkeeping and no peek-clone gymnastics.
+struct SixelLexer<'a> {
+    rest: &'a [u8],
+}
+
+impl<'a> Iterator for SixelLexer<'a> {
+    type Item = SixelOp;
+
+    fn next(&mut self) -> Option<SixelOp> {
+        let (b, tail) = self.rest.split_first()?;
+        self.rest = tail;
+        let op = match *b {
+            b'$' => SixelOp::CarriageReturn,
+            b'-' => SixelOp::NextBand,
+            b'+' => SixelOp::StackBand,
+            b'"' => self.raster_op(),
+            b'#' => {
+                self.skip_numeric_params();
+                SixelOp::Control
+            }
+            b'!' => self.repeat_op(),
+            b if is_graphic(b) => SixelOp::Paint(1),
+            _ => SixelOp::Control, // ESC, ST, digits-as-strays, ';'...
+        };
+        Some(op)
+    }
+}
+
+impl SixelLexer<'_> {
+    /// DECGCR: `"nx;ny;wpx;hpx`. The numeric span is consumed either way —
+    /// those bytes are parameters, never graphics; an unparseable header just
+    /// loses the declaration (measurement may still cover it).
+    fn raster_op(&mut self) -> SixelOp {
+        let span = numeric_field_span(self.rest);
+        self.rest = &self.rest[span.len()..];
+        let mut fields = span
+            .split(|&b| b == b';')
+            .map(|part| std::str::from_utf8(part).ok()?.parse::<usize>().ok());
+        match (
+            fields.next().flatten(),
+            fields.next().flatten(),
+            fields.next().flatten(),
+            fields.next().flatten(),
+        ) {
+            (Some(_nx), Some(_ny), Some(width_px), Some(height_px)) => SixelOp::Raster {
+                width_px,
+                height_px,
+            },
+            _ => SixelOp::Control,
+        }
+    }
+
+    /// GCO `#reg[;comp…]` parameter list, same numeric span grammar.
+    fn skip_numeric_params(&mut self) {
+        let span = numeric_field_span(self.rest);
+        self.rest = &self.rest[span.len()..];
+    }
+
+    /// Repeat introducer `!N<char>`: a run only counts if a real graphic
+    /// char follows the count, so `!12$` keeps its carriage return.
+    fn repeat_op(&mut self) -> SixelOp {
+        let mut n = 0usize;
+        while let Some((&d, tail)) = self.rest.split_first() {
+            if !d.is_ascii_digit() {
+                break;
+            }
+            n = n * 10 + (d - b'0') as usize;
+            self.rest = tail;
+        }
+        match self.rest.split_first() {
+            Some((&c, tail)) if is_graphic(c) => {
+                self.rest = tail;
+                SixelOp::Paint(n)
+            }
+            _ => SixelOp::Control,
+        }
+    }
+}
+
+/// The envelope of a sixel data stream: the raster cursor, the widest band
+/// reached, and any declared size. Movement rules are DEC's (`$` rewinds
+/// within a band, `-` stacks the next band, `+` stacks without rewinding);
+/// the counting policy is ours, so `apply`/`extent_px` own the trust order.
 #[derive(Default)]
 struct PaintCursor {
     /// Column position inside the current band.
@@ -124,6 +235,8 @@ struct PaintCursor {
     widest: usize,
     /// Extra bands stacked beyond the implicit first one.
     stacked_bands: usize,
+    /// Declared raster size, if the stream stated one.
+    declared: Option<(usize, usize)>,
 }
 
 impl PaintCursor {
@@ -151,117 +264,36 @@ impl PaintCursor {
         self.stacked_bands += 1;
     }
 
-    /// Fold one lexer token into the envelope. The cursor's movement rules
-    /// are DEC's, its counting policy is ours: paint tracks the running max
-    /// so `+` (stack-without-rewind) can never lose a wide band.
+    /// Fold one lexer token into the envelope.
     fn apply(&mut self, op: SixelOp) {
         match op {
             SixelOp::Paint(n) => self.paint(n),
             SixelOp::CarriageReturn => self.carriage_return(),
             SixelOp::NextBand => self.next_band(),
             SixelOp::StackBand => self.stack_band(),
+            SixelOp::Raster {
+                width_px,
+                height_px,
+            } => self.declared = Some((width_px, height_px)),
             SixelOp::Control => {}
         }
     }
 
-    /// Coverage in pixels; `None` when nothing was ever painted. The first
-    /// band is implicit, and over-estimating trailing bands is harmless —
-    /// the overlay may only ever force redundant re-emission, never miss one.
+    /// Coverage in pixels. Declared wins when present — it is exact;
+    /// measurement is the fallback. Over-estimating via measurement is
+    /// harmless (redundant re-emission); under-estimating would miss an
+    /// erase, so the measured branch keeps trailing bands and maxes early.
     fn extent_px(&self) -> Option<(usize, usize)> {
-        if self.widest == 0 {
-            return None;
-        }
-        Some((
-            self.widest * SIXEL_COLUMN_PX,
-            (self.stacked_bands + 1) * SIXEL_BAND_PX,
-        ))
-    }
-}
-
-/// One semantic position of the sixel data stream. Every byte resolves to
-/// exactly one op; parameter bytes (`!N`, `#P;P;P`) are consumed by the
-/// lexer, so `PaintCursor` never sees raw digits it could misread.
-#[derive(Debug, PartialEq, Eq)]
-enum SixelOp {
-    Paint(usize),
-    CarriageReturn,
-    NextBand,
-    StackBand,
-    /// Color/terminator controls: no envelope effect.
-    Control,
-}
-
-/// Borrowed token stream over the payload — no index bookkeeping.
-/// `!` runs and `#` GCO parameters (including `;digit` continuations) are
-/// absorbed here, keeping DEC's grammar knowledge out of the cursor.
-fn sixel_ops(payload: &[u8]) -> impl Iterator<Item = SixelOp> + '_ {
-    let mut it = payload.iter().copied().peekable();
-    std::iter::from_fn(move || {
-        let b = it.next()?;
-        let op = match b {
-            b'$' => SixelOp::CarriageReturn,
-            b'-' => SixelOp::NextBand,
-            b'+' => SixelOp::StackBand,
-            b'?' | b'0'..=b'9' => SixelOp::Paint(1),
-            b'!' => {
-                let mut n = 0usize;
-                while it.peek().is_some_and(|d| d.is_ascii_digit()) {
-                    n = n * 10 + (it.next().unwrap() - b'0') as usize;
-                }
-                // Only a real graphic char after the count repeats; anything
-                // else ($, -, ESC, end) stays for its own token.
-                if it.peek().is_some_and(|c| matches!(c, b'?' | b'0'..=b'9')) {
-                    it.next();
-                    SixelOp::Paint(n)
-                } else {
-                    SixelOp::Control
-                }
+        self.declared.or_else(|| {
+            if self.widest == 0 {
+                return None;
             }
-            b'#' => {
-                // GCO parameters: digits, continued by ';'-digit runs.
-                loop {
-                    while it.peek().is_some_and(|d| d.is_ascii_digit()) {
-                        it.next();
-                    }
-                    if it.peek() == Some(&b';')
-                        && it.clone().nth(1).is_some_and(|d| d.is_ascii_digit())
-                    {
-                        it.next();
-                    } else {
-                        break;
-                    }
-                }
-                SixelOp::Control
-            }
-            _ => SixelOp::Control, // ESC, ST, whitespace, ';'...
-        };
-        Some(op)
-    })
-}
-
-/// Fold the token stream into the paint envelope.
-fn measure_paint_runs(payload: &[u8]) -> PaintCursor {
-    let mut cur = PaintCursor::default();
-    for op in sixel_ops(payload) {
-        cur.apply(op);
+            Some((
+                self.widest * SIXEL_COLUMN_PX,
+                (self.stacked_bands + 1) * SIXEL_BAND_PX,
+            ))
+        })
     }
-    cur
-}
-
-fn declared_raster_size(payload: &[u8]) -> Option<(usize, usize)> {
-    let rest = payload.strip_prefix(b"\"".as_slice())?;
-    let head_end = rest
-        .iter()
-        .position(|&b| !(b.is_ascii_digit() || b == b';'))
-        .unwrap_or(rest.len());
-    let mut fields = rest[..head_end]
-        .split(|&b| b == b';')
-        .map(|part| std::str::from_utf8(part).ok()?.parse::<usize>().ok());
-    let _origin_x = fields.next()??;
-    let _origin_y = fields.next()??;
-    let width = fields.next()??;
-    let height = fields.next()??;
-    Some((width, height))
 }
 
 #[cfg(test)]
@@ -269,11 +301,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn declared_raster_size_is_trusted() {
+    fn declared_raster_wins_and_malformed_falls_back_to_measurement() {
         // chafa/rmpc style DECGCR header.
-        assert_eq!(image_pixels(b"\"1;1;480;360#0~..."), Some((480, 360)));
+        assert_eq!(image_pixels(b"\"1;1;480;360#0????"), Some((480, 360)));
         assert_eq!(image_pixels(b"\"1;1;80;64"), Some((80, 64)));
-        // Fewer than four fields: not a raster header, falls through.
+        // Malformed header: the declaration is dropped, but the paint runs
+        // still measure — better than knowing nothing.
+        assert_eq!(image_pixels(b"\"1;1????"), Some((24, 6)));
+        // Malformed header, no graphics: no extent.
         assert_eq!(image_pixels(b"\"1;1"), None);
     }
 
@@ -284,10 +319,15 @@ mod tests {
             image_pixels(b"??????????-??????????-??????????"),
             Some((60, 18))
         );
+        // Graphic chars are the full 0x3F–0x7A range: chafa bitmap digits
+        // are ASCII letters, not '?'.
+        assert_eq!(image_pixels(b"abcdefghij"), Some((60, 6)));
+        // Bare digits are parameter material, never standalone graphics.
+        assert_eq!(image_pixels(b"123"), None);
         // !N repeat: 100 columns, one band.
         assert_eq!(image_pixels(b"!100?"), Some((600, 6)));
         // '#' GCO parameter digits are not graphics — including ';'-continued
-        // palette params (`#1;3;5;6`), which the old loop over-counted.
+        // palette params (`#1;3;5;6`).
         assert_eq!(image_pixels(b"#0???"), Some((18, 6)));
         assert_eq!(image_pixels(b"#1;3;5;6??"), Some((12, 6)));
         // A repeat count is only a repeat if a graphic char follows it;

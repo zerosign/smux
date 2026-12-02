@@ -55,44 +55,45 @@ New module `src/vte/sixel.rs` — one state machine per pane, inside
 
 ### 2.1 Estimating the image envelope from the stream (`vte/sixel.rs`)
 
-The overlay rect needs one question answered: *which cells might carry
-pixels?* No pixel decode is required — only the envelope. Two sources, in
-trust order:
+The overlay rect needs one question answered: *which cells could have
+pixels in them?* One fold pass over the sixel data stream answers it —
+`SixelLexer` (borrowed slice, no index bookkeeping) turns bytes into
+`SixelOp` tokens, `PaintCursor` folds them into an envelope, and
+`extent_px()` applies the trust order:
 
-1. **Declared — DECGCR raster header** `"<nx>;<ny>;<wpx>;<hpx>` at payload
-   start. chafa (hence rmpc) always emits it; fields 3/4 are authoritative.
-   A *malformed* header still returns `None` rather than falling through:
-   measuring header bytes as graphics would be confidently wrong.
-2. **Measured** — two collaborating pieces, one byte stream:
-   - `sixel_ops(payload)` borrows the payload and yields `SixelOp` tokens
-     (DEC grammar lives *here* and nowhere else): `!N<char>` becomes one
-     `Paint(N)` — and only if a real graphic char follows the count, so
-     `!12$` keeps its `$`; `#reg[;comp...]` GCO color parameters (including
-     `;`-digit continuations) are absorbed as a single `Control` token.
-   - `PaintCursor` folds tokens into an envelope via `apply(op)` —
-     `paint` / `carriage_return` / `next_band` / `stack_band` — with no raw
-     byte handling, so it can never misread a parameter as pixels.
+```
+image_pixels(payload) = fold(SixelLexer(payload)).extent_px()
+                          └ declared: Some(w,h)  if a DECGCR `"1;1;W;H`
+                              Raster token was seen  (exact → wins)
+                          └ else measured: widest×6px, (bands+1)×6px
+```
 
-   | stream token | op | cursor effect | geometry |
-   |---|---|---|---|
-   | `?` / `0-9` | `Paint(1)` | `paint(1)` | one 6px column |
-   | `!N<char>` | `Paint(N)` | `paint(N)` | N columns (repeat) |
-   | `$` | `CarriageReturn` | `carriage_return()` | rewind, same band |
-   | `-` | `NextBand` | `next_band()` | rewind + stack band |
-   | `+` | `StackBand` | `stack_band()` | stack band, keep column |
-   | `#…` params / ESC / ST | `Control` | — | no envelope effect |
+Token vocabulary (DEC's data-stream grammar, all parameter-swallowing in
+the lexer so the cursor never sees raw digits):
 
-   `extent_px()` converts the envelope at sixel's fixed raster rate:
-   `widest × 6px` by `(stacked_bands + 1) × 6px` — first band implicit.
+| stream token | op | cursor effect |
+|---|---|---|
+| 0x3F–0x7A graphic char (`?` `@` `A–Z` `a–z`…) | `Paint(1)` | one 6px column |
+| `!N<char>` repeat | `Paint(N)` | N columns (only if a real graphic char follows) |
+| `$` / `-` / `+` | `CarriageReturn` / `NextBand` / `StackBand` | band movement |
+| `"a;b;w;h` DECGCR | `Raster{w,h}` | authoritative declared size |
+| `#reg[;comp…]` GCO, ESC, ST | `Control` | no envelope effect |
+
+DECGCR is trusted when parseable; a *malformed* header just drops the
+declaration (measured runs still cover the graphics) — knowing roughly
+beats knowing nothing. Graphic chars span DEC's 0x3F–0x7A: chafa bitmaps
+ride ASCII **letters**, so a lexer counting only `?` would under-count;
+bare digits are parameter material and never paint.
 
 **Why every ambiguity resolves toward over-counting:** the overlay is only
 ever consumed by forced re-emission. A too-wide rect costs a few redundant
 cells (terminal redraws what it already shows — invisible). A too-narrow
 rect *misses an erase* — exactly the stale-art bug this doc exists to fix.
 Hence: `paint()` tracks the max immediately (so `+` cannot lose a wide
-band) and trailing `+` bands count. GCO precision was affordable once the
-lexer owned the grammar: palette digits no longer over-count at all, while
-unknown controls still fall to the safe (wide) side. Known deliberate gap:
+band), trailing `+` bands count, and any unrecognized byte falls to
+`Control` (never silently dropped from the *width* accounting of real
+runs). GCO/raster parameter digits are skipped exactly, since the lexer —
+not the cursor — owns that grammar. Known deliberate gap:
 interlaced output (`P1=1|2`) doubles effective band height — chafa never
 emits it; if some future client does, multiply `stacked_bands` at the DCS
 param level, not inside the cursor.
@@ -104,8 +105,8 @@ Pixel→cell conversion is *not* here: `CellPx::cover_rect` owns that
 
 | Concern | Owner | API |
 |---|---|---|
-| Wire format size parsing | `vte/sixel.rs` | `image_pixels()` = declared ∨ measured |
-| Sixel DEC grammar (token lexing) | `vte/sixel.rs::sixel_ops` | `SixelOp` over borrowed payload, no index bookkeeping |
+| Sixel DEC grammar (token lexing) | `vte/sixel.rs::SixelLexer` | `SixelOp` over borrowed slice; numeric params (`"`, `#`, `!N`) absorbed by one shared `numeric_field_span` rule |
+| Envelope fold + trust order | `vte/sixel.rs::PaintCursor` | `apply(op)` / `extent_px()` = declared ∨ measured |
 | Sixel cursor movement envelope | `vte/sixel.rs::PaintCursor` | `apply(op)` / `paint` / `carriage_return` / `next_band` / `stack_band` / `extent_px` |
 | px ↔ cell geometry | `bsp::CellPx` | `cover_rect()` |
 | pane-local → screen mapping | `bsp::Rect` | `translated()`, `clip()` |
