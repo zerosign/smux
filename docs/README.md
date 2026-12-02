@@ -332,3 +332,8 @@ For Linux/Wayland coding workflows (Neovim + LSP + `Niri` / `srun`), **`foot` is
 63. **[Sixel Overlay Lifecycle — Stale Album Art Under Multiplexed Diffing](file:///home/zerosign/Repositories/devtool/console/smux/docs/63_sixel_overlay_lifecycle.md)**
     - Root cause: two diff layers (rmpc + smux) with the multiplexer blind to host-side pixels it forwarded; `clear_area`'s spaces hit cells the grid already believed blank.
     - Fix as contract: `SixelState` lifecycle (arm/force/disarm) owned per pane, `CellPx::cover_rect` geometry, `Compositor::force_reemit` for damaged rows crossing live overlays; E2E test proves later blank writes erase art.
+
+
+64. **[OSC / Terminal Protocol Coverage Matrix & Gap Plans](file:///home/zerosign/Repositories/devtool/console/smux/docs/64_osc_protocol_coverage_matrix_and_gap_plans.md)**
+    - Code-verified FULL/PARTIAL/REJECTED matrix for every nudge/state protocol (OSC 9/52/99/133/777/7501, Sixel/Kitty APC, BEL, tmux pass-through), with a **foot-first host policy**: we implement only what foot natively consumes or what surfaces in smux's own UI; host-facing protocols foot ignores (7501 relay, kitty graphics, 633/1337) are explicit rejections with evidence.
+    - Four sequenced gap plans with propagation maps: 7501 auto-clear wiring (XS), OSC 52 SET relay (S), IPC attention *push* stream (M), OSC 133 prompt-jump + exit-code surfacing (M).
