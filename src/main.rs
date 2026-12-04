@@ -35,7 +35,7 @@ use calloop::{EventLoop, Interest, Mode, PostAction};
 use crate::bsp::{ResizeDirection, SplitAxis};
 use crate::compositor::Viewport;
 use crate::ipc::{create_ipc_listener, run_client_command};
-use crate::keybindings::{Action, InputEvent, KeyState, TmuxKeybindingEngine};
+use crate::keybindings::{Action, InputEvent, KeyEngine};
 use crate::mouse::parse_sgr_mouse;
 use crate::pty::{TerminalGuard, open_nonblocking_pty, spawn_login_shell};
 use crate::render_policy::RenderDecision;
@@ -93,64 +93,6 @@ pub fn adjust_input_for_cursor_mode<'a>(
     std::borrow::Cow::Owned(out)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ArrowAction {
-    Navigate(i32, i32),
-    Resize(ResizeDirection, u16),
-}
-
-pub fn parse_arrow_sequence(seq: &[u8]) -> Option<ArrowAction> {
-    // 1. Shift / Alt / Shift+Alt / Shift+Ctrl + Arrow keys resize active pane (5 cells)
-    if seq.starts_with(b"\x1b[1;3A")
-        || seq.starts_with(b"\x1b[1;2A")
-        || seq.starts_with(b"\x1b[1;4A")
-        || seq.starts_with(b"\x1b[1;6A")
-    {
-        Some(ArrowAction::Resize(ResizeDirection::Up, 5))
-    } else if seq.starts_with(b"\x1b[1;3B")
-        || seq.starts_with(b"\x1b[1;2B")
-        || seq.starts_with(b"\x1b[1;4B")
-        || seq.starts_with(b"\x1b[1;6B")
-    {
-        Some(ArrowAction::Resize(ResizeDirection::Down, 5))
-    } else if seq.starts_with(b"\x1b[1;3C")
-        || seq.starts_with(b"\x1b[1;2C")
-        || seq.starts_with(b"\x1b[1;4C")
-        || seq.starts_with(b"\x1b[1;6C")
-    {
-        Some(ArrowAction::Resize(ResizeDirection::Right, 5))
-    } else if seq.starts_with(b"\x1b[1;3D")
-        || seq.starts_with(b"\x1b[1;2D")
-        || seq.starts_with(b"\x1b[1;4D")
-        || seq.starts_with(b"\x1b[1;6D")
-    {
-        Some(ArrowAction::Resize(ResizeDirection::Left, 5))
-    // 2. Plain Arrows, SS3 Mode Arrows, and Ctrl+Arrows navigate active pane focus
-    } else if seq.starts_with(b"\x1b[A")
-        || seq.starts_with(b"\x1bOA")
-        || seq.starts_with(b"\x1b[1;5A")
-    {
-        Some(ArrowAction::Navigate(0, -1))
-    } else if seq.starts_with(b"\x1b[B")
-        || seq.starts_with(b"\x1bOB")
-        || seq.starts_with(b"\x1b[1;5B")
-    {
-        Some(ArrowAction::Navigate(0, 1))
-    } else if seq.starts_with(b"\x1b[C")
-        || seq.starts_with(b"\x1bOC")
-        || seq.starts_with(b"\x1b[1;5C")
-    {
-        Some(ArrowAction::Navigate(1, 0))
-    } else if seq.starts_with(b"\x1b[D")
-        || seq.starts_with(b"\x1bOD")
-        || seq.starts_with(b"\x1b[1;5D")
-    {
-        Some(ArrowAction::Navigate(-1, 0))
-    } else {
-        None
-    }
-}
-
 fn print_help() {
     println!(
         r#"smux - Ultra-fast, lightweight Linux terminal multiplexer
@@ -186,22 +128,52 @@ KEYBINDINGS:
     Ctrl+B r / R / ,        Rename active tab (inline prompt)
     Ctrl+B Space            Toggle active split between Horizontal and Vertical
     Ctrl+B {{ / }}          Swap active pane with sibling pane
-    Ctrl+B %                Split pane vertically
-    Ctrl+B "                Split pane horizontally
+    Ctrl+B % / | / \        Split pane vertically
+    Ctrl+B " / -            Split pane horizontally
     Ctrl+B c                Create new tab
+    Ctrl+B &                Close active tab
     Ctrl+B n / p            Next / Previous tab
+    Ctrl+B 0..9             Switch to tab by index
     Ctrl+B Arrows           Navigate active pane focus (Up / Down / Left / Right)
     Ctrl+B Ctrl+Arrows      Navigate active pane focus (Up / Down / Left / Right)
     Ctrl+B h / j / k / l    Navigate active pane focus
     Ctrl+B o                Cycle active pane focus
     Ctrl+B H / J / K / L    Resize active pane (Left / Down / Up / Right)
-    Ctrl+B < / > / +        Resize active pane
+    Ctrl+B < / > / +        Resize active pane (left / right / down)
     Ctrl+B Alt/Shift+Arrows Resize active pane
-    Ctrl+B x                Close active pane
+    Ctrl+S + Arrows         Resize active pane (plain or modified arrows, no shift needed)
+    Ctrl+S Ctrl+S           Send literal Ctrl+S (XOFF) to the child application
+    Ctrl+B z                Toggle zoom of active pane
+    Ctrl+B x                Force close active pane
+    Ctrl+B X                Close active pane
     Ctrl+B [                Enter scrollback / copy mode (Esc or q to exit)
+    Ctrl+B ]                Paste copy-mode buffer
+    Ctrl+B d                Detach session
     Mouse Wheel             Scroll buffer history / switch tabs (Row 1)
     Mouse Left Drag         Select text / Drag split border to resize
     Mouse Left Release      Copy selection to Wayland clipboard (OSC 52)
+
+CONFIG:
+    Bindings are compiled from built-in defaults layered with
+    ~/.config/smux/keybinds.toml (or $XDG_CONFIG_HOME/smux/keybinds.toml):
+
+        [settings]
+        resize-step = 5              # cells per resize action (1..=100)
+        unbind = ["C-b +"]           # remove default bindings
+
+        [keys]
+        "C-b q" = "detach"           # add or override bindings
+        "C-s Up" = "resize-up"
+        "C-b C-S-Right" = "next-tab"
+
+    Key tokens: C-/S-/A- modifier prefixes over named keys
+    (Up Down Left Right Home End PgUp PgDn Delete Insert Enter Tab Esc
+    Space Backspace) or a single character. Actions: split-vertical,
+    split-horizontal, new-tab, close-tab, close-pane, force-close-pane,
+    next-tab, prev-tab, select-tab-<0-9>, focus-left/right/up/down,
+    focus-next-pane, resize-left/right/up/down, toggle-zoom, copy-mode,
+    paste-buffer, rename-tab, detach, choose-tree, redraw, stash-pane,
+    toggle-split, swap-pane. Malformed entries warn at startup and are skipped.
 "#
     );
 }
@@ -283,7 +255,13 @@ fn main() -> io::Result<()> {
         Interest::READ,
         Mode::Level,
     );
-    let mut key_engine = TmuxKeybindingEngine::default_tmux();
+    // Compile the binding trie once from built-in defaults layered with
+    // $XDG_CONFIG_HOME/smux/keybinds.toml (when present). Problems surface as
+    // startup warnings; the session always launches with a usable keymap.
+    let (mut key_engine, keybind_warnings) = KeyEngine::load();
+    for w in keybind_warnings {
+        eprintln!("smux: keybindings: {w}");
+    }
 
     loop_handle
         .insert_source(stdin_source, move |_readiness, fd, session| {
@@ -379,6 +357,7 @@ fn main() -> io::Result<()> {
 
             // Check if tab renaming prompt is active
             if session.tab_renaming.is_some() {
+                key_engine.reset();
                 match bytes {
                     b"\r" | b"\n" => {
                         let new_title = session.tab_renaming.take().unwrap_or_default();
@@ -403,6 +382,12 @@ fn main() -> io::Result<()> {
                         return Ok(PostAction::Continue);
                     }
                     _ => {
+                        // Never inject raw control/escape sequences (arrows, modified arrows,
+                        // Ctrl+S, Alt+key) into the title: swallow them while renaming.
+                        if bytes.iter().any(|b| *b < 0x20 || *b == 0x7f) {
+                            session.needs_render = true;
+                            return Ok(PostAction::Continue);
+                        }
                         if let Ok(s) = std::str::from_utf8(bytes) {
                             if let Some(ref mut input) = session.tab_renaming {
                                 input.push_str(s);
@@ -424,10 +409,11 @@ fn main() -> io::Result<()> {
             };
 
             // Fast path (tmux/zellij style):
-            // When not in scrollback mode, key engine is in normal state, and input does not contain
-            // prefix byte (0x02 = Ctrl+B), write the entire chunk atomically to the PTY master.
-            // This preserves multi-byte ANSI sequences (Arrow keys, F-keys) for interactive apps like nvtop.
-            if !is_scrolled && key_engine.state == KeyState::Normal && !bytes.contains(&key_engine.prefix_byte) {
+            // When not in scrollback mode, no binding sequence is pending, and the
+            // chunk contains no first-byte of any configured sequence, write the
+            // entire chunk atomically to the PTY master. This preserves multi-byte
+            // ANSI sequences (Arrow keys, F-keys) for interactive apps like nvtop.
+            if !is_scrolled && key_engine.is_idle() && !key_engine.touches_root(bytes) {
                 let (pane_id, cursor_key_mode) = {
                     let active_tab = &session.tabs[session.active_tab_idx];
                     match active_tab.panes.get(&active_tab.active_pane_id) {
@@ -443,6 +429,7 @@ fn main() -> io::Result<()> {
             }
 
             if is_scrolled {
+                key_engine.reset();
                 let mut copied_text = None;
                 {
                     let active_tab = &mut session.tabs[session.active_tab_idx];
@@ -482,6 +469,12 @@ fn main() -> io::Result<()> {
                                     return Ok(PostAction::Continue);
                                 }
                                 _ => {
+                                    // Same guard as the rename prompt: swallow control
+                                    // and escape sequences instead of injecting raw bytes.
+                                    if bytes.iter().any(|b| *b < 0x20 || *b == 0x7f) {
+                                        session.needs_render = true;
+                                        return Ok(PostAction::Continue);
+                                    }
                                     if let Ok(s) = std::str::from_utf8(bytes) {
                                         if let Some(ref mut input) = cm.search_input {
                                             input.push_str(s);
@@ -618,218 +611,19 @@ fn main() -> io::Result<()> {
                 return Ok(PostAction::Continue);
             }
 
-            // Intercept Arrow keys for directional pane navigation / resizing:
-            // 1) When Prefix is already active (e.g. user pressed Ctrl+B then Arrow Key)
-            // 2) When Prefix and Arrow Key arrive in the same packet (e.g. b"\x02\x1b[A" or b"\x02\x1b[1;5A")
-            let arrow_candidate = if key_engine.state == KeyState::PrefixActive {
-                Some(bytes)
-            } else if bytes.starts_with(b"\x02") && bytes.len() > 1 {
-                Some(&bytes[1..])
-            } else {
-                None
-            };
-
-            if let Some(seq) = arrow_candidate {
-                if let Some(action) = parse_arrow_sequence(seq) {
-                    key_engine.state = KeyState::Normal;
-                    match action {
-                        ArrowAction::Navigate(dx, dy) => session.focus_pane_direction(dx, dy),
-                        ArrowAction::Resize(dir, delta) => session.resize_active_pane(dir, delta),
-                    }
-                    return Ok(PostAction::Continue);
-                }
-            }
-
-            // Keystroke processing
+            // Keystroke processing: feed bytes through the trie engine.
+            // Pass-through bytes go to the child atomically; multiplexer actions
+            // execute after the flush, preserving ordering (tmux-style). Partial
+            // dead-end sequences are replayed to the child by the engine itself,
+            // so the former prefix/arrow intercept special cases are gone.
             let mut pass_buf: Vec<u8> = Vec::with_capacity(bytes.len());
+            let mut exec_actions: Vec<Action> = Vec::new();
             for &byte in bytes {
-                if let Some(event) = key_engine.process_byte(byte) {
-                    match event {
-                        InputEvent::PassThrough(b) => {
-                            pass_buf.push(b);
-                        }
-                        InputEvent::Execute(action) => {
-                            // Flush any accumulated pass-through bytes before executing multiplexer action
-                            if !pass_buf.is_empty() {
-                                let target = {
-                                    let active_tab = &session.tabs[session.active_tab_idx];
-                                    active_tab
-                                        .panes
-                                        .get(&active_tab.active_pane_id)
-                                        .map(|pane| {
-                                            (
-                                                active_tab.active_pane_id,
-                                                adjust_input_for_cursor_mode(&pass_buf, pane.grid.modes().cursor_key_mode()),
-                                            )
-                                        })
-                                };
-                                if let Some((pane_id, adjusted)) = target {
-                                    session.write_to_pane(pane_id, &adjusted);
-                                }
-                                pass_buf.clear();
-                            }
-
-                            match action {
-                                Action::SplitVertical => {
-                                    let (active_w, active_h) = session.active_pane_size();
-                                    let split_w = (active_w.saturating_sub(1) / 2).max(1);
-                                    let split_h = active_h;
-                                    let cwd = session.active_pane_cwd();
-                                    if let Ok(pair) = open_nonblocking_pty(split_w, split_h) {
-                                        let active_tab = &session.tabs[session.active_tab_idx];
-                                        let new_id = session.next_pane_id;
-                                        let child_pid = spawn_login_shell(
-                                            pair.slave,
-                                            &sock_path.to_string_lossy(),
-                                            new_id,
-                                            active_tab.id,
-                                            cwd.as_deref(),
-                                        )?;
-                                        let _ = session.split_active_pane(child_pid, SplitAxis::Vertical, pair.master);
-                                    }
-                                }
-                                Action::SplitHorizontal => {
-                                    let (active_w, active_h) = session.active_pane_size();
-                                    let split_w = active_w;
-                                    let split_h = (active_h.saturating_sub(1) / 2).max(1);
-                                    let cwd = session.active_pane_cwd();
-                                    if let Ok(pair) = open_nonblocking_pty(split_w, split_h) {
-                                        let active_tab = &session.tabs[session.active_tab_idx];
-                                        let new_id = session.next_pane_id;
-                                        let child_pid = spawn_login_shell(
-                                            pair.slave,
-                                            &sock_path.to_string_lossy(),
-                                            new_id,
-                                            active_tab.id,
-                                            cwd.as_deref(),
-                                        )?;
-                                        let _ = session.split_active_pane(child_pid, SplitAxis::Horizontal, pair.master);
-                                    }
-                                }
-                                Action::NewTab => {
-                                    let _ = session.create_new_tab(None);
-                                }
-                                Action::CloseTab => {
-                                    session.close_tab(session.active_tab_idx);
-                                }
-                                Action::NextTab => {
-                                    let next = (session.active_tab_idx + 1) % session.tabs.len();
-                                    session.switch_to_tab(next);
-                                }
-                                Action::PrevTab => {
-                                    let prev = if session.active_tab_idx == 0 {
-                                        session.tabs.len().saturating_sub(1)
-                                    } else {
-                                        session.active_tab_idx - 1
-                                    };
-                                    session.switch_to_tab(prev);
-                                }
-                                Action::ClosePane => {
-                                    let active_tab = &session.tabs[session.active_tab_idx];
-                                    let target = active_tab.active_pane_id;
-                                    session.close_pane_and_check_exit(target);
-                                }
-                                Action::ForceClosePane => {
-                                    let active_tab = &session.tabs[session.active_tab_idx];
-                                    let target = active_tab.active_pane_id;
-                                    session.force_close_pane(target);
-                                }
-                                Action::Detach => {
-                                    session.should_exit = true;
-                                }
-                                Action::SelectTab(idx) => {
-                                    session.switch_to_tab(idx as usize);
-                                }
-                                Action::FocusNextPane => {
-                                    let focus_change = {
-                                        let active_tab = &mut session.tabs[session.active_tab_idx];
-                                        if active_tab.panes.len() > 1 {
-                                            let mut pane_ids: Vec<u32> = active_tab.panes.keys().copied().collect();
-                                            pane_ids.sort();
-                                            if let Some(pos) = pane_ids.iter().position(|&id| id == active_tab.active_pane_id) {
-                                                let prev_id = active_tab.active_pane_id;
-                                                let next_pos = (pos + 1) % pane_ids.len();
-                                                let next_id = pane_ids[next_pos];
-                                                active_tab.active_pane_id = next_id;
-                                                Some((prev_id, next_id))
-                                            } else {
-                                                None
-                                            }
-                                        } else {
-                                            None
-                                        }
-                                    };
-                                    if let Some((prev_id, next_id)) = focus_change {
-                                        session.update_pane_focus(prev_id, next_id);
-                                        session.needs_render = true;
-                                        log::debug!("Switched active pane focus to {}", next_id);
-                                    }
-                                }
-                                Action::FocusPaneLeft => {
-                                    session.focus_pane_direction(-1, 0);
-                                }
-                                Action::FocusPaneRight => {
-                                    session.focus_pane_direction(1, 0);
-                                }
-                                Action::FocusPaneUp => {
-                                    session.focus_pane_direction(0, -1);
-                                }
-                                Action::FocusPaneDown => {
-                                    session.focus_pane_direction(0, 1);
-                                }
-                                Action::ResizePaneLeft => {
-                                    session.resize_active_pane(ResizeDirection::Left, 5);
-                                }
-                                Action::ResizePaneRight => {
-                                    session.resize_active_pane(ResizeDirection::Right, 5);
-                                }
-                                Action::ResizePaneUp => {
-                                    session.resize_active_pane(ResizeDirection::Up, 5);
-                                }
-                                Action::ResizePaneDown => {
-                                    session.resize_active_pane(ResizeDirection::Down, 5);
-                                }
-                                Action::EnterCopyMode => {
-                                    let active_tab = &mut session.tabs[session.active_tab_idx];
-                                    if let Some(pane) = active_tab.panes.get_mut(&active_tab.active_pane_id) {
-                                        pane.scroll_up(1);
-                                        session.needs_render = true;
-                                    }
-                                }
-                                Action::ToggleZoom => {
-                                    session.toggle_zoom_active_pane();
-                                }
-                                Action::PasteBuffer => {
-                                    if !session.clipboard_buffer.is_empty() {
-                                        let content = session.clipboard_buffer.clone();
-                                        session.deliver_paste(content.as_bytes());
-                                    }
-                                }
-                                Action::RenameTab => {
-                                    session.tab_renaming = Some(String::new());
-                                    session.needs_render = true;
-                                }
-                                Action::ChooseTree => {
-                                    session.open_choose_tree();
-                                }
-                                Action::Redraw => {
-                                    session.force_redraw_screen();
-                                }
-                                Action::StashPane => {
-                                    let _ = session.stash_active_pane();
-                                }
-                                Action::ToggleSplit => {
-                                    let _ = session.toggle_active_split_axis();
-                                }
-                                Action::SwapPane => {
-                                    let _ = session.swap_active_pane();
-                                }
-                            }
-                        }
-                    }
-                }
+                key_engine.process_byte(byte, |ev| match ev {
+                    InputEvent::PassThrough(b) => pass_buf.push(b),
+                    InputEvent::Execute(a) => exec_actions.push(a),
+                });
             }
-
             if !pass_buf.is_empty() {
                 let target = {
                     let active_tab = &session.tabs[session.active_tab_idx];
@@ -845,6 +639,171 @@ fn main() -> io::Result<()> {
                 };
                 if let Some((pane_id, adjusted)) = target {
                     session.write_to_pane(pane_id, &adjusted);
+                }
+            }
+
+            for action in exec_actions {
+                match action {
+                    Action::SplitVertical => {
+                        let (active_w, active_h) = session.active_pane_size();
+                        let split_w = (active_w.saturating_sub(1) / 2).max(1);
+                        let split_h = active_h;
+                        let cwd = session.active_pane_cwd();
+                        if let Ok(pair) = open_nonblocking_pty(split_w, split_h) {
+                            let active_tab = &session.tabs[session.active_tab_idx];
+                            let new_id = session.next_pane_id;
+                            let child_pid = spawn_login_shell(
+                                pair.slave,
+                                &sock_path.to_string_lossy(),
+                                new_id,
+                                active_tab.id,
+                                cwd.as_deref(),
+                            )?;
+                            let _ = session.split_active_pane(child_pid, SplitAxis::Vertical, pair.master);
+                        }
+                    }
+                    Action::SplitHorizontal => {
+                        let (active_w, active_h) = session.active_pane_size();
+                        let split_w = active_w;
+                        let split_h = (active_h.saturating_sub(1) / 2).max(1);
+                        let cwd = session.active_pane_cwd();
+                        if let Ok(pair) = open_nonblocking_pty(split_w, split_h) {
+                            let active_tab = &session.tabs[session.active_tab_idx];
+                            let new_id = session.next_pane_id;
+                            let child_pid = spawn_login_shell(
+                                pair.slave,
+                                &sock_path.to_string_lossy(),
+                                new_id,
+                                active_tab.id,
+                                cwd.as_deref(),
+                            )?;
+                            let _ = session.split_active_pane(child_pid, SplitAxis::Horizontal, pair.master);
+                        }
+                    }
+                    Action::NewTab => {
+                        let _ = session.create_new_tab(None);
+                    }
+                    Action::CloseTab => {
+                        session.close_tab(session.active_tab_idx);
+                    }
+                    Action::NextTab => {
+                        let next = (session.active_tab_idx + 1) % session.tabs.len();
+                        session.switch_to_tab(next);
+                    }
+                    Action::PrevTab => {
+                        let prev = if session.active_tab_idx == 0 {
+                            session.tabs.len().saturating_sub(1)
+                        } else {
+                            session.active_tab_idx - 1
+                        };
+                        session.switch_to_tab(prev);
+                    }
+                    Action::ClosePane => {
+                        let active_tab = &session.tabs[session.active_tab_idx];
+                        let target = active_tab.active_pane_id;
+                        session.close_pane_and_check_exit(target);
+                    }
+                    Action::ForceClosePane => {
+                        let active_tab = &session.tabs[session.active_tab_idx];
+                        let target = active_tab.active_pane_id;
+                        session.force_close_pane(target);
+                    }
+                    Action::Detach => {
+                        session.should_exit = true;
+                    }
+                    Action::SelectTab(idx) => {
+                        session.switch_to_tab(idx as usize);
+                    }
+                    Action::FocusNextPane => {
+                        let focus_change = {
+                            let active_tab = &mut session.tabs[session.active_tab_idx];
+                            if active_tab.panes.len() > 1 {
+                                let mut pane_ids: Vec<u32> = active_tab.panes.keys().copied().collect();
+                                pane_ids.sort();
+                                if let Some(pos) = pane_ids.iter().position(|&id| id == active_tab.active_pane_id) {
+                                    let prev_id = active_tab.active_pane_id;
+                                    let next_pos = (pos + 1) % pane_ids.len();
+                                    let next_id = pane_ids[next_pos];
+                                    active_tab.active_pane_id = next_id;
+                                    Some((prev_id, next_id))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some((prev_id, next_id)) = focus_change {
+                            session.update_pane_focus(prev_id, next_id);
+                            session.needs_render = true;
+                            log::debug!("Switched active pane focus to {}", next_id);
+                        }
+                    }
+                    Action::FocusPaneLeft => {
+                        session.focus_pane_direction(-1, 0);
+                    }
+                    Action::FocusPaneRight => {
+                        session.focus_pane_direction(1, 0);
+                    }
+                    Action::FocusPaneUp => {
+                        session.focus_pane_direction(0, -1);
+                    }
+                    Action::FocusPaneDown => {
+                        session.focus_pane_direction(0, 1);
+                    }
+                    Action::ResizePaneLeft => {
+                        session.resize_active_pane(ResizeDirection::Left, key_engine.resize_step);
+                    }
+                    Action::ResizePaneRight => {
+                        session.resize_active_pane(ResizeDirection::Right, key_engine.resize_step);
+                    }
+                    Action::ResizePaneUp => {
+                        session.resize_active_pane(ResizeDirection::Up, key_engine.resize_step);
+                    }
+                    Action::ResizePaneDown => {
+                        session.resize_active_pane(ResizeDirection::Down, key_engine.resize_step);
+                    }
+                    Action::EnterCopyMode => {
+                        let active_tab = &mut session.tabs[session.active_tab_idx];
+                        if let Some(pane) = active_tab.panes.get_mut(&active_tab.active_pane_id) {
+                            pane.scroll_up(1);
+                            session.needs_render = true;
+                        }
+                    }
+                    Action::ToggleZoom => {
+                        session.toggle_zoom_active_pane();
+                    }
+                    Action::PasteBuffer => {
+                        if !session.clipboard_buffer.is_empty() {
+                            let content = session.clipboard_buffer.clone();
+                            session.deliver_paste(content.as_bytes());
+                        }
+                    }
+                    Action::RenameTab => {
+                        session.tab_renaming = Some(String::new());
+                        session.needs_render = true;
+                    }
+                    Action::ChooseTree => {
+                        session.open_choose_tree();
+                    }
+                    Action::Redraw => {
+                        session.force_redraw_screen();
+                    }
+                    Action::StashPane => {
+                        let _ = session.stash_active_pane();
+                    }
+                    Action::ToggleSplit => {
+                        let _ = session.toggle_active_split_axis();
+                    }
+                    Action::SwapPane => {
+                        let _ = session.swap_active_pane();
+                    }
+                    Action::SendLiteral(b) => {
+                        // Double-prefix escape (C-b C-b / C-s C-s): forward
+                        // the raw control byte to the child application.
+                        let pane_id = session.tabs[session.active_tab_idx].active_pane_id;
+                        session.write_to_pane(pane_id, &[b]);
+                    }
                 }
             }
             Ok(PostAction::Continue)
@@ -1022,99 +981,5 @@ mod tests {
         assert_eq!(adjust_input_for_cursor_mode(text, true).as_ref(), text);
     }
 
-    #[test]
-    fn test_parse_arrow_sequence_navigation_and_resizing() {
-        // Plain Arrow Keys -> Navigate
-        assert_eq!(
-            parse_arrow_sequence(b"\x1b[A"),
-            Some(ArrowAction::Navigate(0, -1))
-        );
-        assert_eq!(
-            parse_arrow_sequence(b"\x1b[B"),
-            Some(ArrowAction::Navigate(0, 1))
-        );
-        assert_eq!(
-            parse_arrow_sequence(b"\x1b[C"),
-            Some(ArrowAction::Navigate(1, 0))
-        );
-        assert_eq!(
-            parse_arrow_sequence(b"\x1b[D"),
-            Some(ArrowAction::Navigate(-1, 0))
-        );
 
-        // SS3 Mode Arrow Keys -> Navigate
-        assert_eq!(
-            parse_arrow_sequence(b"\x1bOA"),
-            Some(ArrowAction::Navigate(0, -1))
-        );
-        assert_eq!(
-            parse_arrow_sequence(b"\x1bOB"),
-            Some(ArrowAction::Navigate(0, 1))
-        );
-        assert_eq!(
-            parse_arrow_sequence(b"\x1bOC"),
-            Some(ArrowAction::Navigate(1, 0))
-        );
-        assert_eq!(
-            parse_arrow_sequence(b"\x1bOD"),
-            Some(ArrowAction::Navigate(-1, 0))
-        );
-
-        // Ctrl + Arrow Keys -> Navigate
-        assert_eq!(
-            parse_arrow_sequence(b"\x1b[1;5A"),
-            Some(ArrowAction::Navigate(0, -1))
-        );
-        assert_eq!(
-            parse_arrow_sequence(b"\x1b[1;5B"),
-            Some(ArrowAction::Navigate(0, 1))
-        );
-        assert_eq!(
-            parse_arrow_sequence(b"\x1b[1;5C"),
-            Some(ArrowAction::Navigate(1, 0))
-        );
-        assert_eq!(
-            parse_arrow_sequence(b"\x1b[1;5D"),
-            Some(ArrowAction::Navigate(-1, 0))
-        );
-
-        // Alt / Shift + Arrow Keys -> Resize
-        assert_eq!(
-            parse_arrow_sequence(b"\x1b[1;3A"),
-            Some(ArrowAction::Resize(ResizeDirection::Up, 5))
-        );
-        assert_eq!(
-            parse_arrow_sequence(b"\x1b[1;3B"),
-            Some(ArrowAction::Resize(ResizeDirection::Down, 5))
-        );
-        assert_eq!(
-            parse_arrow_sequence(b"\x1b[1;3C"),
-            Some(ArrowAction::Resize(ResizeDirection::Right, 5))
-        );
-        assert_eq!(
-            parse_arrow_sequence(b"\x1b[1;3D"),
-            Some(ArrowAction::Resize(ResizeDirection::Left, 5))
-        );
-
-        assert_eq!(
-            parse_arrow_sequence(b"\x1b[1;2A"),
-            Some(ArrowAction::Resize(ResizeDirection::Up, 5))
-        );
-        assert_eq!(
-            parse_arrow_sequence(b"\x1b[1;2B"),
-            Some(ArrowAction::Resize(ResizeDirection::Down, 5))
-        );
-        assert_eq!(
-            parse_arrow_sequence(b"\x1b[1;2C"),
-            Some(ArrowAction::Resize(ResizeDirection::Right, 5))
-        );
-        assert_eq!(
-            parse_arrow_sequence(b"\x1b[1;2D"),
-            Some(ArrowAction::Resize(ResizeDirection::Left, 5))
-        );
-
-        // Unrelated input -> None
-        assert_eq!(parse_arrow_sequence(b"x"), None);
-        assert_eq!(parse_arrow_sequence(b""), None);
-    }
 }
