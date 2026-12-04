@@ -1953,13 +1953,15 @@ impl Session {
                 // an image does not wipe it, a later "clear with spaces" does.
                 let max_rows = inner_h.min(pane.grid.height());
                 let overlay = pane.grid.host().sixel_overlay();
+                let touched = pane.grid.host_mut().take_sixel_touched_rows();
                 for r in pane.viewport.damage.iter_rows() {
                     if r < max_rows {
                         blit_pane_row(&mut self.compositor, clipped, r, pane.grid.row_cells(r));
-                        if let Some(ov) = overlay
-                            && r >= ov.y as usize
-                            && (r as u16) < ov.bottom()
-                        {
+                    }
+                }
+                if let Some(ov) = overlay {
+                    for r in touched.iter_rows() {
+                        if r < max_rows && r >= ov.y as usize && (r as u16) < ov.bottom() {
                             let strip =
                                 Rect::new(clipped.x + ov.x, clipped.y + r as u16, ov.width, 1)
                                     .clip(clipped);
@@ -2142,16 +2144,31 @@ impl Session {
         let mut emitted_sixel = false;
         {
             let active_tab = &mut self.tabs[self.active_tab_idx];
-            if let Some(pane) = active_tab.panes.get_mut(&active_tab.active_pane_id) {
+            let active_id = active_tab.active_pane_id;
+            let zoomed_id = active_tab.zoomed_pane;
+            for (&pane_id, pane) in &mut active_tab.panes {
+                if zoomed_id.is_some_and(|z| z != pane_id) {
+                    continue;
+                }
                 let pane_rect = pane.content_rect();
-                for event in pane.grid.host_mut().drain_events() {
-                    match event {
-                        HostEvent::Sixel { pos, data } => {
-                            let sixel_pos = pane_rect.clamp_local(pos, screen_rect);
-                            scope.write_sixel(sixel_pos, &data);
-                            emitted_sixel = true;
+                let live_view = pane.viewport.scroll_offset == 0;
+                if pane_id == active_id {
+                    for event in pane.grid.host_mut().drain_events() {
+                        match event {
+                            HostEvent::Sixel { pos, data } if live_view => {
+                                let sixel_pos = pane_rect.clamp_local(pos, screen_rect);
+                                scope.write_sixel(sixel_pos, &data);
+                                emitted_sixel = true;
+                            }
+                            HostEvent::Sixel { .. } => {}
+                            other => pending_host_events.push(other),
                         }
-                        other => pending_host_events.push(other),
+                    }
+                } else if live_view {
+                    for (pos, data) in pane.grid.host_mut().drain_sixel_events() {
+                        let sixel_pos = pane_rect.clamp_local(pos, screen_rect);
+                        scope.write_sixel(sixel_pos, &data);
+                        emitted_sixel = true;
                     }
                 }
             }
@@ -5092,6 +5109,57 @@ mod attention_tests {
             f2.contains("\x1b[10X") && f2.contains("\x1b[6;11H"),
             "unchanged blanks over live graphics must still reach the host, got {:?}",
             f2
+        );
+    }
+
+    #[test]
+    fn sixel_art_survives_writes_outside_overlay_columns() {
+        let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
+        let (stdout_r, stdout_w) =
+            rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+        let mut session = Session::new(event_loop.handle(), stdout_w, 80, 24, String::new());
+        let (r1, _w1) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+        let p1 = session
+            .add_pane(402, r1, Viewport::new(0, 1, 80, 23))
+            .unwrap();
+
+        // Draw Sixel at col 10..15, row 3..5 (1-based row 4..5).
+        feed(p1, &mut session, b"\x1b[4;11H\x1bP0;1;q\"1;1;40;32#0~\x1b\\");
+        let _ = render_and_drain(&mut session, &stdout_r);
+
+        // Update queue text on the SAME rows at col 30 (outside Sixel overlay).
+        feed(p1, &mut session, b"\x1b[4;31Hrow1\x1b[5;31Hrow2");
+        let out2 = render_and_drain(&mut session, &stdout_r);
+        let f2 = String::from_utf8_lossy(&out2);
+        assert!(
+            !f2.contains("\x1b[4;11H") && !f2.contains("\x1b[5;11H") && !f2.contains("\x1b[5X"),
+            "writes outside sixel columns must not erase sixel overlay, got {:?}",
+            f2
+        );
+    }
+
+    #[test]
+    fn sixel_in_inactive_split_pane_is_forwarded() {
+        let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
+        let (stdout_r, stdout_w) =
+            rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+        let mut session = Session::new(event_loop.handle(), stdout_w, 80, 24, String::new());
+        let (r1, _w1) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+        let p1 = session
+            .add_pane(403, r1, Viewport::new(0, 1, 80, 23))
+            .unwrap();
+        let (r2, _w2) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+        let _p2 = session
+            .split_active_pane(404, crate::bsp::SplitAxis::Horizontal, r2)
+            .unwrap();
+        // Focus is now on p2 (bottom pane); p1 (top pane) emits Sixel after resize.
+        feed(p1, &mut session, b"\x1b[2;3H\x1bP0;1;q\"1;1;16;16#0~\x1b\\");
+        let out = render_and_drain(&mut session, &stdout_r);
+        let f = String::from_utf8_lossy(&out);
+        assert!(
+            f.contains("\x1bP0;1q\"1;1;16;16"),
+            "inactive visible split pane must still forward sixel, got {:?}",
+            f
         );
     }
 }

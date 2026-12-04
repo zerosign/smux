@@ -70,6 +70,32 @@ impl HostBridge {
         self.sixel.overlay()
     }
 
+    #[inline(always)]
+    pub(super) fn note_sixel_span_write(&mut self, row: usize, start_col: usize, end_col: usize) {
+        self.sixel.note_span_write(row, start_col, end_col);
+    }
+
+    #[inline(always)]
+    pub fn take_sixel_touched_rows(&mut self) -> crate::damage::DamageTracker {
+        self.sixel.take_touched_rows()
+    }
+
+    /// Drains only `HostEvent::Sixel` events, leaving notifications/other events intact.
+    pub fn drain_sixel_events(&mut self) -> Vec<(GridPos, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < self.pending_events.len() {
+            if matches!(self.pending_events[i], HostEvent::Sixel { .. }) {
+                if let HostEvent::Sixel { pos, data } = self.pending_events.remove(i) {
+                    out.push((pos, data));
+                }
+            } else {
+                i += 1;
+            }
+        }
+        out
+    }
+
     /// Scroll-region content shift: pane-local coordinates go stale, and the
     /// scroll's wholesale row damage overwrites host pixels.
     #[inline(always)]

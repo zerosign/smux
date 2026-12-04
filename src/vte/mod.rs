@@ -378,6 +378,7 @@ impl PaneGrid {
             self.clear_row_extras(phys_r);
             self.screen.clear_row_wide(row);
         }
+        self.host.note_sixel_span_write(row, start, end);
         viewport.damage.mark_row(row);
     }
 
@@ -626,6 +627,11 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                     }
                 }
 
+                self.grid.host.note_sixel_span_write(
+                    cur_row,
+                    self.grid.cursor.pos.col,
+                    self.grid.cursor.pos.col + to_write,
+                );
                 self.viewport.damage.mark_row(cur_row);
                 if self.grid.cursor.pen.ascii_template.flags != 0
                     || self.grid.extras.has_cell_maps()
@@ -668,6 +674,11 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                     let mut cell = self.grid.cursor.pen.ascii_template;
                     cell.codepoint = cp;
                     self.grid.screen.cells[idx] = cell;
+                    self.grid.host.note_sixel_span_write(
+                        self.grid.cursor.pos.row,
+                        self.grid.cursor.pos.col,
+                        self.grid.cursor.pos.col + 1,
+                    );
                     self.viewport.damage.mark_row(self.grid.cursor.pos.row);
                     self.grid.cursor.pos.col += 1;
                     self.grid.last_graphic_char = Some(c);
@@ -721,7 +732,12 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                     self.grid.row_start(self.grid.cursor.pos.row) + self.grid.cursor.pos.col;
                 if pad_idx < self.grid.screen.cells.len() {
                     self.grid.screen.cells[pad_idx] = TerminalCell::default();
-                    self.viewport.damage.mark_row(self.grid.cursor.pos.row);
+                    self.grid.host.note_sixel_span_write(
+                self.grid.cursor.pos.row,
+                self.grid.cursor.pos.col,
+                self.grid.cursor.pos.col + char_w,
+            );
+            self.viewport.damage.mark_row(self.grid.cursor.pos.row);
                 }
             }
             if self.grid.modes.auto_wrap() {
@@ -768,6 +784,11 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                     .extras
                     .note_grapheme_anchor(phys_r, self.grid.cursor.pos.col);
             }
+            self.grid.host.note_sixel_span_write(
+                self.grid.cursor.pos.row,
+                self.grid.cursor.pos.col,
+                self.grid.cursor.pos.col + char_w,
+            );
             self.viewport.damage.mark_row(self.grid.cursor.pos.row);
         }
 
@@ -1136,6 +1157,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                     for c in &mut self.grid.screen.cells[dst + count..row_start + w] {
                         *c = empty;
                     }
+                    self.grid.host.note_sixel_span_write(row, cur, w);
                     self.viewport.damage.mark_row(row);
                 }
             }
@@ -1165,6 +1187,7 @@ impl<'a> TerminalHandler for VteDispatcher<'a> {
                     for c in &mut self.grid.screen.cells[src..src + shift] {
                         *c = empty;
                     }
+                    self.grid.host.note_sixel_span_write(row, cur, w);
                     self.viewport.damage.mark_row(row);
                 }
             }

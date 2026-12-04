@@ -20,6 +20,7 @@
 //! still hold", this struct models "what this pane caused and covers".
 
 use crate::bsp::{CellPx, GridPos, GridSize, Rect};
+use crate::damage::DamageTracker;
 
 /// Pane-local Sixel lifecycle: emitted/needs-repaint latches and the
 /// currently-covered cell rect, with all transitions as methods.
@@ -32,6 +33,8 @@ pub struct SixelState {
     cleared_latch: bool,
     /// Cell rect (pane-local virtual grid) currently carrying host pixels.
     overlay: Option<Rect>,
+    /// Rows where a cell write or erase actually overlapped `overlay` columns.
+    touched_rows: DamageTracker,
 }
 
 impl SixelState {
@@ -41,6 +44,7 @@ impl SixelState {
     pub fn note_image(&mut self, covered: Option<Rect>) {
         self.emitted = true;
         self.overlay = covered;
+        self.touched_rows.clear();
     }
 
     /// The pane's screen was cleared while graphics may be live: drop the
@@ -51,6 +55,7 @@ impl SixelState {
             self.emitted = false;
             self.cleared_latch = true;
             self.overlay = None;
+            self.touched_rows.clear();
         }
     }
 
@@ -61,10 +66,31 @@ impl SixelState {
     }
 
     /// Cells the host may currently paint pixels over (docs/63 forcing rule:
-    /// render re-emits grid-damaged rows intersecting this rect).
+    /// render re-emits rows whose cells were actually written inside this rect).
     #[inline(always)]
     pub fn overlay(&self) -> Option<Rect> {
         self.overlay
+    }
+
+    /// Records a cell span write `[start_col, end_col)` on `row` so render
+    /// only forces re-emission when the write overlaps the active overlay.
+    #[inline(always)]
+    pub fn note_span_write(&mut self, row: usize, start_col: usize, end_col: usize) {
+        let Some(ov) = self.overlay else {
+            return;
+        };
+        if row >= ov.y as usize
+            && (row as u16) < ov.bottom()
+            && start_col < ov.right() as usize
+            && end_col > ov.x as usize
+        {
+            self.touched_rows.mark_row(row);
+        }
+    }
+
+    #[inline(always)]
+    pub fn take_touched_rows(&mut self) -> DamageTracker {
+        std::mem::take(&mut self.touched_rows)
     }
 
     /// Content shifted (scroll region ops): coordinates go stale; rows are
@@ -72,6 +98,7 @@ impl SixelState {
     #[inline(always)]
     pub fn disarm(&mut self) {
         self.overlay = None;
+        self.touched_rows.clear();
     }
 
     /// A new image was forwarded, emitted at `pos`: size it from the stream,
