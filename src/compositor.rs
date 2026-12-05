@@ -181,26 +181,15 @@ impl Compositor {
                 } else {
                     theme.border_inactive
                 };
-                let bg = 0x00000000;
-
                 let screen_cols = self.cols;
                 let screen_rows = self.rows;
 
+                // Flat divider (docs/65 UI pass): a themed background line,
+                // never a box glyph. The divider CELL remains layout-allocated,
+                // so drag hit-testing and auto-scroll zones are untouched.
                 #[inline(always)]
-                fn put_divider_cell(
-                    row: &mut [TerminalCell],
-                    col: usize,
-                    glyph: char,
-                    cross_with: char,
-                    fg: u32,
-                    bg: u32,
-                ) {
-                    let ch = if row[col].codepoint == cross_with as u32 {
-                        '┼'
-                    } else {
-                        glyph
-                    };
-                    row[col] = TerminalCell::new(ch, fg, bg);
+                fn put_divider_cell(row: &mut [TerminalCell], col: usize, line: u32) {
+                    row[col] = TerminalCell::new(' ', line, line);
                 }
 
                 match split_axis {
@@ -210,7 +199,7 @@ impl Compositor {
                         let y_end = (split_rect.bottom() as usize).min(screen_rows);
                         if col < screen_cols {
                             for r in y_start..y_end {
-                                put_divider_cell(self.front_row_mut(r), col, '│', '─', fg, bg);
+                                put_divider_cell(self.front_row_mut(r), col, fg);
                                 self.damage.mark_row(r);
                             }
                         }
@@ -222,7 +211,7 @@ impl Compositor {
                         if row_idx < screen_rows {
                             let row = self.front_row_mut(row_idx);
                             for c in x_start..x_end {
-                                put_divider_cell(row, c, '─', '│', fg, bg);
+                                put_divider_cell(row, c, fg);
                             }
                             self.damage.mark_row(row_idx);
                         }

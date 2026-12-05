@@ -201,10 +201,11 @@ impl ChooseTreeState {
     ) -> Option<ChooseTreeTarget> {
         let c = col_1based.saturating_sub(1);
         let r = row_1based.saturating_sub(1);
-        if self.bounds.contains(c, r)
-            && r > self.bounds.y
-            && r < self.bounds.bottom().saturating_sub(1)
-        {
+        // Flat panel (docs/65 UI pass): entry rows span `bounds.y + 1 ..
+        // bottom()` — the old bottom border row no longer exists, so it must
+        // NOT be reserved out of the click zone (the header row at
+        // bounds.y is the old top border and stays excluded).
+        if self.bounds.contains(c, r) && r > self.bounds.y && r < self.bounds.bottom() {
             let row_offset = (r - (self.bounds.y + 1)) as usize;
             let target_idx = self.scroll_offset + row_offset;
             if target_idx < self.entries.len() {
@@ -227,7 +228,7 @@ impl ChooseTreeState {
             .map(|e| CellSize::new(e.display_len(), 1))
             .fold(CellSize::new(header_len, 1), |acc, m| acc.max(m))
             .cols;
-        let chrome = 4; // border + inner margin each side
+        let chrome = 2; // one space of gap each side (flat panel, no border glyphs)
         let box_w = CellSize::new(content_cols, 1)
             .padded(chrome, 0)
             .fit_within(CellSize::new(screen.width.saturating_sub(2), usize::MAX))
@@ -237,9 +238,9 @@ impl ChooseTreeState {
         let content_h = self
             .entries
             .len()
-            .min(screen.height.saturating_sub(4))
+            .min(screen.height.saturating_sub(2))
             .max(1);
-        self.bounds = Rect::centered_in(screen, CellSize::new(box_w, content_h + 2));
+        self.bounds = Rect::centered_in(screen, CellSize::new(box_w, content_h + 1));
 
         if self.selected_idx < self.scroll_offset {
             self.scroll_offset = self.selected_idx;
@@ -250,39 +251,7 @@ impl ChooseTreeState {
         content_h
     }
 
-    fn draw_border_row(
-        &self,
-        compositor: &mut Compositor,
-        row_y: usize,
-        screen_cols: usize,
-        left_corner: char,
-        right_corner: char,
-        more_indicator: Option<&str>,
-        theme: &Theme,
-    ) {
-        let border_fg = theme.overlay_border;
-        let border_bg = theme.overlay_bg;
-        let box_x = self.bounds.x as usize;
-        let box_w = self.bounds.width as usize;
-        let right_x = box_x + box_w - 1;
-        let row = compositor.front_row_mut(row_y);
-        for c in box_x..(box_x + box_w).min(screen_cols) {
-            row[c] = TerminalCell::new('─', border_fg, border_bg);
-        }
-        row[box_x] = TerminalCell::new(left_corner, border_fg, border_bg);
-        if right_x < screen_cols {
-            row[right_x] = TerminalCell::new(right_corner, border_fg, border_bg);
-        }
-        if let Some(indicator) = more_indicator
-            && box_x + box_w >= 8
-            && box_x + box_w - 8 < screen_cols
-        {
-            let mut cursor = RowCursor::new(row, ColSpan::new(box_x + box_w - 9, right_x.min(screen_cols)));
-            cursor.write_str(indicator, theme.overlay_more_indicator, border_bg, false);
-        }
-    }
-
-    fn draw_entry_row(
+ fn draw_entry_row(
         row_cells: &mut [TerminalCell],
         span: ColSpan,
         entry: Option<&ChooseTreeEntry>,
@@ -356,27 +325,47 @@ impl Widget for ChooseTreeState {
         let header_len = title_prefix.chars().count() + shortcuts.chars().count();
         let content_h = self.layout_box(screen, header_len);
 
-        let border_fg = theme.overlay_border;
-        let border_bg = theme.overlay_bg;
+        // Flat panel pass (docs/65 UI decision: "flat + gap, keep resize"):
+        // one background fill for the whole bounds, zero box glyphs anywhere.
+        let panel_bg = theme.overlay_inner_bg;
         let box_x = self.bounds.x as usize;
         let box_y = self.bounds.y as usize;
         let box_w = self.bounds.width as usize;
         let box_h = self.bounds.height as usize;
-        let right_x = box_x + box_w - 1;
-        let inner_end = right_x.min(screen.width);
+        let inner_end = (box_x + box_w).min(screen.width);
 
-        // 1. Top border + header + optional "[▲ more]"
-        let top_more = (self.scroll_offset > 0).then_some("[▲ more]");
-        self.draw_border_row(compositor, box_y, screen.width, '┌', '┐', top_more, theme);
-        {
-            let top_row = compositor.front_row_mut(box_y);
-            let mut cursor = RowCursor::new(top_row, ColSpan::new(box_x + 2, inner_end));
-            cursor.write_str(title_prefix, theme.overlay_title, border_bg, true);
-            cursor.write_str(shortcuts, theme.overlay_shortcuts, border_bg, false);
+        for r in box_y..(box_y + box_h).min(screen.height) {
+            let row = compositor.front_row_mut(r);
+            RowCursor::new(row, ColSpan::new(box_x, inner_end)).fill(panel_bg);
+            compositor.damage.mark_row(r);
         }
-        compositor.damage.mark_row(box_y);
 
-        // 2. Entry rows
+        // Header line: title, shortcuts, and right-aligned scroll hints.
+        let more_up = self.scroll_offset > 0;
+        let more_down = self.scroll_offset + content_h < self.entries.len();
+        let hint: &str = match (more_up, more_down) {
+            (true, true) => "[▲▼ more]",
+            (true, false) => "[▲ more]",
+            (false, true) => "[▼ more]",
+            (false, false) => "",
+        };
+        {
+            let top = compositor.front_row_mut(box_y);
+            let head_end = inner_end.saturating_sub(1).max(box_x + 1);
+            let mut cursor = RowCursor::new(top, ColSpan::new(box_x + 1, head_end));
+            cursor.write_str(title_prefix, theme.overlay_title, panel_bg, true);
+            cursor.write_str(shortcuts, theme.overlay_shortcuts, panel_bg, false);
+            if !hint.is_empty() {
+                let hx = head_end
+                    .saturating_sub(hint.chars().count() + 1)
+                    .max(box_x + 1);
+                RowCursor::new(top, ColSpan::new(hx, head_end))
+                    .write_str(hint, theme.overlay_border, panel_bg, true);
+            }
+        }
+
+        // Entry rows (row indexing box_y + 1 + r is unchanged: the header
+        // occupies the old border row, so mouse click mapping stays valid).
         for r in 0..content_h {
             let row_idx = box_y + 1 + r;
             if row_idx >= screen.height {
@@ -384,27 +373,14 @@ impl Widget for ChooseTreeState {
             }
             let entry_idx = self.scroll_offset + r;
             let row_cells = compositor.front_row_mut(row_idx);
-            row_cells[box_x] = TerminalCell::new('│', border_fg, border_bg);
             Self::draw_entry_row(
                 row_cells,
-                ColSpan::new(box_x + 1, inner_end),
+                ColSpan::new(box_x + 1, inner_end.saturating_sub(1).max(box_x + 1)),
                 self.entries.get(entry_idx),
                 entry_idx == self.selected_idx,
                 theme,
             );
-            if right_x < screen.width {
-                row_cells[right_x] = TerminalCell::new('│', border_fg, border_bg);
-            }
             compositor.damage.mark_row(row_idx);
-        }
-
-        // 3. Bottom border + optional "[▼ more]"
-        let bot_y = box_y + box_h - 1;
-        if bot_y < screen.height {
-            let bot_more =
-                (self.scroll_offset + content_h < self.entries.len()).then_some("[▼ more]");
-            self.draw_border_row(compositor, bot_y, screen.width, '└', '┘', bot_more, theme);
-            compositor.damage.mark_row(bot_y);
         }
     }
 }
@@ -486,6 +462,44 @@ mod tests {
 
         state.move_top();
         assert_eq!(state.selected_idx, 0);
+    }
+
+    #[test]
+    fn mouse_click_maps_last_entry_row_of_flat_panel() {
+        let entries = vec![
+            ChooseTreeEntry {
+                target: ChooseTreeTarget::Tab { tab_idx: 0 },
+                title: "#1".into(),
+                detail: "zsh".into(),
+                is_active: true,
+                is_stashed: false,
+                depth: 0,
+            },
+            ChooseTreeEntry {
+                target: ChooseTreeTarget::Pane {
+                    tab_idx: 0,
+                    pane_id: 1,
+                },
+                title: "Pane #1".into(),
+                detail: "[80x24]".into(),
+                is_active: true,
+                is_stashed: false,
+                depth: 1,
+            },
+        ];
+        let mut s = ChooseTreeState::new(entries.clone(), 0);
+        let content_h = s.layout_box(
+            crate::bsp::GridSize::new(80, 24),
+            "Windows, Panes & Stash".chars().count(),
+        );
+        assert_eq!(content_h, 2);
+        // Last entry row sits at bounds.bottom() - 1 (was the border row).
+        let last_row = s.bounds.bottom() - 1;
+        let target = s.handle_mouse_click(s.bounds.x + 1, last_row + 1);
+        assert_eq!(target, Some(entries[1].target));
+        assert_eq!(s.selected_idx, 1);
+        // Header row (old top border) selects nothing.
+        assert_eq!(s.handle_mouse_click(s.bounds.x + 1, s.bounds.y + 1), None);
     }
 
     #[test]
