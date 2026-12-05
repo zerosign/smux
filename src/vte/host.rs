@@ -29,6 +29,9 @@ pub struct HostBridge {
     /// Pane-local Sixel lifecycle: emitted/clear latches and the host-covered
     /// cell rect, consolidated on one state machine (docs/63).
     sixel: crate::vte::sixel::SixelState,
+    /// Pane-local Kitty/iTerm2 graphics ledger (docs/65): live placements as
+    /// id -> (z, rect), forced-erase and clear-latch mirrors of sixel.
+    graphics: crate::vte::graphics::GraphicsState,
     /// Level-latched BEL from this pane (docs/62). A latch, never a queue:
     /// bell floods stay O(1) and idempotent. Consumed by Session's attention
     /// drain via `take_bell_latch` following the `take_sixel_cleared` pattern.
@@ -46,9 +49,12 @@ pub struct KittyNoteState {
 }
 
 impl HostBridge {
+    /// Screen-clear path: both host-pixel sources drop their envelopes and
+    /// raise the compositor full-invalidation latch.
     #[inline(always)]
     pub fn clear_sixel_if_emitted(&mut self) {
         self.sixel.note_screen_clear();
+        self.graphics.note_screen_clear();
     }
 
     /// DCS capture arm: measures the payload and re-arms the lifecycle with
@@ -64,15 +70,59 @@ impl HostBridge {
         self.sixel.arm_from_payload(payload, pos, screen, cell_px);
     }
 
+    /// APC capture arm: parses the KV header (never the payload) and
+    /// upserts the placement envelope (see `vte::graphics`).
+    #[inline(always)]
+    pub(super) fn arm_graphics(
+        &mut self,
+        header: &[u8],
+        pos: crate::bsp::GridPos,
+        screen: crate::bsp::GridSize,
+        cell_px: crate::bsp::CellPx,
+    ) {
+        self.graphics
+            .note_place(header, pos, screen, cell_px);
+    }
+
+    #[inline(always)]
+    pub(super) fn graphics_delete(&mut self, id: Option<u32>) {
+        self.graphics.note_delete(id);
+    }
+
+    #[inline(always)]
+    pub(super) fn graphics_delete_all(&mut self) {
+        self.graphics.note_delete_all();
+    }
+
+    #[inline(always)]
+    pub fn graphics_is_empty(&self) -> bool {
+        self.graphics.is_empty()
+    }
+
+    /// Copy of live placement rects for the render force-pass (docs/63-style,
+    /// z-aware exactness deferred; over-counting unions are safe by design).
+    #[inline(always)]
+    pub fn graphics_rects(&self) -> crate::vte::graphics::RectList {
+        self.graphics.snapshot_rects()
+    }
+
+    #[inline(always)]
+    pub fn take_graphics_touched_rows(&mut self) -> crate::damage::DamageTracker {
+        self.graphics.take_touched_rows()
+    }
+
     /// Pane-local rect currently carrying forwarded Sixel pixels (docs/63).
     #[inline(always)]
     pub fn sixel_overlay(&self) -> Option<crate::bsp::Rect> {
         self.sixel.overlay()
     }
 
+    /// Cell span writes gate forcing for BOTH pixel sources (docs/65:
+    /// "sixel" in the name is historical — this is the overlay hook).
     #[inline(always)]
     pub(super) fn note_sixel_span_write(&mut self, row: usize, start_col: usize, end_col: usize) {
         self.sixel.note_span_write(row, start_col, end_col);
+        self.graphics.note_span_write(row, start_col, end_col);
     }
 
     #[inline(always)]
@@ -101,11 +151,17 @@ impl HostBridge {
     #[inline(always)]
     pub(super) fn disarm_sixel_overlay(&mut self) {
         self.sixel.disarm();
+        self.graphics.disarm();
     }
 
+    /// Drains the overlay-clear latch of BOTH pixel sources (docs/65: the
+    /// compositor's sixel invalidation is the generic "host may hold stale
+    /// pixels" mechanism).
     #[inline(always)]
     pub fn take_sixel_cleared(&mut self) -> bool {
-        self.sixel.take_cleared()
+        let a = self.sixel.take_cleared();
+        let b = self.graphics.take_cleared();
+        a || b
     }
 
     #[inline(always)]

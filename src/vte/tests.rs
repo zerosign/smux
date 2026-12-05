@@ -830,6 +830,62 @@ fn test_vte_kitty_kbd_stack_and_apc_graphics_query() {
 }
 
 #[test]
+fn test_vte_apc_graphics_ledger_lifecycle() {
+    // docs/65 wiring test: dispatch_apc must forward AND keep the ledger.
+    let (pipe_r, pipe_w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+    let mut host = HostBridge::default();
+
+    DcsApcHandler {
+        host: &mut host,
+        reply: PtyReplyFd(pipe_w.as_raw_fd()),
+        cursor_pos: GridPos::new(5, 2),
+        kitty_graphics: true,
+        cell_px: CellPx::DEFAULT,
+        screen: GridSize::new(80, 24),
+    }
+    .dispatch_apc(b"Ga=p,i=1,w=80,h=48;#0;64;0q~");
+    assert_eq!(host.pending_events().len(), 1);
+    assert!(
+        matches!(&host.pending_events()[0], HostEvent::ApcForward(p) if p.starts_with(b"G")),
+        "placement must be forwarded verbatim"
+    );
+    assert!(!host.graphics_is_empty(), "placement must arm the ledger");
+
+    // Frame append (a=f) to the same id: still one placement tracked.
+    DcsApcHandler {
+        host: &mut host,
+        reply: PtyReplyFd(pipe_w.as_raw_fd()),
+        cursor_pos: GridPos::new(5, 2),
+        kitty_graphics: true,
+        cell_px: CellPx::DEFAULT,
+        screen: GridSize::new(80, 24),
+    }
+    .dispatch_apc(b"Ga=f,i=1;frame-data");
+    assert!(!host.graphics_is_empty());
+    assert_eq!(host.pending_events().len(), 2);
+
+    // Delete: forwarded verbatim, ledger cleared, NO invalidation latch
+    // (the host erases on its own for explicit deletes).
+    DcsApcHandler {
+        host: &mut host,
+        reply: PtyReplyFd(pipe_w.as_raw_fd()),
+        cursor_pos: GridPos::new(5, 2),
+        kitty_graphics: true,
+        cell_px: CellPx::DEFAULT,
+        screen: GridSize::new(80, 24),
+    }
+    .dispatch_apc(b"Ga=d,i=1");
+    assert_eq!(host.pending_events().len(), 3);
+    assert!(host.graphics_is_empty());
+    assert!(
+        !host.take_sixel_cleared(),
+        "explicit delete must not force a full repaint"
+    );
+
+    drop(pipe_r);
+}
+
+#[test]
 fn test_vte_mode_2048_2031_996n_osc22_and_modify_other_keys() {
     let (pipe_r, pipe_w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
     let mut grid = PaneGrid::new(GridSize::new(80, 24), pipe_w.as_raw_fd());

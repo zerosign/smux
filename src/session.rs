@@ -1977,6 +1977,29 @@ impl Session {
                         }
                     }
                 }
+                // Graphics ledger forcing (docs/65, vte/graphics.rs): the same
+                // damage-driven contract as sixel, once per live placement.
+                // Zero-cost when the pane never used APC graphics.
+                if !pane.grid.host().graphics_is_empty() {
+                    let gtouched = pane.grid.host_mut().take_graphics_touched_rows();
+                    let rects = pane.grid.host().graphics_rects();
+                    for r in gtouched.iter_rows() {
+                        if r < max_rows {
+                            for ov in rects.iter() {
+                                if r >= ov.y as usize && (r as u16) < ov.bottom() {
+                                    let strip = Rect::new(
+                                        clipped.x + ov.x,
+                                        clipped.y + r as u16,
+                                        ov.width,
+                                        1,
+                                    )
+                                    .clip(clipped);
+                                    self.compositor.force_reemit(strip);
+                                }
+                            }
+                        }
+                    }
+                }
             } else {
                 let total_lines = pane.buffer.head() + pane.grid.height();
                 let start_line = total_lines.saturating_sub(inner_h + pane.viewport.scroll_offset);

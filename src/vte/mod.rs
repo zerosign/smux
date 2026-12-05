@@ -1,5 +1,6 @@
 pub mod dcs_apc;
 pub mod extras;
+pub mod graphics;
 pub mod host;
 pub mod modes;
 pub mod screen;

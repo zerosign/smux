@@ -60,35 +60,36 @@ impl<'a, R: ReplySink> DcsApcHandler<'a, R> {
             if !self.kitty_graphics {
                 return;
             }
-            let header = payload[1..].split(|&b| b == b';').next().unwrap_or(b"");
-            let mut action = b't';
-            let mut id: u32 = 0;
-            let mut quiet: u8 = 0;
-            if let Ok(hdr_str) = std::str::from_utf8(header) {
-                for kv in hdr_str.split(',') {
-                    if let Some((k, v)) = kv.split_once('=') {
-                        match k {
-                            "a" => action = v.as_bytes().first().copied().unwrap_or(b't'),
-                            "i" => id = v.parse::<u32>().unwrap_or(0),
-                            "q" => quiet = v.parse::<u8>().unwrap_or(0),
-                            _ => {}
-                        }
-                    }
-                }
-            }
+            // KV header only (KvHeader::parse stops at the payload ';'):
+            // O(header), never O(image bytes).
+            let kv = crate::vte::graphics::KvHeader::parse(&payload[1..]);
+            let action = kv.action.unwrap_or(b't');
             if action == b'q' {
-                if quiet < 2 {
-                    let resp = format!("\x1b_Gi={};OK\x1b\\", id);
+                if kv.quiet < 2 {
+                    let resp = format!("\x1b_Gi={};OK\x1b\\", kv.id.unwrap_or(0));
                     self.reply.write_reply(resp.as_bytes());
                 }
             } else {
                 self.host
                     .push_event(HostEvent::ApcForward(payload.to_vec()));
+                // Lifecycle ledger (docs/65, vte/graphics.rs): placement ops
+                // arm envelopes; delete/erase ops close them. The bytes above
+                // still reach the host verbatim either way.
+                match action {
+                    b'p' | b'f' | b't' => self
+                        .host
+                        .arm_graphics(&payload[1..], self.cursor_pos, self.screen, self.cell_px),
+                    b'd' | b'e' => {
+                        self.host.graphics_delete(kv.id.filter(|i| *i != 0));
+                    }
+                    b'c' => self.host.graphics_delete_all(),
+                    _ => {}
+                }
             }
             log::trace!(
-                "Kitty Graphics APC action={} id={} ({} bytes)",
+                "Kitty Graphics APC action={} id={:?} ({} bytes)",
                 action as char,
-                id,
+                kv.id,
                 payload.len()
             );
         }
