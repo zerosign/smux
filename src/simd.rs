@@ -127,14 +127,14 @@ pub fn diff_and_render_rows(
 
 #[inline(always)]
 fn emit_ul_color(ul: u32, buf: &mut crate::sink::FrameBuffer) {
+    // Byte-direct emission (no `format!` heap allocation on the render path).
     if let Some((r, g, b)) = crate::pen::color::unpack_rgb(ul) {
-        buf.write_str(&format!("\x1b[58;2;{};{};{}m", r, g, b));
+        buf.write_sgr58_rgb(r, g, b);
     } else if matches!(
         crate::pen::color::tag(ul),
         crate::pen::color::TAG_256 | crate::pen::color::TAG_ANSI
     ) {
-        let idx = crate::pen::color::index(ul);
-        buf.write_str(&format!("\x1b[58;5;{}m", idx));
+        buf.write_sgr58_indexed(crate::pen::color::index(ul));
     }
 }
 

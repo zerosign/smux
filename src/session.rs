@@ -358,6 +358,12 @@ pub struct Session {
     prev_active_key: Option<(usize, u32)>,
     /// Last rendered per-tab attention badges; a diff dirties the tab bar.
     prev_attention: Vec<Option<Attention>>,
+    /// Host-side mirror of pane-owned visual state that lives OUTSIDE the cell
+    /// grid (docs/63 pattern applied to metadata): exactly what the outer
+    /// terminal was last told. Per-frame diff-and-emit makes emission
+    /// change-only, clears on focus switch, and needs no `format!` allocation.
+    host_osc9: Option<(u8, u8)>,
+    host_pointer: Option<Box<str>>,
     /// Timestamp of the last stdin input, used for hybrid idle `epoll_wait` timeout.
     pub last_input_at: Option<std::time::Instant>,
     pub cell_px: CellPx,
@@ -423,6 +429,8 @@ impl Session {
             tab_bar_had_overlay: false,
             prev_active_key: None,
             prev_attention: Vec::new(),
+            host_osc9: None,
+            host_pointer: None,
             last_input_at: None,
             cell_px: CellPx::DEFAULT,
         }
@@ -2203,13 +2211,34 @@ impl Session {
             .get(&active_visible.1)
             .map(|pane| Session::attention_label(self.tabs[self.active_tab_idx].id, pane));
 
-        if let Some((state, progress)) = self.tabs[self.active_tab_idx]
-            .panes
-            .get(&active_visible.1)
-            .and_then(|pane| pane.grid.host().osc9_progress())
-        {
-            let seq = format!("\x1b]9;4;{};{}\x07", state, progress);
-            self.frame_buffer.write_str(&seq);
+        // Host-mirror diff for out-of-grid pane metadata (docs/63 pattern):
+        // emit only on change, clear when the newly active pane never set it.
+        let (desired_osc9, desired_pointer) = {
+            let pane = self.tabs[self.active_tab_idx]
+                .panes
+                .get(&active_visible.1);
+            (
+                pane.and_then(|p| p.grid.host().osc9_progress()),
+                pane.and_then(|p| p.grid.host().pointer_shape()),
+            )
+        };
+        if desired_osc9 != self.host_osc9 {
+            match desired_osc9 {
+                Some((state, percent)) => self.frame_buffer.write_osc9_progress(state, percent),
+                None => self.frame_buffer.write_osc9_progress_off(),
+            }
+            self.host_osc9 = desired_osc9;
+        }
+        if desired_pointer != self.host_pointer.as_deref() {
+            match desired_pointer {
+                Some(shape) => {
+                    self.frame_buffer.write_str("\x1b]22;");
+                    self.frame_buffer.write_str(shape);
+                    self.frame_buffer.write_str("\x1b\\");
+                }
+                None => self.frame_buffer.write_str("\x1b]22;default\x1b\\"),
+            }
+            self.host_pointer = desired_pointer.map(Box::<str>::from);
         }
 
         for event in pending_host_events {
@@ -2225,9 +2254,9 @@ impl Session {
                     self.frame_buffer.extend_from_slice(&apc);
                     self.frame_buffer.extend_from_slice(b"\x1b\\");
                 }
-                HostEvent::PointerShape(shape) => {
-                    let seq = format!("\x1b]22;{}\x1b\\", shape);
-                    self.frame_buffer.write_str(&seq);
+                HostEvent::PointerShape(_) => {
+                    // Pane-local shape was stored by the OSC handler; the
+                    // host-mirror diff above owns emission.
                 }
                 HostEvent::Sixel { .. } => {}
             }
@@ -5109,6 +5138,98 @@ mod attention_tests {
             f2.contains("\x1b[10X") && f2.contains("\x1b[6;11H"),
             "unchanged blanks over live graphics must still reach the host, got {:?}",
             f2
+        );
+    }
+
+    #[test]
+    fn osc9_progress_mirror_is_change_only_and_clears_on_focus() {
+        // Host-mirror (docs/63 pattern applied to metadata): emit on change,
+        // stay silent while unchanged, clear exactly once on focus switch.
+        let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
+        let (stdout_r, stdout_w) =
+            rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+        let mut session = Session::new(event_loop.handle(), stdout_w, 80, 24, String::new());
+        let (r1, _w1) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+        let p1 = session
+            .add_pane(401, r1, Viewport::new(0, 1, 80, 23))
+            .unwrap();
+
+        feed(p1, &mut session, b"\x1b]9;4;2;50\x07");
+        let out1 = render_and_drain(&mut session, &stdout_r);
+        let f1 = String::from_utf8_lossy(&out1);
+        assert!(
+            f1.contains("\x1b]9;4;2;50\x07"),
+            "progress must be emitted once, got {:?}",
+            f1
+        );
+
+        let out2 = render_and_drain(&mut session, &stdout_r);
+        let f2 = String::from_utf8_lossy(&out2);
+        assert!(
+            !f2.contains("]9;4"),
+            "unchanged progress must not re-emit, got {:?}",
+            f2
+        );
+
+        let (r2, _w2) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+        let _p2 = session
+            .add_pane(402, r2, Viewport::new(0, 1, 80, 23))
+            .unwrap(); // activates the new pane (no progress)
+        let out3 = render_and_drain(&mut session, &stdout_r);
+        let f3 = String::from_utf8_lossy(&out3);
+        assert!(
+            f3.contains("\x1b]9;4;0\x07"),
+            "focus switch to a progress-less pane must clear host progress, got {:?}",
+            f3
+        );
+
+        let out4 = render_and_drain(&mut session, &stdout_r);
+        let f4 = String::from_utf8_lossy(&out4);
+        assert!(
+            !f4.contains("]9;4"),
+            "clear is edge-triggered, not level-triggered, got {:?}",
+            f4
+        );
+    }
+
+    #[test]
+    fn pointer_shape_mirror_tracks_focus() {
+        let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
+        let (stdout_r, stdout_w) =
+            rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+        let mut session = Session::new(event_loop.handle(), stdout_w, 80, 24, String::new());
+        let (r1, _w1) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+        let p1 = session
+            .add_pane(401, r1, Viewport::new(0, 1, 80, 23))
+            .unwrap();
+
+        feed(p1, &mut session, b"\x1b]22;crosshair\x1b\\");
+        let out1 = render_and_drain(&mut session, &stdout_r);
+        let f1 = String::from_utf8_lossy(&out1);
+        assert!(
+            f1.contains("\x1b]22;crosshair\x1b\\"),
+            "shape must be emitted once, got {:?}",
+            f1
+        );
+
+        let out2 = render_and_drain(&mut session, &stdout_r);
+        let f2 = String::from_utf8_lossy(&out2);
+        assert!(
+            !f2.contains("]22;"),
+            "unchanged shape must not re-emit, got {:?}",
+            f2
+        );
+
+        let (r2, _w2) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+        let _p2 = session
+            .add_pane(402, r2, Viewport::new(0, 1, 80, 23))
+            .unwrap();
+        let out3 = render_and_drain(&mut session, &stdout_r);
+        let f3 = String::from_utf8_lossy(&out3);
+        assert!(
+            f3.contains("\x1b]22;default\x1b\\"),
+            "focus switch to a shape-less pane must restore the default pointer, got {:?}",
+            f3
         );
     }
 

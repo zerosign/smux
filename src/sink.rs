@@ -100,6 +100,38 @@ impl FrameBuffer {
     }
 
     #[inline(always)]
+    pub fn write_sgr58_rgb(&mut self, r: u8, g: u8, b: u8) {
+        self.buf.extend_from_slice(b"\x1b[58;2;");
+        push_u8_ascii(&mut self.buf, r as u32);
+        self.buf.push(b';');
+        push_u8_ascii(&mut self.buf, g as u32);
+        self.buf.push(b';');
+        push_u8_ascii(&mut self.buf, b as u32);
+        self.buf.push(b'm');
+    }
+
+    #[inline(always)]
+    pub fn write_sgr58_indexed(&mut self, idx: u8) {
+        self.buf.extend_from_slice(b"\x1b[58;5;");
+        push_u8_ascii(&mut self.buf, idx as u32);
+        self.buf.push(b'm');
+    }
+
+    #[inline(always)]
+    pub fn write_osc9_progress(&mut self, state: u8, percent: u8) {
+        self.buf.extend_from_slice(b"\x1b]9;4;");
+        push_u8_ascii(&mut self.buf, state as u32);
+        self.buf.push(b';');
+        push_u8_ascii(&mut self.buf, percent as u32);
+        self.buf.push(0x07);
+    }
+
+    #[inline(always)]
+    pub fn write_osc9_progress_off(&mut self) {
+        self.buf.extend_from_slice(b"\x1b]9;4;0\x07");
+    }
+
+    #[inline(always)]
     pub fn write_ech_cuf(&mut self, count: u16) {
         self.buf.extend_from_slice(b"\x1b[");
         push_u16_ascii(&mut self.buf, count);

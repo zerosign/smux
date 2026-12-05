@@ -167,7 +167,6 @@ impl HostBridge {
     pub(crate) fn semantic_prompts(&self) -> &[(usize, u8, Option<i32>)] {
         &self.semantic_prompts
     }
-    #[cfg(test)]
     pub(crate) fn pointer_shape(&self) -> Option<&str> {
         self.pointer_shape.as_deref()
     }
