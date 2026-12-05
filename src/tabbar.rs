@@ -1,5 +1,6 @@
 use crate::bsp::Rect;
 use crate::cell::TerminalCell;
+use crate::osc_7501::Attention;
 use crate::compositor::{Compositor, RowCursor, Widget};
 use crate::theme::Theme;
 
@@ -26,12 +27,18 @@ pub struct TabItem {
     pub end_col: u16,
 }
 
+/// Tab bar with FULL ownership of its redraw economics (docs/65): the
+/// dirty flag, the attention-badge diff, and the overlay-presence latch
+/// all lived as three loose fields on Session; one feature, one owner.
 #[derive(Debug, Clone)]
 pub struct TabBar {
     pub position: TabBarPosition,
     pub items: Vec<TabItem>,
     pub active_idx: usize,
     pub bounds: Rect,
+    dirty: bool,
+    had_overlay: bool,
+    prev_attention: Vec<Option<Attention>>,
 }
 
 impl TabBar {
@@ -41,7 +48,68 @@ impl TabBar {
             items: Vec::new(),
             active_idx: 0,
             bounds: Rect::new(0, 0, 0, 1),
+            dirty: true,
+            had_overlay: false,
+            prev_attention: Vec::new(),
         }
+    }
+
+    /// Structural change (tab added/removed/renamed, focus, layout shift).
+    #[inline]
+    pub fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    /// Current dirty state (observable by tests and Session logging).
+    #[inline]
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    /// Attention-diff latch (docs/62 §2.2): any badge change dirties the bar.
+    /// The bar is ONE consumer of `attention::tab_attention`; IPC reads the
+    /// same source directly, so badges and JSON can never disagree.
+    pub fn note_attention(&mut self, attention: &[Option<Attention>]) {
+        if attention != self.prev_attention.as_slice() {
+            self.prev_attention = attention.to_vec();
+            self.dirty = true;
+        }
+    }
+
+    /// Full bar pass gated by the latches: relayout+draw when dirty, when an
+    /// overlay is present (drawn every frame to stay live), or when an
+    /// overlay just vanished (one final pass to erase it). Overlays paint
+    /// over the bar row; their TEXT is caller-formatted, this is the surface.
+    pub fn draw_if_needed(
+        &mut self,
+        tabs_meta: &[(u32, &str, Option<char>)],
+        active_idx: usize,
+        screen_cols: u16,
+        search_prompt: Option<&str>,
+        rename_prompt: Option<&str>,
+        compositor: &mut Compositor,
+        theme: &Theme,
+    ) {
+        let has_overlay = search_prompt.is_some() || rename_prompt.is_some();
+        if !(self.dirty || has_overlay || self.had_overlay) {
+            return;
+        }
+        self.layout_tabs(tabs_meta, active_idx, screen_cols);
+        self.draw(compositor, theme);
+        if has_overlay {
+            let tab_row = self.bounds().y as usize;
+            let cols = screen_cols as usize;
+            let front_bar = compositor.front_row_mut(tab_row);
+            if let Some(prompt) = search_prompt {
+                RowCursor::new(front_bar, 0, cols).write_str(prompt, 0xFFFF00FF, 0x00000000, false);
+            }
+            if let Some(input) = rename_prompt {
+                let prompt = format!("(rename-tab) {}_", input);
+                RowCursor::new(front_bar, 0, cols).write_str(&prompt, 0x50FA7BFF, 0x00000000, false);
+            }
+        }
+        self.dirty = false;
+        self.had_overlay = has_overlay;
     }
 
     #[inline(always)]
@@ -240,7 +308,28 @@ mod tests {
 }
 
 #[test]
-fn test_tabbar_attention_badges() {
+fn test_attention_latch_and_dirty_economics() {
+        let mut bar = TabBar::new(TabBarPosition::Bottom);
+        assert!(bar.dirty, "fresh bar must draw");
+        bar.dirty = false;
+        bar.prev_attention = vec![None];
+
+        // Same badges, no overlay: the gate must skip entirely.
+        bar.note_attention(&[None]);
+        assert!(!bar.dirty, "identical attention must not re-dirty");
+
+        // Badge appears -> dirty via the latch.
+        bar.note_attention(&[Some(Attention::Bell)]);
+        assert!(bar.dirty, "badge change must dirty the bar");
+        bar.dirty = false;
+
+        // Explicit structural dirty (mark_dirty path from Session mutations).
+        bar.mark_dirty();
+        assert!(bar.dirty);
+    }
+
+#[test]
+    fn test_tabbar_attention_badges() {
     let mut bar = TabBar::new(TabBarPosition::Bottom);
     let plain = [(1, "build", None), (2, "logs", None), (3, "chat", None)];
     bar.layout_tabs(&plain, 0, 120);

@@ -11,7 +11,7 @@ use crate::cell::TerminalCell;
 use crate::choose_tree::{
     ChooseTreeEntry, ChooseTreeState, ChooseTreeTarget, get_pane_process_name,
 };
-use crate::compositor::{Compositor, RowCursor, Viewport, Widget};
+use crate::compositor::{Compositor, Viewport, Widget};
 use crate::copy_mode::CopyModeState;
 use crate::cursor::{CursorShape, CursorStyle, PhysicalCursor};
 use crate::mouse::{MouseButton, MouseEvent, MouseEventKind, virtualize_mouse_for_pane};
@@ -350,15 +350,10 @@ pub struct Session {
     pub pty_read_buf: Vec<u8>,
     /// Set when `handle_pty_read` yields after hitting `MAX_PTY_READS_PER_TICK`.
     pub pty_yielded: bool,
-    /// Dirty latch for the tab bar so unchanged frames skip `layout_tabs` & row redraws.
-    pub tab_bar_dirty: bool,
-    tab_bar_had_overlay: bool,
     /// (tab_idx, pane_id) visible at the end of the previous rendered frame;
     /// lets the attention drain distinguish "bell while watched" from
     /// "bell arrived before focus arrived" (docs/62 §2.1).
     prev_active_key: Option<(usize, u32)>,
-    /// Last rendered per-tab attention badges; a diff dirties the tab bar.
-    prev_attention: Vec<Option<Attention>>,
     /// Host-side mirror of pane-owned visual state that lives OUTSIDE the cell
     /// grid (docs/63 pattern applied to metadata): exactly what the outer
     /// terminal was last told. Per-frame diff-and-emit makes emission
@@ -426,10 +421,7 @@ impl Session {
             tty,
             pty_read_buf: vec![0u8; 65536],
             pty_yielded: false,
-            tab_bar_dirty: true,
-            tab_bar_had_overlay: false,
             prev_active_key: None,
-            prev_attention: Vec::new(),
             host_osc9: None,
             host_pointer: None,
             last_input_at: None,
@@ -548,7 +540,7 @@ impl Session {
             }
         }
         self.compositor.damage.mark_all(self.screen_rows as usize);
-        self.tab_bar_dirty = true;
+        self.tab_bar.mark_dirty();
         self.needs_render = true;
     }
 
@@ -1237,7 +1229,7 @@ impl Session {
         active_tab.apply_layout_and_notify_children();
         self.invalidate_all_panes();
         self.compositor.damage.mark_all(self.screen_rows as usize);
-        self.tab_bar_dirty = true;
+        self.tab_bar.mark_dirty();
         self.needs_render = true;
         log::info!(
             "Toggled split axis of pane #{} to {:?}",
@@ -1263,7 +1255,7 @@ impl Session {
         active_tab.apply_layout_and_notify_children();
         self.invalidate_all_panes();
         self.compositor.damage.mark_all(self.screen_rows as usize);
-        self.tab_bar_dirty = true;
+        self.tab_bar.mark_dirty();
         self.needs_render = true;
         log::info!("Swapped sibling panes for active pane #{}", target_pane_id);
         Ok(())
@@ -1461,7 +1453,7 @@ impl Session {
 
         self.choose_tree = Some(ChooseTreeState::new(entries, selected_idx));
         self.compositor.damage.mark_all(self.screen_rows as usize);
-        self.tab_bar_dirty = true;
+        self.tab_bar.mark_dirty();
         self.needs_render = true;
     }
 
@@ -1792,56 +1784,38 @@ impl Session {
 
         let active_tab = &self.tabs[self.active_tab_idx];
 
-        // 1. Render Tab Bar (minimalist centered style, guarded by dirty latch)
+        // 1. Render Tab Bar — the bar owns its redraw economics now
+        // (docs/65): dirty, overlay, and attention latches live in TabBar.
         let search_prompt = active_tab
             .panes
             .get(&active_tab.active_pane_id)
             .and_then(|p| p.copy_mode.as_ref())
-            .and_then(|cm| cm.search_input.as_ref().map(|s| format!("/{}", s)));
-        let has_overlay = self.tab_renaming.is_some() || search_prompt.is_some();
+            .and_then(|cm| cm.search_input.clone().map(|s| format!("/{}", s)));
 
-        // Attention diff vs last frame: any change dirties the bar. The tab bar
-        // is one consumer (glyph); IPC reads the same tab_attention() directly.
         let attention = attention::tab_attention(&self.tabs, self.active_tab_idx);
-        if attention != self.prev_attention {
-            self.prev_attention = attention.clone();
-            self.tab_bar_dirty = true;
-        }
+        self.tab_bar.note_attention(&attention);
 
-        if self.tab_bar_dirty || has_overlay || self.tab_bar_had_overlay {
-            let tabs_meta: Vec<(u32, &str, Option<char>)> = self
-                .tabs
-                .iter()
-                .enumerate()
-                .map(|(i, t)| {
-                    (
-                        t.id,
-                        t.title.as_str(),
-                        attention.get(i).copied().flatten().map(Attention::glyph),
-                    )
-                })
-                .collect();
-            self.tab_bar
-                .layout_tabs(&tabs_meta, self.active_tab_idx, self.screen_cols);
-            self.tab_bar.draw(&mut self.compositor, &self.theme);
-
-            if search_prompt.is_some() || self.tab_renaming.is_some() {
-                let tab_row = self.tab_bar.bounds().y as usize;
-                let cols = self.screen_cols as usize;
-                let front_bar = self.compositor.front_row_mut(tab_row);
-                if let Some(prompt) = search_prompt {
-                    RowCursor::new(front_bar, 0, cols)
-                        .write_str(&prompt, 0xFFFF00FF, 0x00000000, false);
-                }
-                if let Some(ref input) = self.tab_renaming {
-                    let prompt = format!("(rename-tab) {}_", input);
-                    RowCursor::new(front_bar, 0, cols)
-                        .write_str(&prompt, 0x50FA7BFF, 0x00000000, false);
-                }
-            }
-            self.tab_bar_dirty = false;
-            self.tab_bar_had_overlay = has_overlay;
-        }
+        let tabs_meta: Vec<(u32, &str, Option<char>)> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                (
+                    t.id,
+                    t.title.as_str(),
+                    attention.get(i).copied().flatten().map(Attention::glyph),
+                )
+            })
+            .collect();
+        self.tab_bar.draw_if_needed(
+            &tabs_meta,
+            self.active_tab_idx,
+            self.screen_cols,
+            search_prompt.as_deref(),
+            self.tab_renaming.as_deref(),
+            &mut self.compositor,
+            &self.theme,
+        );
 
         // 2. Composition for active panes
         let active_tab = &mut self.tabs[self.active_tab_idx];
@@ -2284,7 +2258,7 @@ impl Session {
                 }
                 let new_title = parts[1..].join(" ");
                 self.tabs[self.active_tab_idx].title = new_title.clone();
-                self.tab_bar_dirty = true;
+                self.tab_bar.mark_dirty();
                 self.needs_render = true;
                 self.update_host_window_title();
                 format!(r#"{{"status":"ok","title":"{}"}}"#, new_title)
@@ -4735,20 +4709,20 @@ mod tests {
             .add_pane(101, w1, Viewport::new(0, 0, 80, 23))
             .unwrap();
 
-        assert!(session.tab_bar_dirty);
+        assert!(session.tab_bar.is_dirty());
         session.render_frame().unwrap();
-        assert!(!session.tab_bar_dirty);
+        assert!(!session.tab_bar.is_dirty());
 
         // Pane-only render should keep tab_bar_dirty == false
         session.needs_render = true;
         session.render_frame().unwrap();
-        assert!(!session.tab_bar_dirty);
+        assert!(!session.tab_bar.is_dirty());
 
         // Renaming tab marks tab_bar_dirty == true again
         let _ = session.dispatch_control_command("rename-tab dev");
-        assert!(session.tab_bar_dirty);
+        assert!(session.tab_bar.is_dirty());
         session.render_frame().unwrap();
-        assert!(!session.tab_bar_dirty);
+        assert!(!session.tab_bar.is_dirty());
     }
 
     #[test]

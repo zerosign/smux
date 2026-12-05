@@ -323,7 +323,7 @@ fn main() -> io::Result<()> {
                         let new_title = session.tab_renaming.take().unwrap_or_default();
                         if !new_title.is_empty() {
                             session.tabs[session.active_tab_idx].title = new_title;
-                            session.tab_bar_dirty = true;
+                            session.tab_bar.mark_dirty();
                             session.update_host_window_title();
                         }
                         session.needs_render = true;
