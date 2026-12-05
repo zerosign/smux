@@ -43,6 +43,62 @@ pub struct ChooseTreeState {
     pub bounds: Rect,
 }
 
+/// Outcome of feeding a stdin chunk to the open choose-tree. The routing
+/// itself lives with the feature (docs/65: one owner per feature); `main.rs`
+/// keeps only the side-effects that belong to the Session.
+#[derive(Debug, PartialEq, Eq)]
+pub enum TreeInput {
+    /// Selection moved — host must re-render.
+    Render,
+    /// Apply this target (Enter / numeric quick-select).
+    Select(ChooseTreeTarget),
+    /// Close the menu (Esc / q / Q / Ctrl-C, or Enter on an empty list).
+    Close,
+    /// Uninteresting keystroke: swallowed, menu stays open.
+    Swallow,
+}
+
+impl ChooseTreeState {
+    /// Complete input routing for the choose-tree modal.
+    pub fn handle_input(&mut self, bytes: &[u8]) -> TreeInput {
+        match bytes {
+            // Navigate Up: Up arrow or k / K
+            b"\x1b[A" | b"k" | b"K" => {
+                self.move_up();
+                TreeInput::Render
+            }
+            // Navigate Down: Down arrow or j / J
+            b"\x1b[B" | b"j" | b"J" => {
+                self.move_down();
+                TreeInput::Render
+            }
+            // Jump to top: g or Home
+            b"g" | b"\x1b[H" => {
+                self.move_top();
+                TreeInput::Render
+            }
+            // Jump to bottom: G or End
+            b"G" | b"\x1b[F" => {
+                self.move_bottom();
+                TreeInput::Render
+            }
+            // Select: Enter
+            b"\r" | b"\n" => match self.current_target() {
+                Some(target) => TreeInput::Select(target),
+                None => TreeInput::Close,
+            },
+            // Exit without selection: Esc, q, Q, Ctrl+C
+            b"\x1b" | b"q" | b"Q" | b"\x03" => TreeInput::Close,
+            // Quick numeric select: 0..=9
+            [b'0'..=b'9'] => match self.target_for_tab((bytes[0] - b'0') as usize) {
+                Some(target) => TreeInput::Select(target),
+                None => TreeInput::Swallow,
+            },
+            _ => TreeInput::Swallow,
+        }
+    }
+}
+
 impl ChooseTreeState {
     pub fn new(entries: Vec<ChooseTreeEntry>, initial_selected: usize) -> Self {
         let selected_idx = initial_selected.min(entries.len().saturating_sub(1));
@@ -387,5 +443,62 @@ mod tests {
 
         state.move_top();
         assert_eq!(state.selected_idx, 0);
+    }
+
+    #[test]
+    fn test_handle_input_routing() {
+        let entries = vec![
+            ChooseTreeEntry {
+                target: ChooseTreeTarget::Tab { tab_idx: 0 },
+                title: "#1".into(),
+                detail: "zsh".into(),
+                is_active: true,
+                is_stashed: false,
+                depth: 0,
+            },
+            ChooseTreeEntry {
+                target: ChooseTreeTarget::Pane {
+                    tab_idx: 0,
+                    pane_id: 1,
+                },
+                title: "Pane #1".into(),
+                detail: "[80x24]".into(),
+                is_active: true,
+                is_stashed: false,
+                depth: 1,
+            },
+        ];
+        let mut s = ChooseTreeState::new(entries, 0);
+
+        // Navigation -> Render, and moves the selection.
+        assert_eq!(s.handle_input(b"j"), TreeInput::Render);
+        assert_eq!(s.selected_idx, 1);
+        assert_eq!(s.handle_input(b"\x1b[A"), TreeInput::Render);
+        assert_eq!(s.selected_idx, 0);
+        assert_eq!(s.handle_input(b"G"), TreeInput::Render);
+        assert_eq!(s.selected_idx, 1);
+
+        // Enter selects the current target.
+        assert_eq!(
+            s.handle_input(b"\r"),
+            TreeInput::Select(ChooseTreeTarget::Pane {
+                tab_idx: 0,
+                pane_id: 1
+            })
+        );
+
+        // Numeric quick-select maps to a tab; out-of-range digits are swallowed.
+        assert_eq!(
+            s.handle_input(b"0"),
+            TreeInput::Select(ChooseTreeTarget::Tab { tab_idx: 0 })
+        );
+        assert_eq!(s.handle_input(b"7"), TreeInput::Swallow);
+
+        // Exits.
+        assert_eq!(s.handle_input(b"q"), TreeInput::Close);
+        assert_eq!(s.handle_input(b"\x03"), TreeInput::Close);
+        assert_eq!(s.handle_input(b"\x1b"), TreeInput::Close);
+        // Anything else is swallowed while the menu is open.
+        assert_eq!(s.handle_input(b"hello"), TreeInput::Swallow);
     }
 }

@@ -33,6 +33,7 @@ use calloop::signals::{Signal, Signals};
 use calloop::{EventLoop, Interest, Mode, PostAction};
 
 use crate::bsp::{ResizeDirection, SplitAxis};
+use crate::choose_tree::TreeInput;
 use crate::compositor::Viewport;
 use crate::ipc::{create_ipc_listener, run_client_command};
 use crate::keybindings::{Action, InputEvent, KeyEngine};
@@ -300,59 +301,16 @@ fn main() -> io::Result<()> {
                 return Ok(PostAction::Continue);
             }
 
-            // Check if choose-tree menu is open
+            // Choose-tree modal: routing owned by choose_tree.rs (docs/65);
+            // only Session-side side-effects remain here.
             if let Some(ref mut tree) = session.choose_tree {
-                match bytes {
-                    // Navigate Up: Up arrow or k / K
-                    b"\x1b[A" | b"k" | b"K" => {
-                        tree.move_up();
-                        session.needs_render = true;
-                        return Ok(PostAction::Continue);
-                    }
-                    // Navigate Down: Down arrow or j / J
-                    b"\x1b[B" | b"j" | b"J" => {
-                        tree.move_down();
-                        session.needs_render = true;
-                        return Ok(PostAction::Continue);
-                    }
-                    // Jump to top: g or Home
-                    b"g" | b"\x1b[H" => {
-                        tree.move_top();
-                        session.needs_render = true;
-                        return Ok(PostAction::Continue);
-                    }
-                    // Jump to bottom: G or End
-                    b"G" | b"\x1b[F" => {
-                        tree.move_bottom();
-                        session.needs_render = true;
-                        return Ok(PostAction::Continue);
-                    }
-                    // Select: Enter
-                    b"\r" | b"\n" => {
-                        if let Some(target) = tree.current_target() {
-                            session.apply_choose_tree_target(target);
-                        } else {
-                            session.close_choose_tree();
-                        }
-                        return Ok(PostAction::Continue);
-                    }
-                    // Exit without selection: Esc, q, Q, Ctrl+C
-                    b"\x1b" | b"q" | b"Q" | b"\x03" => {
-                        session.close_choose_tree();
-                        return Ok(PostAction::Continue);
-                    }
-                    // Quick numeric select: 0..=9
-                    [b'0'..=b'9'] => {
-                        let num = (bytes[0] - b'0') as usize;
-                        if let Some(target) = tree.target_for_tab(num) {
-                            session.apply_choose_tree_target(target);
-                        }
-                        return Ok(PostAction::Continue);
-                    }
-                    _ => {
-                        return Ok(PostAction::Continue);
-                    }
+                match tree.handle_input(bytes) {
+                    TreeInput::Render => session.needs_render = true,
+                    TreeInput::Select(target) => session.apply_choose_tree_target(target),
+                    TreeInput::Close => session.close_choose_tree(),
+                    TreeInput::Swallow => {}
                 }
+                return Ok(PostAction::Continue);
             }
 
             // Check if tab renaming prompt is active
