@@ -1,6 +1,7 @@
 use crate::bsp::{GridSize, Rect};
 use crate::cell::TerminalCell;
 use crate::compositor::{Compositor, RowCursor, Widget};
+use crate::geom::ColSpan;
 use crate::theme::Theme;
 use std::os::fd::OwnedFd;
 
@@ -232,20 +233,19 @@ impl ChooseTreeState {
             && box_x + box_w >= 8
             && box_x + box_w - 8 < screen_cols
         {
-            let mut cursor = RowCursor::new(row, box_x + box_w - 9, right_x.min(screen_cols));
+            let mut cursor = RowCursor::new(row, ColSpan::new(box_x + box_w - 9, right_x.min(screen_cols)));
             cursor.write_str(indicator, theme.overlay_more_indicator, border_bg, false);
         }
     }
 
     fn draw_entry_row(
         row_cells: &mut [TerminalCell],
-        start_col: usize,
-        end_col: usize,
+        span: ColSpan,
         entry: Option<&ChooseTreeEntry>,
         is_selected: bool,
         theme: &Theme,
     ) {
-        let mut cursor = RowCursor::new(row_cells, start_col, end_col);
+        let mut cursor = RowCursor::new(row_cells, span);
         let Some(entry) = entry else {
             cursor.fill(theme.overlay_inner_bg);
             return;
@@ -326,7 +326,7 @@ impl Widget for ChooseTreeState {
         self.draw_border_row(compositor, box_y, screen.width, '┌', '┐', top_more, theme);
         {
             let top_row = compositor.front_row_mut(box_y);
-            let mut cursor = RowCursor::new(top_row, box_x + 2, inner_end);
+            let mut cursor = RowCursor::new(top_row, ColSpan::new(box_x + 2, inner_end));
             cursor.write_str(title_prefix, theme.overlay_title, border_bg, true);
             cursor.write_str(shortcuts, theme.overlay_shortcuts, border_bg, false);
         }
@@ -343,8 +343,7 @@ impl Widget for ChooseTreeState {
             row_cells[box_x] = TerminalCell::new('│', border_fg, border_bg);
             Self::draw_entry_row(
                 row_cells,
-                box_x + 1,
-                inner_end,
+                ColSpan::new(box_x + 1, inner_end),
                 self.entries.get(entry_idx),
                 entry_idx == self.selected_idx,
                 theme,

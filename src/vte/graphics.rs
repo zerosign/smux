@@ -24,6 +24,7 @@
 //! today the union semantics make exact z unnecessary for forcing safety.
 
 use crate::bsp::{CellPx, GridPos, GridSize, Rect};
+use crate::geom::PxExtent;
 use crate::damage::DamageTracker;
 
 /// Max simultaneously-tracked image placements per pane. Kitty clients
@@ -298,29 +299,22 @@ impl KvHeader {
         kv
     }
 
-    /// Envelope in cells: `c=`/`r=` win; else `w`+`x`/`h`+`y` px -> ceil cells
-    /// (offsets folded into the extent = right/bottom over-count, never left).
+    /// Envelope in cells: `c=`/`r=` are exact (converted at the cell size);
+    /// otherwise pixel fields fold the cursor offsets in. The ceil/clamp bias
+    /// itself lives in `CellPx::cover_rect` (docs/63), now the ONLY
+    /// px->cells crossing in the codebase (docs/65: unit-typed primitives).
     pub fn cover_rect(&self, pos: GridPos, screen: GridSize, cell: CellPx) -> Option<Rect> {
         let cw = cell.width.max(1) as u32;
         let ch = cell.height.max(1) as u32;
-        let cols = self.cols.unwrap_or((self.w + self.x + cw - 1) / cw);
-        let rows = self.rows.unwrap_or((self.h + self.y + ch - 1) / ch);
-        if cols == 0 || rows == 0 {
-            return None;
-        }
-        // Pixel offsets shift the start within the cursor cell at most;
-        // including the cursor cell covers it.
-        let x = pos.col as u32;
-        let y = pos.row as u32;
-        if x >= screen.width as u32 || y >= screen.height as u32 {
-            return None;
-        }
-        let w = cols.min(screen.width as u32 - x);
-        let h = rows.min(screen.height as u32 - y);
-        if w == 0 || h == 0 {
-            return None;
-        }
-        Some(Rect::new(x as u16, y as u16, w as u16, h as u16))
+        let extent = PxExtent::new(
+            self.cols
+                .map(|c| c.saturating_mul(cw))
+                .unwrap_or(self.w + self.x),
+            self.rows
+                .map(|r| r.saturating_mul(ch))
+                .unwrap_or(self.h + self.y),
+        );
+        cell.cover_rect(pos, extent, screen)
     }
 }
 

@@ -84,32 +84,6 @@ impl CellPx {
         )
     }
 
-    /// Cell rect a raster image of `w_px × h_px` pixels starting at `pos`
-    /// covers, clamped to `screen` bounds; `None` when fully outside.
-    pub fn cover_rect(
-        self,
-        pos: GridPos,
-        w_px: usize,
-        h_px: usize,
-        screen: GridSize,
-    ) -> Option<Rect> {
-        if w_px == 0 || h_px == 0 || pos.col >= screen.width || pos.row >= screen.height {
-            return None;
-        }
-        let cell_w = self.width.max(1) as usize;
-        let cell_h = self.height.max(1) as usize;
-        let cols = ((w_px + cell_w - 1) / cell_w).min(screen.width - pos.col);
-        let rows = ((h_px + cell_h - 1) / cell_h).min(screen.height - pos.row);
-        if cols == 0 || rows == 0 {
-            return None;
-        }
-        Some(Rect::new(
-            pos.col as u16,
-            pos.row as u16,
-            cols as u16,
-            rows as u16,
-        ))
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

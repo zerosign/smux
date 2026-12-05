@@ -20,6 +20,7 @@
 //! still hold", this struct models "what this pane caused and covers".
 
 use crate::bsp::{CellPx, GridPos, GridSize, Rect};
+use crate::geom::PxExtent;
 use crate::damage::DamageTracker;
 
 /// Pane-local Sixel lifecycle: emitted/needs-repaint latches and the
@@ -112,7 +113,7 @@ impl SixelState {
         cell: CellPx,
     ) {
         let covered =
-            image_pixels(payload).and_then(|(w_px, h_px)| cell.cover_rect(pos, w_px, h_px, screen));
+            image_pixels(payload).and_then(|extent| cell.cover_rect(pos, extent, screen));
         self.note_image(covered);
     }
 }
@@ -125,12 +126,12 @@ const SIXEL_BAND_PX: usize = 6;
 /// A declared raster header (`"…`, DEC's DECGCR) wins when present — it is
 /// exact — otherwise the paint runs are measured (conservative, see
 /// `PaintCursor`). Grammar is DEC's; the trust order is ours.
-pub(super) fn image_pixels(payload: &[u8]) -> Option<(usize, usize)> {
+pub(super) fn image_pixels(payload: &[u8]) -> Option<PxExtent> {
     let mut envelope = PaintCursor::default();
     for op in (SixelLexer { rest: payload }) {
         envelope.apply(op);
     }
-    envelope.extent_px()
+    envelope.extent_px().map(|(w, h)| PxExtent::new(w as u32, h as u32))
 }
 
 /// DEC data-stream grammar position. Every byte resolves to exactly one op;
@@ -330,11 +331,11 @@ mod tests {
     #[test]
     fn declared_raster_wins_and_malformed_falls_back_to_measurement() {
         // chafa/rmpc style DECGCR header.
-        assert_eq!(image_pixels(b"\"1;1;480;360#0????"), Some((480, 360)));
-        assert_eq!(image_pixels(b"\"1;1;80;64"), Some((80, 64)));
+        assert_eq!(image_pixels(b"\"1;1;480;360#0????"), Some(PxExtent::new(480, 360)));
+        assert_eq!(image_pixels(b"\"1;1;80;64"), Some(PxExtent::new(80, 64)));
         // Malformed header: the declaration is dropped, but the paint runs
         // still measure — better than knowing nothing.
-        assert_eq!(image_pixels(b"\"1;1????"), Some((24, 6)));
+        assert_eq!(image_pixels(b"\"1;1????"), Some(PxExtent::new(24, 6)));
         // Malformed header, no graphics: no extent.
         assert_eq!(image_pixels(b"\"1;1"), None);
     }
@@ -344,23 +345,23 @@ mod tests {
         // 3 bands of 10 columns => 10*6 x 3*6 px.
         assert_eq!(
             image_pixels(b"??????????-??????????-??????????"),
-            Some((60, 18))
+            Some(PxExtent::new(60, 18))
         );
         // Graphic chars are the full 0x3F–0x7A range: chafa bitmap digits
         // are ASCII letters, not '?'.
-        assert_eq!(image_pixels(b"abcdefghij"), Some((60, 6)));
+        assert_eq!(image_pixels(b"abcdefghij"), Some(PxExtent::new(60, 6)));
         // Bare digits are parameter material, never standalone graphics.
         assert_eq!(image_pixels(b"123"), None);
         // !N repeat: 100 columns, one band.
-        assert_eq!(image_pixels(b"!100?"), Some((600, 6)));
+        assert_eq!(image_pixels(b"!100?"), Some(PxExtent::new(600, 6)));
         // '#' GCO parameter digits are not graphics — including ';'-continued
         // palette params (`#1;3;5;6`).
-        assert_eq!(image_pixels(b"#0???"), Some((18, 6)));
-        assert_eq!(image_pixels(b"#1;3;5;6??"), Some((12, 6)));
+        assert_eq!(image_pixels(b"#0???"), Some(PxExtent::new(18, 6)));
+        assert_eq!(image_pixels(b"#1;3;5;6??"), Some(PxExtent::new(12, 6)));
         // A repeat count is only a repeat if a graphic char follows it;
         // `!5` or `!12$` paints nothing (and `$` keeps its own meaning).
         assert_eq!(image_pixels(b"!5"), None);
-        assert_eq!(image_pixels(b"!12?"), Some((72, 6)));
+        assert_eq!(image_pixels(b"!12?"), Some(PxExtent::new(72, 6)));
     }
 
     #[test]

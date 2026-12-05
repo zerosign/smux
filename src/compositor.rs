@@ -251,12 +251,12 @@ pub struct RowCursor<'a> {
 
 impl<'a> RowCursor<'a> {
     #[inline(always)]
-    pub fn new(row: &'a mut [TerminalCell], start_col: usize, end_col: usize) -> Self {
-        let clamped_end = end_col.min(row.len());
+    pub fn new(row: &'a mut [TerminalCell], span: crate::geom::ColSpan) -> Self {
+        let span = span.clamp_to(row.len());
         Self {
             row,
-            col: start_col.min(clamped_end),
-            end_col: clamped_end,
+            col: span.start,
+            end_col: span.end,
         }
     }
 

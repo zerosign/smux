@@ -1,5 +1,6 @@
 use crate::bsp::Rect;
 use crate::cell::TerminalCell;
+use crate::geom::ColSpan;
 use crate::osc_7501::Attention;
 use crate::compositor::{Compositor, RowCursor, Widget};
 use crate::theme::Theme;
@@ -101,11 +102,11 @@ impl TabBar {
             let cols = screen_cols as usize;
             let front_bar = compositor.front_row_mut(tab_row);
             if let Some(prompt) = search_prompt {
-                RowCursor::new(front_bar, 0, cols).write_str(prompt, 0xFFFF00FF, 0x00000000, false);
+                RowCursor::new(front_bar, ColSpan::across(cols)).write_str(prompt, 0xFFFF00FF, 0x00000000, false);
             }
             if let Some(input) = rename_prompt {
                 let prompt = format!("(rename-tab) {}_", input);
-                RowCursor::new(front_bar, 0, cols).write_str(&prompt, 0x50FA7BFF, 0x00000000, false);
+                RowCursor::new(front_bar, ColSpan::across(cols)).write_str(&prompt, 0x50FA7BFF, 0x00000000, false);
             }
         }
         self.dirty = false;
@@ -242,7 +243,7 @@ impl Widget for TabBar {
         }
 
         for item in &self.items {
-            let mut cursor = RowCursor::new(front_bar, item.start_col as usize, screen.width);
+            let mut cursor = RowCursor::new(front_bar, ColSpan::new(item.start_col as usize, screen.width));
             let active = item.tab_idx == self.active_idx;
             let (fg, bold) = if active {
                 (theme.tab_active_fg, true)
