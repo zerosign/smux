@@ -1,6 +1,6 @@
 use crate::bsp::Rect;
 use crate::cell::TerminalCell;
-use crate::geom::ColSpan;
+use crate::geom::{ColSpan, RowFlow};
 use crate::osc_7501::Attention;
 use crate::compositor::{Compositor, RowCursor, Widget};
 use crate::theme::Theme;
@@ -168,20 +168,19 @@ impl TabBar {
             })
             .collect();
 
-        let total_spacing = TAB_GAP_COLS * (tabs.len().saturating_sub(1)) as u16;
-        let total_text_len: u16 = lengths.iter().sum::<u16>() + total_spacing;
+        // Shared row algebra (docs/65 Rule 6): total/center/place with
+        // overflow come from geom::RowFlow — identical arithmetic to the
+        // hand-rolled version it replaced, now reusable by any row of items.
+        let widths: Vec<usize> = lengths.iter().map(|&w| w as usize).collect();
+        let avail = screen_cols as usize;
+        let total = RowFlow::total(&widths, TAB_GAP_COLS as usize);
+        let start = RowFlow::centered_start(total, avail, FALLBACK_START_COL as usize);
+        let mut flow = RowFlow::with_start(start, avail, TAB_GAP_COLS as usize);
 
-        let start_col = if screen_cols > total_text_len {
-            (screen_cols - total_text_len) / 2
-        } else {
-            FALLBACK_START_COL
-        };
-
-        let mut curr_col = start_col;
         for (idx, label) in labels.into_iter().enumerate() {
-            let item_len = lengths[idx];
-            let end_col = (curr_col + item_len).min(screen_cols);
-
+            let Some(span) = flow.place(widths[idx]) else {
+                break;
+            };
             self.items.push(TabItem {
                 tab_idx: idx,
                 title: label,
@@ -189,14 +188,9 @@ impl TabBar {
                 // Session derivation; a hidden split in the ACTIVE tab still
                 // earns its tab a badge (docs/62).
                 badge: tabs.get(idx).and_then(|t| t.2),
-                start_col: curr_col,
-                end_col,
+                start_col: span.start as u16,
+                end_col: span.end as u16,
             });
-
-            curr_col = end_col + TAB_GAP_COLS;
-            if curr_col >= screen_cols {
-                break;
-            }
         }
     }
 

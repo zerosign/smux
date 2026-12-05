@@ -1,7 +1,7 @@
 use crate::bsp::{GridSize, Rect};
 use crate::cell::TerminalCell;
 use crate::compositor::{Compositor, RowCursor, Widget};
-use crate::geom::ColSpan;
+use crate::geom::{CellSize, ColSpan};
 use crate::theme::Theme;
 use std::os::fd::OwnedFd;
 
@@ -22,17 +22,58 @@ pub struct ChooseTreeEntry {
     pub depth: usize,
 }
 
+/// The ONE display form of an entry row (docs/65 Rule 6: State/Layout/View).
+/// LAYOUT measures it, VIEW paints it — they can no longer disagree, which
+/// is exactly what the old magic-numbered `display_len` allowed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EntryLine<'a> {
+    pub prefix: &'static str,
+    pub title: &'a str,
+    pub sep: &'static str,
+    pub detail: &'a str,
+    pub badge: &'static str,
+}
+
+pub const PREFIX_SELECTED: &str = "▶ ";
+pub const PREFIX_PLAIN: &str = "  ";
+pub const SEP: &str = " ";
+pub const BADGE_ACTIVE: &str = " ● active";
+pub const BADGE_STASHED: &str = " ⚑ stashed";
+
+impl EntryLine<'_> {
+    /// Width in cells of the painted row (chars == cells under the
+    /// narrow-presentation rule RowCursor itself assumes).
+    #[inline]
+    pub fn measure(&self) -> usize {
+        self.prefix.chars().count()
+            + self.title.chars().count()
+            + self.sep.chars().count()
+            + self.detail.chars().count()
+            + self.badge.chars().count()
+    }
+}
+
 impl ChooseTreeEntry {
+    pub fn line(&self, is_selected: bool) -> EntryLine<'_> {
+        EntryLine {
+            prefix: if is_selected { PREFIX_SELECTED } else { PREFIX_PLAIN },
+            title: &self.title,
+            sep: SEP,
+            detail: &self.detail,
+            badge: if self.is_active {
+                BADGE_ACTIVE
+            } else if self.is_stashed {
+                BADGE_STASHED
+            } else {
+                ""
+            },
+        }
+    }
+
+    /// Layout-side width. Selection-invariant by construction: both prefix
+    /// forms are 2 cells and the badge depends only on flags.
     pub fn display_len(&self) -> usize {
-        let badge_len = if self.is_active {
-            10 // " ● active"
-        } else if self.is_stashed {
-            11 // " ⚑ stashed"
-        } else {
-            0
-        };
-        // 2 for prefix + title + 1 space + detail + badge
-        2 + self.title.chars().count() + 1 + self.detail.chars().count() + badge_len
+        self.line(false).measure()
     }
 }
 
@@ -177,25 +218,28 @@ impl ChooseTreeState {
 
 impl ChooseTreeState {
     fn layout_box(&mut self, screen: GridSize, header_len: usize) -> usize {
-        let max_entry_len = self
+        // LAYOUT (docs/65): measure via the VIEW's content format, size via
+        // shared CellSize algebra, place via Rect::centered_in — the same
+        // primitives the tab bar and future popups compose.
+        let content_cols = self
             .entries
             .iter()
-            .map(|e| e.display_len())
-            .max()
-            .unwrap_or(30);
-        let desired_w = (max_entry_len.max(header_len) + 4).min(screen.width.saturating_sub(2));
-        let box_w = desired_w.max(header_len + 4);
+            .map(|e| CellSize::new(e.display_len(), 1))
+            .fold(CellSize::new(header_len, 1), |acc, m| acc.max(m))
+            .cols;
+        let chrome = 4; // border + inner margin each side
+        let box_w = CellSize::new(content_cols, 1)
+            .padded(chrome, 0)
+            .fit_within(CellSize::new(screen.width.saturating_sub(2), usize::MAX))
+            .cols
+            .max(header_len + chrome);
 
-        let max_content_h = screen.height.saturating_sub(4);
-        let content_h = self.entries.len().min(max_content_h).max(1);
-        let box_h = content_h + 2;
-
-        self.bounds = Rect::new(
-            (screen.width.saturating_sub(box_w) / 2) as u16,
-            (screen.height.saturating_sub(box_h) / 2) as u16,
-            box_w as u16,
-            box_h as u16,
-        );
+        let content_h = self
+            .entries
+            .len()
+            .min(screen.height.saturating_sub(4))
+            .max(1);
+        self.bounds = Rect::centered_in(screen, CellSize::new(box_w, content_h + 2));
 
         if self.selected_idx < self.scroll_offset {
             self.scroll_offset = self.selected_idx;
@@ -258,13 +302,13 @@ impl ChooseTreeState {
         };
         let white = crate::pen::color::rgb(255, 255, 255);
 
-        let prefix = if is_selected { "▶ " } else { "  " };
+        let line = entry.line(is_selected); // THE same format layout measured
         let prefix_fg = if is_selected {
             white
         } else {
             theme.overlay_title
         };
-        cursor.write_str(prefix, prefix_fg, bg, is_selected);
+        cursor.write_str(line.prefix, prefix_fg, bg, is_selected);
 
         let title_fg = if is_selected {
             white
@@ -276,20 +320,20 @@ impl ChooseTreeState {
             theme.overlay_title
         };
         let title_bold = is_selected || entry.depth == 0 || entry.is_stashed;
-        cursor.write_str(&entry.title, title_fg, bg, title_bold);
-        cursor.write_str(" ", white, bg, false);
+        cursor.write_str(line.title, title_fg, bg, title_bold);
+        cursor.write_str(line.sep, white, bg, false);
 
         let detail_fg = if is_selected {
             theme.overlay_detail_selected
         } else {
             theme.overlay_detail
         };
-        cursor.write_str(&entry.detail, detail_fg, bg, false);
+        cursor.write_str(line.detail, detail_fg, bg, false);
 
         if entry.is_active {
-            cursor.write_str(" ● active", theme.overlay_active_badge, bg, true);
+            cursor.write_str(line.badge, theme.overlay_active_badge, bg, true);
         } else if entry.is_stashed {
-            cursor.write_str(" ⚑ stashed", theme.overlay_stashed_badge, bg, true);
+            cursor.write_str(line.badge, theme.overlay_stashed_badge, bg, true);
         }
         cursor.fill(bg);
     }
@@ -442,6 +486,39 @@ mod tests {
 
         state.move_top();
         assert_eq!(state.selected_idx, 0);
+    }
+
+    #[test]
+    fn display_len_measures_the_painted_line_exactly() {
+        let e = ChooseTreeEntry {
+            target: ChooseTreeTarget::Pane {
+                tab_idx: 0,
+                pane_id: 1,
+            },
+            title: "Pane #1".into(),
+            detail: "[80x24]".into(),
+            is_active: true,
+            is_stashed: false,
+            depth: 1,
+        };
+        // "  " + "Pane #1" + " " + "[80x24]" + " ● active" = 2+7+1+7+9 = 26
+        // (old magic constants would have said 10 for the badge — one cell
+        //  of padding that no longer exists now that layout measures THE
+        //  format the view writes).
+        assert_eq!(e.display_len(), 26);
+        // Selection-invariant: both prefix forms are two cells.
+        assert_eq!(e.line(true).measure(), e.line(false).measure());
+        // The badge string is THE shared constant the view writes.
+        assert_eq!(e.line(false).badge, BADGE_ACTIVE);
+        let plain = ChooseTreeEntry {
+            title: "t".into(),
+            detail: "d".into(),
+            is_active: false,
+            is_stashed: false,
+            ..e.clone()
+        };
+        assert_eq!(plain.display_len(), 2 + 1 + 1 + 1);
+        assert_eq!(plain.line(false).badge, "");
     }
 
     #[test]
