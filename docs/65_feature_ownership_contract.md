@@ -83,6 +83,37 @@ A feature answering to "grep its name gives one file + these lines" is compliant
 delete-all on ambiguous `a=d`, prompt guards swallow control bytes, dead-end
 chords replay app-owned prefixes).
 
+**Rule 6 — inside a feature: State / Layout / View, with Layout as shared
+algebra implemented as methods on the unit types.** A feature file decomposes
+into three kinds of code, and the middle one is *not per-feature*:
+
+- **State** — protocol-derived facts + latches; transitions only via
+  `note_*`/`take_*` (Rule 2). Owns no geometry.
+- **Layout** — pure cell-space algebra composed from `geom.rs` vocabulary:
+  `CellSize` (`max`/`padded`/`fit_within`), `Rect::centered_in`,
+  `Rect::inset_all`, `RowFlow` (`total`/`centered_start`/`place -> ColSpan`),
+  `PxExtent` + `CellPx::cover_rect` (the one px->cells crossing), `ColSpan`.
+  They are `impl` methods on the types — dot-discoverable, `const`,
+  allocation-free — so "how do I center a popup" has exactly one answer in
+  the repo, and any feature composes the same math instead of re-deriving
+  `(outer - inner) / 2` folklore.
+- **View** — paints cells/bytes from state + layout.
+
+Case study (why this rule exists): `ChooseTreeEntry::display_len()` hardcoded
+`10 // " ● active"` / `11 // " ⚑ stashed"` — width *re-derived* from memory of
+what `draw_entry_row` writes, already off by one phantom cell per badge, and
+silently wrong the moment the badge text changed. Fixed by making the content
+format one type: `EntryLine` + `PREFIX_*/SEP/BADGE_*` constants, which LAYOUT
+`measure()`s and VIEW writes — layout now measures exactly what view paints,
+enforced by `display_len_measures_the_painted_line_exactly`. The tab bar's
+center/advance/overflow loop became `RowFlow` consumers with byte-identical
+output (its hit-test assertions passed untouched) — which is the reuse test:
+a shared algebra is proven by two features composing it, not by declaring it.
+
+Non-goal restated: no `trait Layout`, no scene graph, no retained layout
+nodes. The algebra is functions and `impl` methods on Copy types; the "model"
+is the type discipline, not runtime machinery.
+
 ## 4. Manifest (post-wave-2)
 
 | feature | owner | state | hooks used | host-visible mirror |
