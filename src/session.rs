@@ -17,6 +17,7 @@ use crate::cursor::{CursorShape, CursorStyle, PhysicalCursor};
 use crate::mouse::{MouseButton, MouseEvent, MouseEventKind, virtualize_mouse_for_pane};
 use crate::attention;
 use crate::osc_7501::{Attention, PaneRecordStore};
+use crate::paste::{PASTE_END, PASTE_START};
 use crate::pen::Pen;
 use crate::render_policy::RenderGovernor;
 use crate::ring::Buffer;
@@ -322,15 +323,10 @@ pub struct Session {
     /// This is a safety net for when the PTY master does not report EOF/EIO
     /// because the slave fd is still held open by a backgrounded child.
     pub pid_to_pane: HashMap<u32, u32>,
-    /// Inside a host bracketed paste (`\x1b[200~` received, awaiting `\x1b[201~`).
-    pub pasting: bool,
-    /// Accumulated paste content (markers stripped); delivered as one unit on end marker.
-    pub paste_buf: Vec<u8>,
-    /// Watermark into paste_buf: first offset that may contain a (split) end marker.
-    pub paste_scan_from: usize,
-    /// 2..=5 trailing bytes of a start marker split across reads. Never holds a lone
-    /// ESC (that is forwarded instantly — holding it would add latency to Esc).
-    pub marker_carry: Vec<u8>,
+    /// Bracketed-paste framing lifecycle, owned by `crate::paste`
+    /// (docs/65): linear stream bytes + span annotations, in-flight state
+    /// internal to the framer.
+    pub paste: crate::paste::PasteFramer,
     /// timerfd used to retry pending paste output every 25 ms; disarmed (zero interval) when idle.
     pub flush_tfd: OwnedFd,
     pub flush_armed: bool,
@@ -366,6 +362,27 @@ pub struct Session {
 }
 
 impl Session {
+    /// Consume bracketed-paste framing from a host-stdin chunk (owner:
+    /// `crate::paste`). Returns `None` for untouched fast-path chunks and
+    /// the KEYPATH bytes otherwise; confirmed paste units are delivered to
+    /// the active pane in stream order along the way.
+    pub fn ingest_stdin(&mut self, chunk: &[u8]) -> Option<Vec<u8>> {
+        let framed = self.paste.ingest(chunk)?;
+        if framed.spans.is_empty() {
+            return Some(framed.bytes);
+        }
+        // Linear buffer -> ordered keypath reduction, delivering each
+        // confirmed span as it is reached.
+        let mut keys = Vec::with_capacity(framed.bytes.len());
+        let mut pos = 0usize;
+        for sp in &framed.spans {
+            keys.extend_from_slice(&framed.bytes[pos..sp.start as usize]);
+            self.deliver_paste(&framed.bytes[sp.start as usize..sp.end as usize]);
+            pos = sp.end as usize;
+        }
+        keys.extend_from_slice(&framed.bytes[pos..]);
+        Some(keys)
+    }
     pub fn new(
         loop_handle: LoopHandle<'static, Session>,
         stdout_fd: OwnedFd,
@@ -403,10 +420,7 @@ impl Session {
             choose_tree: None,
             split_drag: None,
             pid_to_pane: HashMap::new(),
-            pasting: false,
-            paste_buf: Vec::new(),
-            paste_scan_from: 0,
-            marker_carry: Vec::new(),
+            paste: crate::paste::PasteFramer::default(),
             flush_tfd: rustix::time::timerfd_create(
                 rustix::time::TimerfdClockId::Monotonic,
                 rustix::time::TimerfdFlags::NONBLOCK | rustix::time::TimerfdFlags::CLOEXEC,
@@ -2670,11 +2684,6 @@ fn drain_pty_into_pane(
 // Bracketed paste (DEC mode 2004)
 // ---------------------------------------------------------------------------
 
-/// CSI 200 ~ — start of a bracketed paste.
-const PASTE_START: &[u8; 6] = b"\x1b[200~";
-/// CSI 201 ~ — end of a bracketed paste.
-const PASTE_END: &[u8; 6] = b"\x1b[201~";
-
 /// Outcome of a non-blocking PTY write.
 enum WriteOutcome {
     /// Everything was accepted by the PTY input buffer.
@@ -2703,120 +2712,10 @@ fn write_all_nonblocking(fd: &OwnedFd, mut data: &[u8]) -> WriteOutcome {
     }
 }
 
-/// First index of `needle` in `hay[offset..]`.
-fn find_subslice_from(hay: &[u8], offset: usize, needle: &[u8]) -> Option<usize> {
-    if hay.len() < needle.len() {
-        return None;
-    }
-    let mut i = offset.min(hay.len().saturating_sub(needle.len()));
-    while i + needle.len() <= hay.len() {
-        if hay[i] == needle[0] && &hay[i..i + needle.len()] == needle {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
-}
 
-/// Length (0, or 2..=5) of a trailing slice of `rest` that is a strict prefix
-/// of the start marker. A 1-byte match (bare ESC) is deliberately excluded:
-/// Esc keypresses must be forwarded instantly (keyboard latency), and foot
-/// emits the 6-byte marker in a single atomic write, so a 1-byte split is not
-/// a realistic paste source.
-fn partial_marker_suffix(rest: &[u8]) -> usize {
-    for keep in (2..PASTE_START.len()).rev() {
-        if rest.len() >= keep && PASTE_START.starts_with(&rest[rest.len() - keep..]) {
-            return keep;
-        }
-    }
-    0
-}
 
-/// Defensive: remove any complete end marker from paste content. Unreachable
-/// through foot's normal paste (it strips ESC from clipboard data, see
-/// `foot/selection.c:2272-2281`); protects against raw/no-strip paste sources.
-fn strip_paste_end(content: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(content.len());
-    let mut i = 0;
-    while i < content.len() {
-        if content[i] == PASTE_END[0]
-            && i + PASTE_END.len() <= content.len()
-            && &content[i..i + PASTE_END.len()] == PASTE_END
-        {
-            i += PASTE_END.len();
-        } else {
-            out.push(content[i]);
-            i += 1;
-        }
-    }
-    out
-}
 
 impl Session {
-    /// Consume bracketed-paste framing from a host-stdin chunk.
-    ///
-    /// Returns `None` when the chunk is untouched (keystroke fast path: no ESC
-    /// in the chunk, no paste in progress, no carry) — callers forward the
-    /// original slice with zero copying. Returns `Some(bytes)` for the bytes
-    /// that still belong on the normal key path (possibly empty: the whole
-    /// chunk was paste).
-    ///
-    /// Complete pastes are delivered to the active pane as a single unit:
-    /// wrapped in `\x1b[200~ … \x1b[201~` when the child requested DEC 2004,
-    /// plain bytes otherwise. Paste content is data: the keybinding engine,
-    /// prompts, and mouse handling never see it.
-    pub fn ingest_stdin(&mut self, chunk: &[u8]) -> Option<Vec<u8>> {
-        if !self.pasting && self.marker_carry.is_empty() && !chunk.contains(&0x1b) {
-            return None;
-        }
-        let mut buf = std::mem::take(&mut self.marker_carry);
-        buf.extend_from_slice(chunk);
-        let mut out = Vec::with_capacity(buf.len());
-        loop {
-            if self.pasting {
-                self.paste_buf.extend_from_slice(&buf); // keep ALL bytes: no per-read loss
-                match find_subslice_from(&self.paste_buf, self.paste_scan_from, PASTE_END) {
-                    Some(i) => {
-                        let content = strip_paste_end(&self.paste_buf[..i]);
-                        self.deliver_paste(&content);
-                        // Keep only bytes after the end marker for rescanning.
-                        buf = self.paste_buf.split_off(i + PASTE_END.len());
-                        self.pasting = false;
-                        self.paste_buf.clear();
-                        self.paste_scan_from = 0;
-                    }
-                    None => {
-                        // The end marker may be split across reads: rescan the
-                        // last 5 bytes (max marker prefix) on the next chunk.
-                        self.paste_scan_from =
-                            self.paste_buf.len().saturating_sub(PASTE_END.len() - 1);
-                        return Some(out);
-                    }
-                }
-            } else {
-                match find_subslice_from(&buf, 0, PASTE_START) {
-                    Some(i) => {
-                        out.extend_from_slice(&buf[..i]); // pre-paste bytes -> key path
-                        self.pasting = true;
-                        self.paste_scan_from = 0;
-                        buf.drain(..i + PASTE_START.len());
-                    }
-                    None => {
-                        let keep = partial_marker_suffix(&buf);
-                        let split = buf.len() - keep;
-                        out.extend_from_slice(&buf[..split]);
-                        buf.drain(..split);
-                        self.marker_carry = buf; // 2..=5 bytes, or empty
-                        return Some(out);
-                    }
-                }
-            }
-            if buf.is_empty() {
-                return Some(out);
-            }
-        }
-    }
-
     /// Deliver a paste to the active pane as one content unit (tmux
     /// `paste-buffer -p` semantics): framed when the child requested DEC 2004,
     /// plain bytes otherwise. Never dropped, never reordered, never truncated.
@@ -4074,7 +3973,7 @@ mod tests {
             Some(Vec::<u8>::new()),
             "paste bytes must not reach the key path"
         );
-        assert!(!session.pasting);
+        assert!(!session.paste.in_paste());
 
         let mut received = Vec::new();
         drain(&pty_r, &mut received, usize::MAX);
@@ -4129,11 +4028,11 @@ mod tests {
             "bytes before the marker are keystrokes, not paste"
         );
         assert!(
-            !session.pasting,
+            !session.paste.in_paste(),
             "incomplete start marker must not begin paste mode yet"
         );
         assert_eq!(
-            session.marker_carry,
+            session.paste.carry(),
             b"\x1b[2".to_vec(),
             "split marker bytes held in carry"
         );
@@ -4166,7 +4065,7 @@ mod tests {
         );
         assert_eq!(session.ingest_stdin(b"ld\x1b[20"), Some(Vec::<u8>::new()));
         assert_eq!(session.ingest_stdin(b"1~"), Some(Vec::<u8>::new()));
-        assert!(!session.pasting);
+        assert!(!session.paste.in_paste());
 
         let mut received = Vec::new();
         drain(&pty_r, &mut received, usize::MAX);
@@ -4223,7 +4122,7 @@ mod tests {
             Some(b"\x1b".to_vec()),
             "Esc keypress must not be held back"
         );
-        assert!(session.marker_carry.is_empty());
+        assert!(session.paste.carry().is_empty());
     }
 
     #[test]
@@ -4239,7 +4138,7 @@ mod tests {
 
         let r = session.ingest_stdin(b"hi\x1b[201~");
         assert_eq!(r, Some(b"hi\x1b[201~".to_vec()));
-        assert!(!session.pasting);
+        assert!(!session.paste.in_paste());
     }
 
     #[test]

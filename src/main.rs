@@ -15,6 +15,7 @@ pub mod keybindings;
 pub mod logger;
 pub mod mouse;
 pub mod osc_7501;
+pub mod paste;
 pub mod parser;
 pub mod pen;
 pub mod pty;
@@ -278,7 +279,7 @@ fn main() -> io::Result<()> {
             log::trace!("stdin read {} bytes: {:?}", n, &buf[..n]);
             let now = std::time::Instant::now();
             session.last_input_at = Some(now);
-            session.governor.on_stdin(n, session.pasting, now);
+            session.governor.on_stdin(n, session.paste.in_paste(), now);
 
             // Bracketed paste framing (DEC 2004) is consumed FIRST: while a paste
             // is in flight its bytes are data — the keybinding engine, prompts,
