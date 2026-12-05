@@ -1,5 +1,6 @@
 use crate::cell::TerminalCell;
 use crate::clipboard::make_osc_52_wayland;
+use crate::session::Pane;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CopyModeState {
@@ -123,6 +124,181 @@ pub fn extract_text_from_cells(cells: &[TerminalCell]) -> String {
 pub fn copy_selection_to_wayland(cells: &[TerminalCell]) -> String {
     let text = extract_text_from_cells(cells);
     make_osc_52_wayland(&text)
+}
+
+/// Outcome of routing one stdin chunk into a pane that is viewing
+/// scrollback (docs/65: the copy-mode keymap now lives with the feature;
+/// `main.rs` applies only Session-level effects).
+#[derive(Debug, PartialEq, Eq)]
+pub enum CopyInput {
+    /// Chunk contained nothing actionable.
+    Nothing,
+    /// Something scrolled/changed; repaint requested.
+    Render,
+    /// Scrollback was left (`exit_scrollback` already performed).
+    Exit,
+    /// Selection yanked (already copied internally): caller must place text
+    /// on the clipboard, and repaint.
+    CopyAndExit(String),
+}
+
+impl Pane {
+    /// Search-then-jump used by the prompt, `n`, and `N` (the arithmetic was
+    /// triplicated in the old inline handler).
+    fn seek_match(&mut self, query: &str, backward: bool) -> bool {
+        let head = self.buffer.head();
+        let cur_start = head.saturating_sub(self.viewport.height as usize + self.viewport.scroll_offset);
+        let found = if backward {
+            CopyModeState::find_match_backward(&self.buffer, query, cur_start)
+        } else {
+            CopyModeState::find_match_forward(&self.buffer, query, cur_start)
+        };
+        if let Some(line) = found {
+            let max_scroll = head.saturating_sub(self.viewport.height as usize);
+            let new_offset = head.saturating_sub(line + self.viewport.height as usize).min(max_scroll);
+            self.viewport.scroll_offset = new_offset;
+            if let Some(cm) = &mut self.copy_mode {
+                cm.scroll_offset = new_offset;
+            }
+            self.viewport.damage.mark_all(self.viewport.height as usize);
+            return true;
+        }
+        false
+    }
+
+    /// Route one stdin chunk while this pane is in scrollback / copy mode.
+    pub fn route_copy_input(&mut self, bytes: &[u8]) -> CopyInput {
+        // 1. Search prompt: printable bytes build the query; control
+        //    sequences are swallowed (never injected raw into the prompt).
+        //    Short borrows only: the query jump needs &mut self.
+        if self.copy_mode.as_ref().is_some_and(|cm| cm.search_input.is_some()) {
+            match bytes {
+                b"\r" | b"\n" => {
+                    let query = self
+                        .copy_mode
+                        .as_mut()
+                        .and_then(|cm| cm.search_input.take())
+                        .unwrap_or_default();
+                    if !query.is_empty() {
+                        self.seek_match(&query, true);
+                        if let Some(cm) = &mut self.copy_mode {
+                            cm.search_query = Some(query); // set even on no-match, as before
+                        }
+                    }
+                    return CopyInput::Render;
+                }
+                b"\x1b" => {
+                    if let Some(cm) = &mut self.copy_mode {
+                        cm.search_input = None;
+                    }
+                    return CopyInput::Render;
+                }
+                b"\x08" | b"\x7f" => {
+                    if let Some(cm) = &mut self.copy_mode {
+                        if let Some(ref mut input) = cm.search_input {
+                            input.pop();
+                        }
+                    }
+                    return CopyInput::Render;
+                }
+                _ => {
+                    if bytes.iter().any(|b| *b < 0x20 || *b == 0x7f) {
+                        return CopyInput::Render;
+                    }
+                    if let Ok(s) = std::str::from_utf8(bytes) {
+                        if let Some(cm) = &mut self.copy_mode {
+                            if let Some(ref mut input) = cm.search_input {
+                                input.push_str(s);
+                            }
+                        }
+                        return CopyInput::Render;
+                    }
+                    // Invalid UTF-8 fragment: fall through to navigation
+                    // exactly like the old inline handler.
+                }
+            }
+        }
+
+        // 2. Multi-byte navigation.
+        match bytes {
+            b"\x1b[A" => { self.scroll_up(1); return CopyInput::Render; }
+            b"\x1b[B" => { self.scroll_down(1); return CopyInput::Render; }
+            b"\x1b[5~" => { self.scroll_up((self.viewport.height as usize / 2).max(1)); return CopyInput::Render; }
+            b"\x1b[6~" => { self.scroll_down((self.viewport.height as usize / 2).max(1)); return CopyInput::Render; }
+            _ => {}
+        }
+
+        // 3. Single-key vim-ish navigation & selection.
+        let mut rendered = false;
+        for &byte in bytes {
+            match byte {
+                b'q' | 0x1b => {
+                    self.exit_scrollback();
+                    return CopyInput::Exit;
+                }
+                b'k' => { self.scroll_up(1); rendered = true; }
+                b'j' => { self.scroll_down(1); rendered = true; }
+                0x15 | b'u' => { self.scroll_up((self.viewport.height as usize / 2).max(1)); rendered = true; }
+                0x04 | b'd' => { self.scroll_down((self.viewport.height as usize / 2).max(1)); rendered = true; }
+                b'g' => { self.scroll_up(100000); rendered = true; }
+                b'G' => {
+                    self.exit_scrollback();
+                    return CopyInput::Exit;
+                }
+                b'v' | b' ' => {
+                    let mut start_sel = None;
+                    if let Some(cm) = &mut self.copy_mode {
+                        if cm.selection_anchor.is_none() {
+                            start_sel = Some((cm.cursor_col, cm.cursor_row));
+                        } else {
+                            cm.clear_selection();
+                        }
+                        rendered = true;
+                    }
+                    if let Some((col, row)) = start_sel {
+                        let abs_line = self.viewport_row_to_abs_line(row);
+                        if let Some(cm) = &mut self.copy_mode {
+                            cm.selection_anchor = Some((col, abs_line));
+                        }
+                    }
+                }
+                b'/' => {
+                    if let Some(cm) = &mut self.copy_mode {
+                        cm.search_input = Some(String::new());
+                        rendered = true;
+                    }
+                }
+                b'n' | b'N' => {
+                    let backward = byte == b'n';
+                    let query = self.copy_mode.as_ref().and_then(|cm| cm.search_query.clone());
+                    if let Some(q) = query {
+                        if self.seek_match(&q, backward) {
+                            rendered = true;
+                        }
+                    }
+                }
+                b'y' | b'\r' | b'\n' => {
+                    let cur_abs_line = self.viewport_row_to_abs_line(
+                        self.copy_mode.as_ref().map_or(0, |cm| cm.cursor_row),
+                    );
+                    let selection = self.copy_mode.as_ref().and_then(|cm| {
+                        cm.selection_anchor.map(|anchor| (anchor, (cm.cursor_col, cur_abs_line)))
+                    });
+                    let mut text = String::new();
+                    if let Some((anchor, target)) = selection {
+                        text = self.extract_selected_text(anchor, target);
+                    }
+                    self.exit_scrollback();
+                    if text.is_empty() {
+                        return CopyInput::Exit;
+                    }
+                    return CopyInput::CopyAndExit(text);
+                }
+                _ => {}
+            }
+        }
+        if rendered { CopyInput::Render } else { CopyInput::Nothing }
+    }
 }
 
 #[cfg(test)]

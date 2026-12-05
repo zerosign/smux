@@ -35,6 +35,7 @@ use calloop::{EventLoop, Interest, Mode, PostAction};
 
 use crate::bsp::{ResizeDirection, SplitAxis};
 use crate::choose_tree::TreeInput;
+use crate::copy_mode::CopyInput;
 use crate::compositor::Viewport;
 use crate::ipc::{create_ipc_listener, run_client_command};
 use crate::keybindings::{Action, InputEvent, KeyEngine};
@@ -389,183 +390,22 @@ fn main() -> io::Result<()> {
 
             if is_scrolled {
                 key_engine.reset();
-                let mut copied_text = None;
-                {
+                // Scrollback/copy-mode keymap is owned by copy_mode.rs
+                // (docs/65); only Session effects remain here.
+                let outcome = {
                     let active_tab = &mut session.tabs[session.active_tab_idx];
-                    if let Some(pane) = active_tab.panes.get_mut(&active_tab.active_pane_id) {
-                    // Check if search prompt is active in copy mode
-                    let is_searching = pane.copy_mode.as_ref().map_or(false, |cm| cm.search_input.is_some());
-                    if is_searching {
-                        if let Some(cm) = &mut pane.copy_mode {
-                            match bytes {
-                                b"\r" | b"\n" => {
-                                    let query = cm.search_input.take().unwrap_or_default();
-                                    if !query.is_empty() {
-                                        let head = pane.buffer.head();
-                                        let cur_start = head.saturating_sub(pane.viewport.height as usize + pane.viewport.scroll_offset);
-                                        if let Some(line) = crate::copy_mode::CopyModeState::find_match_backward(&pane.buffer, &query, cur_start) {
-                                            let max_scroll = head.saturating_sub(pane.viewport.height as usize);
-                                            let new_offset = head.saturating_sub(line + pane.viewport.height as usize).min(max_scroll);
-                                            pane.viewport.scroll_offset = new_offset;
-                                            cm.scroll_offset = new_offset;
-                                            pane.viewport.damage.mark_all(pane.viewport.height as usize);
-                                        }
-                                        cm.search_query = Some(query);
-                                    }
-                                    session.needs_render = true;
-                                    return Ok(PostAction::Continue);
-                                }
-                                b"\x1b" => {
-                                    cm.search_input = None;
-                                    session.needs_render = true;
-                                    return Ok(PostAction::Continue);
-                                }
-                                b"\x08" | b"\x7f" => {
-                                    if let Some(ref mut input) = cm.search_input {
-                                        input.pop();
-                                    }
-                                    session.needs_render = true;
-                                    return Ok(PostAction::Continue);
-                                }
-                                _ => {
-                                    // Same guard as the rename prompt: swallow control
-                                    // and escape sequences instead of injecting raw bytes.
-                                    if bytes.iter().any(|b| *b < 0x20 || *b == 0x7f) {
-                                        session.needs_render = true;
-                                        return Ok(PostAction::Continue);
-                                    }
-                                    if let Ok(s) = std::str::from_utf8(bytes) {
-                                        if let Some(ref mut input) = cm.search_input {
-                                            input.push_str(s);
-                                        }
-                                        session.needs_render = true;
-                                        return Ok(PostAction::Continue);
-                                    }
-                                }
-                            }
-                        }
+                    match active_tab.panes.get_mut(&active_tab.active_pane_id) {
+                        Some(pane) => pane.route_copy_input(bytes),
+                        None => CopyInput::Nothing,
                     }
-
-                    // Multi-byte navigation in copy mode
-                    match bytes {
-                        b"\x1b[A" => { pane.scroll_up(1); session.needs_render = true; return Ok(PostAction::Continue); }
-                        b"\x1b[B" => { pane.scroll_down(1); session.needs_render = true; return Ok(PostAction::Continue); }
-                        b"\x1b[5~" => { pane.scroll_up((pane.viewport.height as usize / 2).max(1)); session.needs_render = true; return Ok(PostAction::Continue); }
-                        b"\x1b[6~" => { pane.scroll_down((pane.viewport.height as usize / 2).max(1)); session.needs_render = true; return Ok(PostAction::Continue); }
-                        _ => {}
+                };
+                match outcome {
+                    CopyInput::Render | CopyInput::Exit => session.needs_render = true,
+                    CopyInput::CopyAndExit(text) => {
+                        session.needs_render = true;
+                        session.copy_text_to_clipboard(&text);
                     }
-
-                    // Single key navigation in copy mode
-                    for &byte in bytes {
-                        match byte {
-                            b'q' | 0x1b => {
-                                pane.exit_scrollback();
-                                session.needs_render = true;
-                                return Ok(PostAction::Continue);
-                            }
-                            b'k' => {
-                                pane.scroll_up(1);
-                                session.needs_render = true;
-                            }
-                            b'j' => {
-                                pane.scroll_down(1);
-                                session.needs_render = true;
-                            }
-                            0x15 | b'u' => { // Ctrl+U or u
-                                pane.scroll_up((pane.viewport.height as usize / 2).max(1));
-                                session.needs_render = true;
-                            }
-                            0x04 | b'd' => { // Ctrl+D or d
-                                pane.scroll_down((pane.viewport.height as usize / 2).max(1));
-                                session.needs_render = true;
-                            }
-                            b'g' => {
-                                pane.scroll_up(100000);
-                                session.needs_render = true;
-                            }
-                            b'G' => {
-                                pane.exit_scrollback();
-                                session.needs_render = true;
-                                return Ok(PostAction::Continue);
-                            }
-                            b'v' | b' ' => {
-                                let mut start_sel = None;
-                                if let Some(cm) = &mut pane.copy_mode {
-                                    if cm.selection_anchor.is_none() {
-                                        start_sel = Some((cm.cursor_col, cm.cursor_row));
-                                    } else {
-                                        cm.clear_selection();
-                                    }
-                                    session.needs_render = true;
-                                }
-                                if let Some((col, row)) = start_sel {
-                                    let abs_line = pane.viewport_row_to_abs_line(row);
-                                    if let Some(cm) = &mut pane.copy_mode {
-                                        cm.selection_anchor = Some((col, abs_line));
-                                    }
-                                }
-                            }
-                            b'/' => {
-                                if let Some(cm) = &mut pane.copy_mode {
-                                    cm.search_input = Some(String::new());
-                                    session.needs_render = true;
-                                }
-                            }
-                            b'n' => {
-                                if let Some(cm) = &mut pane.copy_mode {
-                                    if let Some(query) = cm.search_query.clone() {
-                                        let head = pane.buffer.head();
-                                        let cur_start = head.saturating_sub(pane.viewport.height as usize + pane.viewport.scroll_offset);
-                                        if let Some(line) = crate::copy_mode::CopyModeState::find_match_backward(&pane.buffer, &query, cur_start) {
-                                            let max_scroll = head.saturating_sub(pane.viewport.height as usize);
-                                            let new_offset = head.saturating_sub(line + pane.viewport.height as usize).min(max_scroll);
-                                            pane.viewport.scroll_offset = new_offset;
-                                            cm.scroll_offset = new_offset;
-                                            pane.viewport.damage.mark_all(pane.viewport.height as usize);
-                                            session.needs_render = true;
-                                        }
-                                    }
-                                }
-                            }
-                            b'N' => {
-                                if let Some(cm) = &mut pane.copy_mode {
-                                    if let Some(query) = cm.search_query.clone() {
-                                        let head = pane.buffer.head();
-                                        let cur_start = head.saturating_sub(pane.viewport.height as usize + pane.viewport.scroll_offset);
-                                        if let Some(line) = crate::copy_mode::CopyModeState::find_match_forward(&pane.buffer, &query, cur_start) {
-                                            let max_scroll = head.saturating_sub(pane.viewport.height as usize);
-                                            let new_offset = head.saturating_sub(line + pane.viewport.height as usize).min(max_scroll);
-                                            pane.viewport.scroll_offset = new_offset;
-                                            cm.scroll_offset = new_offset;
-                                            pane.viewport.damage.mark_all(pane.viewport.height as usize);
-                                            session.needs_render = true;
-                                        }
-                                    }
-                                }
-                            }
-                            b'y' | b'\r' | b'\n' => {
-                                let cur_abs_line = pane.viewport_row_to_abs_line(
-                                    pane.copy_mode.as_ref().map_or(0, |cm| cm.cursor_row)
-                                );
-                                let selection = pane.copy_mode.as_ref().and_then(|cm| {
-                                    cm.selection_anchor.map(|anchor| (anchor, (cm.cursor_col, cur_abs_line)))
-                                });
-                                if let Some((anchor, target)) = selection {
-                                    let text = pane.extract_selected_text(anchor, target);
-                                    if !text.is_empty() {
-                                        copied_text = Some(text);
-                                    }
-                                }
-                                pane.exit_scrollback();
-                                session.needs_render = true;
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                }
-                if let Some(text) = copied_text {
-                    session.copy_text_to_clipboard(&text);
+                    CopyInput::Nothing => {}
                 }
                 return Ok(PostAction::Continue);
             }
