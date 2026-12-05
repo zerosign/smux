@@ -15,6 +15,7 @@ use crate::compositor::{Compositor, RowCursor, Viewport, Widget};
 use crate::copy_mode::CopyModeState;
 use crate::cursor::{CursorShape, CursorStyle, PhysicalCursor};
 use crate::mouse::{MouseButton, MouseEvent, MouseEventKind, virtualize_mouse_for_pane};
+use crate::attention;
 use crate::osc_7501::{Attention, PaneRecordStore};
 use crate::pen::Pen;
 use crate::render_policy::RenderGovernor;
@@ -1784,69 +1785,6 @@ impl Session {
         }
     }
 
-    /// Pane attribution for host-side attention events: "tab N · <title|proc>".
-    /// Titles come from the pane's own OSC 0/2 (HostBridge), falling back to
-    /// the child process name, mirroring the choose-tree naming source.
-    fn attention_label(tab_id: u32, pane: &Pane) -> String {
-        let raw = pane.grid.host().title();
-        let base = if raw.is_empty() {
-            get_pane_process_name(&pane.pty_master).unwrap_or_else(|| "pane".to_string())
-        } else {
-            raw.to_string()
-        };
-        format!("tab {} · {}", tab_id, base)
-    }
-
-    /// OSC 777 emission with control/terminator sanitization so application
-    /// text can never break out of the notification sequence on the host.
-    fn attention_seq(label: &str, title: &str, msg: &str) -> String {
-        let final_title = if title.is_empty() {
-            label.to_string()
-        } else {
-            format!("{} — {}", label, title)
-        };
-        let safe_title: String = final_title
-            .chars()
-            .filter(|c| !c.is_control() && *c != ';')
-            .collect();
-        let safe_msg: String = msg.chars().filter(|c| !c.is_control()).collect();
-        format!("\x1b]777;notify;{};{}\x07", safe_title, safe_msg)
-    }
-
-    /// Per-tab attention (docs/62 §2.2): derived every frame over each tab's
-    /// UNWATCHED panes. Returns the source (not a glyph) so tab-bar badges and
-    /// IPC `attention` fields share one truth. Never stored; clears the frame
-    /// the signal is acknowledged.
-    fn tab_attention(&self) -> Vec<Option<Attention>> {
-        self.tabs
-            .iter()
-            .enumerate()
-            .map(|(tab_idx, tab)| {
-                tab.panes
-                    .iter()
-                    .filter(|(pane_id, _)| {
-                        !(tab_idx == self.active_tab_idx && **pane_id == tab.active_pane_id)
-                    })
-                    .filter_map(|(_, pane)| Self::pane_attention(pane))
-                    .max()
-            })
-            .collect()
-    }
-
-    /// Highest attention source for one pane: a latched bell outranks program
-    /// state (Bell is the top `Attention` variant, so `max()` suffices).
-    fn pane_attention(pane: &Pane) -> Option<Attention> {
-        pane.grid
-            .host()
-            .bell_latched()
-            .then_some(Attention::Bell)
-            .max(
-                pane.program_status
-                    .most_urgent_state()
-                    .and_then(Attention::from_state),
-            )
-    }
-
     pub fn render_frame(&mut self) -> io::Result<()> {
         if !self.needs_render {
             return Ok(());
@@ -1864,7 +1802,7 @@ impl Session {
 
         // Attention diff vs last frame: any change dirties the bar. The tab bar
         // is one consumer (glyph); IPC reads the same tab_attention() directly.
-        let attention = self.tab_attention();
+        let attention = attention::tab_attention(&self.tabs, self.active_tab_idx);
         if attention != self.prev_attention {
             self.prev_attention = attention.clone();
             self.tab_bar_dirty = true;
@@ -2232,7 +2170,7 @@ impl Session {
         let active_label = self.tabs[self.active_tab_idx]
             .panes
             .get(&active_visible.1)
-            .map(|pane| Session::attention_label(self.tabs[self.active_tab_idx].id, pane));
+            .map(|pane| attention::attention_label(self.tabs[self.active_tab_idx].id, pane));
 
         // Host-mirror diff for out-of-grid pane metadata (docs/63 pattern):
         // emit only on change, clear when the newly active pane never set it.
@@ -2268,7 +2206,7 @@ impl Session {
             match event {
                 HostEvent::Notification { title, msg } => {
                     if let Some(label) = active_label.as_deref() {
-                        let seq = Session::attention_seq(label, &title, &msg);
+                        let seq = attention::attention_seq(label, &title, &msg);
                         self.frame_buffer.write_str(&seq);
                     }
                 }
@@ -2285,51 +2223,13 @@ impl Session {
             }
         }
 
-        for (tab_idx, tab) in self.tabs.iter_mut().enumerate() {
-            let tab_id = tab.id;
-            for (pane_id, pane) in tab.panes.iter_mut() {
-                if (tab_idx, *pane_id) == active_visible {
-                    if pane.grid.host().bell_latched() {
-                        if was_same_active {
-                            self.frame_buffer.write_str("\x07");
-                        }
-                        pane.grid.host_mut().take_bell_latch();
-                    }
-                    continue;
-                }
-                // Hidden pane: attributed notifications out, stale presentation
-                // dropped, bell latches kept for the tab badge (docs/62 §2.2).
-                let label = Session::attention_label(tab_id, pane);
-                for event in pane.grid.host_mut().drain_events() {
-                    if let HostEvent::Notification { title, msg } = event {
-                        let seq = Session::attention_seq(&label, &title, &msg);
-                        self.frame_buffer.write_str(&seq);
-                    }
-                }
-            }
-        }
-        // Stashed panes (docs/54 background pool): no tab badge surface exists,
-        // so notifications emit attributed and presentation/bell state is
-        // consumed silently instead of queueing forever.
-        for (&s_id, stashed) in self.stashed_panes.iter_mut() {
-            let base = {
-                let raw = stashed.pane.grid.host().title();
-                if raw.is_empty() {
-                    get_pane_process_name(&stashed.pane.pty_master)
-                        .unwrap_or_else(|| "pane".to_string())
-                } else {
-                    raw.to_string()
-                }
-            };
-            let label = format!("stashed #{} · {}", s_id, base);
-            for event in stashed.pane.grid.host_mut().drain_events() {
-                if let HostEvent::Notification { title, msg } = event {
-                    let seq = Session::attention_seq(&label, &title, &msg);
-                    self.frame_buffer.write_str(&seq);
-                }
-            }
-            stashed.pane.grid.host_mut().take_bell_latch();
-        }
+        attention::drain(
+            &mut self.tabs,
+            &mut self.stashed_panes,
+            active_visible,
+            was_same_active,
+            &mut self.frame_buffer,
+        );
         self.prev_active_key = Some(active_visible);
 
         let _ = self.host_stdout.flush(&self.frame_buffer)?;
@@ -2348,7 +2248,7 @@ impl Session {
 
         match parts[0] {
             "list-tabs" => {
-                let attention = self.tab_attention();
+                let attention = attention::tab_attention(&self.tabs, self.active_tab_idx);
                 let mut list = Vec::new();
                 for (idx, tab) in self.tabs.iter().enumerate() {
                     let att = attention
@@ -2434,7 +2334,7 @@ impl Session {
                             .unwrap_or_else(|| "shell".to_string());
                         // Raw per-pane attention (no watched-filter): external
                         // panels want every signal, not just the tab-bar subset.
-                        let att = Self::pane_attention(pane)
+                        let att = attention::pane_attention(pane)
                             .map(|a| format!(r#""{}""#, a.as_str()))
                             .unwrap_or_else(|| "null".to_string());
                         panes_json.push(format!(

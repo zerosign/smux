@@ -1,5 +1,6 @@
 #![feature(portable_simd)]
 
+pub mod attention;
 pub mod bsp;
 pub mod cell;
 pub mod choose_tree;
