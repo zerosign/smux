@@ -50,7 +50,56 @@ impl TerminalCell {
             bg_color,
         }
     }
+
+    /// The right-half continuation of a wide pair. ONE definition of the
+    /// wide-pair invariant: the VTE grid and every UI row writer (tab bar,
+    /// popups) must produce the same spacer or the compositor's column model
+    /// drifts from the host terminal's and stale cells survive redraws.
+    #[inline(always)]
+    #[must_use]
+    pub fn spacer_for(primary: &Self) -> Self {
+        let mut spacer = Self::new(' ', primary.fg_color, primary.bg_color);
+        spacer.attr = primary.attr;
+        spacer.width = 0;
+        spacer.flags = FLAG_WIDE_SPACER;
+        spacer
+    }
 }
+
+/// Display width of one char in CELLS (`0` combining, `2` wide/fullwidth).
+/// The single width oracle: the VTE parser, the row writers, and the layout
+/// measurement all call it, so "how many columns is this string?" has one
+/// answer instead of a byte-length approximation.
+#[inline(always)]
+#[must_use]
+pub fn char_cells(c: char) -> usize {
+    let cp = c as u32;
+    // Fast-path 1: Standard printable 7-bit ASCII
+    if (0x20..=0x7E).contains(&cp) {
+        return 1;
+    }
+    // Fast-path 2: Box Drawing & Block Elements (0x2500..=0x259F)
+    if (0x2500..=0x259F).contains(&cp) {
+        return 1;
+    }
+    // Fast-path 3: Common CJK Unified Ideographs + Hangul syllables
+    if (0x4E00..=0x9FFF).contains(&cp) || (0xAC00..=0xD7A3).contains(&cp) {
+        return 2;
+    }
+    // Fallback to unicode_width for full East Asian Width tables,
+    // combining marks, emojis.
+    unicode_width::UnicodeWidthChar::width(c).unwrap_or(1)
+}
+
+/// Display width of a whole string in CELLS. Never `str::len()` (bytes) —
+/// that under- or over-reserves for every non-ASCII label and is how a
+/// "one column off" artifact is born.
+#[inline]
+#[must_use]
+pub fn text_cells(text: &str) -> usize {
+    text.chars().map(char_cells).sum()
+}
+
 
 /// Leftmost cell of the wide pair covering `col` (or `col` when standalone).
 #[inline(always)]

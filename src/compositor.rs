@@ -259,17 +259,27 @@ impl<'a> RowCursor<'a> {
     #[inline]
     pub fn write_str(&mut self, text: &str, fg: u32, bg: u32, bold: bool) {
         for ch in text.chars() {
-            if self.col >= self.end_col {
+            // Display cells, not chars: a wide glyph claims its spacer column
+            // here, exactly like the VTE grid does, so the compositor's column
+            // model and the host terminal's agree. A width-0 (combining) char
+            // is kept at one cell — labels are not grapheme-cluster renderers.
+            let cells = crate::cell::char_cells(ch).max(1);
+            if self.col + cells > self.end_col {
                 break;
             }
             let mut cell = TerminalCell::new(ch, fg, bg);
             if bold {
                 cell.attr = crate::pen::attr::BOLD;
             }
+            cell.width = cells as u8;
             self.row[self.col] = cell;
-            self.col += 1;
+            if cells == 2 {
+                self.row[self.col + 1] = TerminalCell::spacer_for(&cell);
+            }
+            self.col += cells;
         }
     }
+
 
     #[inline]
     pub fn fill(&mut self, bg: u32) {

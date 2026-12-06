@@ -1,7 +1,7 @@
 use crate::bsp::{GridSize, Rect};
 use crate::cell::TerminalCell;
 use crate::compositor::{Compositor, RowCursor, Widget};
-use crate::geom::{CellSize, ColSpan};
+use crate::geom::{CellSize, ColSpan, Insets};
 use crate::theme::Theme;
 use std::os::fd::OwnedFd;
 
@@ -45,11 +45,11 @@ impl EntryLine<'_> {
     /// narrow-presentation rule RowCursor itself assumes).
     #[inline]
     pub fn measure(&self) -> usize {
-        self.prefix.chars().count()
-            + self.title.chars().count()
-            + self.sep.chars().count()
-            + self.detail.chars().count()
-            + self.badge.chars().count()
+        crate::cell::text_cells(self.prefix)
+            + crate::cell::text_cells(self.title)
+            + crate::cell::text_cells(self.sep)
+            + crate::cell::text_cells(self.detail)
+            + crate::cell::text_cells(self.badge)
     }
 }
 
@@ -322,21 +322,22 @@ impl Widget for ChooseTreeState {
 
         let title_prefix = " Windows, Panes & Stash ";
         let shortcuts = "[j/k: Move | Enter: Select/Restore | Esc: Exit]";
-        let header_len = title_prefix.chars().count() + shortcuts.chars().count();
+        let header_len = crate::cell::text_cells(title_prefix) + crate::cell::text_cells(shortcuts);
         let content_h = self.layout_box(screen, header_len);
 
         // Flat panel pass (docs/65 UI decision: "flat + gap, keep resize"):
         // one background fill for the whole bounds, zero box glyphs anywhere.
+        // The inner padding is a box-model inset, not `x + 1 .. right - 1`.
         let panel_bg = theme.overlay_inner_bg;
-        let box_x = self.bounds.x as usize;
-        let box_y = self.bounds.y as usize;
-        let box_w = self.bounds.width as usize;
-        let box_h = self.bounds.height as usize;
-        let inner_end = (box_x + box_w).min(screen.width);
+        let panel = self
+            .bounds
+            .clip(Rect::new(0, 0, screen.width as u16, screen.height as u16));
+        let pad = Insets::symmetric(0, 1);
+        let inner = panel.inset(pad);
 
-        for r in box_y..(box_y + box_h).min(screen.height) {
+        for r in panel.y as usize..panel.bottom() as usize {
             let row = compositor.front_row_mut(r);
-            RowCursor::new(row, ColSpan::new(box_x, inner_end)).fill(panel_bg);
+            RowCursor::new(row, panel.content_span()).fill(panel_bg);
             compositor.damage.mark_row(r);
         }
 
@@ -350,16 +351,16 @@ impl Widget for ChooseTreeState {
             (false, false) => "",
         };
         {
-            let top = compositor.front_row_mut(box_y);
-            let head_end = inner_end.saturating_sub(1).max(box_x + 1);
-            let mut cursor = RowCursor::new(top, ColSpan::new(box_x + 1, head_end));
+            let top = compositor.front_row_mut(panel.y as usize);
+            let mut cursor = RowCursor::new(top, inner.content_span());
             cursor.write_str(title_prefix, theme.overlay_title, panel_bg, true);
             cursor.write_str(shortcuts, theme.overlay_shortcuts, panel_bg, false);
             if !hint.is_empty() {
-                let hx = head_end
-                    .saturating_sub(hint.chars().count() + 1)
-                    .max(box_x + 1);
-                RowCursor::new(top, ColSpan::new(hx, head_end))
+                let hint_start = inner
+                    .right()
+                    .saturating_sub(crate::cell::text_cells(hint) as u16 + 1)
+                    .max(inner.x);
+                RowCursor::new(top, ColSpan::new(hint_start as usize, inner.right() as usize))
                     .write_str(hint, theme.overlay_border, panel_bg, true);
             }
         }
@@ -367,7 +368,7 @@ impl Widget for ChooseTreeState {
         // Entry rows (row indexing box_y + 1 + r is unchanged: the header
         // occupies the old border row, so mouse click mapping stays valid).
         for r in 0..content_h {
-            let row_idx = box_y + 1 + r;
+            let row_idx = panel.y as usize + 1 + r;
             if row_idx >= screen.height {
                 break;
             }
@@ -375,7 +376,7 @@ impl Widget for ChooseTreeState {
             let row_cells = compositor.front_row_mut(row_idx);
             Self::draw_entry_row(
                 row_cells,
-                ColSpan::new(box_x + 1, inner_end.saturating_sub(1).max(box_x + 1)),
+                inner.content_span(),
                 self.entries.get(entry_idx),
                 entry_idx == self.selected_idx,
                 theme,

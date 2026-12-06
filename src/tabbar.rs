@@ -1,6 +1,6 @@
-use crate::bsp::Rect;
-use crate::cell::TerminalCell;
-use crate::geom::{ColSpan, RowFlow};
+use crate::bsp::{GridSize, Rect};
+use crate::cell::{TerminalCell, text_cells};
+use crate::geom::{ColSpan, Edge, RowFlow, ScreenLayout};
 use crate::osc_7501::Attention;
 use crate::compositor::{Compositor, RowCursor, Widget};
 use crate::theme::Theme;
@@ -9,6 +9,25 @@ use crate::theme::Theme;
 pub enum TabBarPosition {
     Top,
     Bottom,
+}
+
+impl TabBarPosition {
+    #[inline(always)]
+    pub const fn edge(self) -> Edge {
+        match self {
+            TabBarPosition::Top => Edge::Top,
+            TabBarPosition::Bottom => Edge::Bottom,
+        }
+    }
+
+    /// The screen split into this bar's chrome row and the pane content
+    /// area. The bar's own view and every pane layout derive from the same
+    /// `ScreenLayout`, so "which row is the bar's" has exactly one answer.
+    #[inline]
+    pub fn layout(self, screen: GridSize) -> ScreenLayout {
+        let screen = Rect::new(0, 0, screen.width as u16, screen.height as u16);
+        ScreenLayout::with_chrome(screen, self.edge(), 1)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,7 +121,8 @@ impl TabBar {
             let cols = screen_cols as usize;
             let front_bar = compositor.front_row_mut(tab_row);
             if let Some(prompt) = search_prompt {
-                RowCursor::new(front_bar, ColSpan::across(cols)).write_str(prompt, 0xFFFF00FF, 0x00000000, false);
+                RowCursor::new(front_bar, ColSpan::across(cols))
+                    .write_str(prompt, 0xFFFF00FF, 0x00000000, false);
             }
             if let Some(input) = rename_prompt {
                 let prompt = format!("(rename-tab) {}_", input);
@@ -115,10 +135,10 @@ impl TabBar {
 
     #[inline(always)]
     pub fn row(&self, screen_rows: u16) -> u16 {
-        match self.position {
-            TabBarPosition::Top => 0,
-            TabBarPosition::Bottom => screen_rows.saturating_sub(1),
-        }
+        self.position
+            .layout(GridSize::new(1, screen_rows as usize))
+            .chrome
+            .y
     }
 
     fn format_tab_label(id: u32, title: &str) -> String {
@@ -137,8 +157,7 @@ impl TabBar {
         active_idx: usize,
         screen_cols: u16,
     ) {
-        const ACTIVE_PREFIX_COLS: usize = 2; // "● "
-        const BADGE_COLS: usize = 2; // " ⚠"
+        const ACTIVE_PREFIX: &str = "● "; // width measured, never assumed
         const TAB_GAP_COLS: u16 = 2;
         const FALLBACK_START_COL: u16 = 2;
 
@@ -159,13 +178,18 @@ impl TabBar {
             .enumerate()
             .map(|(idx, label)| {
                 let extra = if idx == active_idx {
-                    ACTIVE_PREFIX_COLS
+                    text_cells(ACTIVE_PREFIX)
                 } else {
                     0
                 };
-                let badge = if tabs[idx].2.is_some() { BADGE_COLS } else { 0 };
-                (label.len() + extra + badge) as u16
+                // " " + the actual glyph width (⚠ and ⏳ are not the same).
+                let badge = tabs[idx]
+                    .2
+                    .map(|g| 1 + crate::cell::char_cells(g))
+                    .unwrap_or(0);
+                text_cells(label) + extra + badge
             })
+            .map(|w| w as u16)
             .collect();
 
         // Shared row algebra (docs/65 Rule 6): total/center/place with
@@ -225,9 +249,10 @@ impl Widget for TabBar {
 
     fn draw(&mut self, compositor: &mut Compositor, theme: &Theme) {
         let screen = compositor.size();
-        let tab_row = self.row(screen.height as u16) as usize;
-        self.bounds = Rect::new(0, tab_row as u16, screen.width as u16, 1);
-        if tab_row >= screen.height {
+        let layout = self.position.layout(screen);
+        self.bounds = layout.chrome;
+        let tab_row = layout.chrome.y as usize;
+        if tab_row >= screen.height || layout.chrome.width == 0 {
             return;
         }
 

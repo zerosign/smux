@@ -29,35 +29,16 @@ pub fn vs16_promotes(base: &TerminalCell) -> bool {
         && (base.codepoint > 32 || (base.flags & FLAG_GRAPHEME) != 0)
 }
 
-/// Builds the right-half continuation cell of a 2-column wide pair, inheriting
-/// the primary's colors and attributes so the host renders a seamless glyph.
+/// Builds the right-half continuation cell of a 2-column wide pair (see
+/// `TerminalCell::spacer_for` — the shared invariant lives in `cell.rs`).
 #[inline(always)]
 pub(super) fn wide_spacer_for(primary: &TerminalCell) -> TerminalCell {
-    let mut spacer = TerminalCell::new(' ', primary.fg_color, primary.bg_color);
-    spacer.attr = primary.attr;
-    spacer.width = 0;
-    spacer.flags = FLAG_WIDE_SPACER;
-    spacer
+    TerminalCell::spacer_for(primary)
 }
 
-#[inline(always)]
-pub fn fast_char_width(c: char) -> usize {
-    let cp = c as u32;
-    // Fast-path 1: Standard printable 7-bit ASCII
-    if cp >= 0x20 && cp <= 0x7E {
-        return 1;
-    }
-    // Fast-path 2: Box Drawing & Block Elements (0x2500..=0x259F)
-    if cp >= 0x2500 && cp <= 0x259F {
-        return 1;
-    }
-    // Fast-path 3: Common CJK Unified Ideographs (0x4E00..=0x9FFF) & Hangul Syllables (0xAC00..=0xD7A3)
-    if (cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0xAC00 && cp <= 0xD7A3) {
-        return 2;
-    }
-    // Fallback to unicode_width for full East Asian Width tables, combining marks, emojis
-    unicode_width::UnicodeWidthChar::width(c).unwrap_or(1)
-}
+/// VTE-facing name for the one width oracle in `cell.rs`.
+pub use crate::cell::char_cells as fast_char_width;
+
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Charset {

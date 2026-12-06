@@ -6,7 +6,7 @@ use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
 use calloop::generic::Generic;
 use calloop::{Interest, LoopHandle, Mode, PostAction, RegistrationToken};
 
-use crate::bsp::{BspArena, CellPx, Pos, Rect, ResizeDirection, SplitAxis};
+use crate::bsp::{BspArena, CellPx, GridSize, Pos, Rect, ResizeDirection, SplitAxis};
 use crate::cell::TerminalCell;
 use crate::choose_tree::{
     ChooseTreeEntry, ChooseTreeState, ChooseTreeTarget, get_pane_process_name,
@@ -14,6 +14,7 @@ use crate::choose_tree::{
 use crate::compositor::{Compositor, Viewport, Widget};
 use crate::copy_mode::CopyModeState;
 use crate::cursor::{CursorShape, CursorStyle, PhysicalCursor};
+use crate::geom::ScreenLayout;
 use crate::mouse::{MouseButton, MouseEvent, MouseEventKind, virtualize_mouse_for_pane};
 use crate::attention;
 use crate::osc_7501::{Attention, PaneRecordStore};
@@ -306,6 +307,8 @@ pub struct Session {
     pub screen_cols: u16,
     pub screen_rows: u16,
     pub next_pane_id: u32,
+    /// Monotonic tab id allocator (id 1 is the initial tab).
+    pub next_tab_id: u32,
     pub needs_render: bool,
     pub compositor: Compositor,
     pub physical_cursor: PhysicalCursor,
@@ -406,6 +409,7 @@ impl Session {
             screen_cols: cols,
             screen_rows: rows,
             next_pane_id: 1,
+            next_tab_id: 2,
             needs_render: true,
             compositor,
             physical_cursor: PhysicalCursor::UNKNOWN,
@@ -459,38 +463,43 @@ impl Session {
         Rect::new(0, 0, self.screen_cols, self.screen_rows)
     }
 
+    /// The single screen/chrome/content split (docs/65 Rule 6). Every pane
+    /// rect, PTY size, and render clip derives from `content`; the bar's own
+    /// row derives from `chrome`. Call sites must not re-derive `rows - 1`.
+    #[inline]
+    pub fn layout(&self) -> ScreenLayout {
+        self.tab_bar.position.layout(GridSize::new(
+            self.screen_cols as usize,
+            self.screen_rows as usize,
+        ))
+    }
+
+    /// Rows/columns pane content may occupy.
     #[inline(always)]
     pub fn workspace_rect(&self) -> Rect {
-        let base_y = if self.tab_bar.position == TabBarPosition::Top {
-            1
-        } else {
-            0
-        };
-        Rect::new(
-            0,
-            base_y,
-            self.screen_cols,
-            self.screen_rows.saturating_sub(1),
-        )
+        self.layout().content
+    }
+
+    /// The row(s) owned by the tab bar chrome.
+    #[inline(always)]
+    pub fn tab_bar_rect(&self) -> Rect {
+        self.layout().chrome
     }
 
     pub fn create_new_tab(&mut self, title: Option<&str>) -> io::Result<u32> {
         let tab_idx = self.tabs.len();
-        let new_tab_id = (tab_idx + 1) as u32;
+        // Monotonic, NOT `len + 1`: closing a tab must never recycle an id
+        // that another tab (or a stale IPC target) still refers to.
+        let new_tab_id = self.next_tab_id;
+        self.next_tab_id += 1;
         let default_title = format!("#{}", new_tab_id);
         let tab_title = title.unwrap_or(&default_title).to_string();
         let mut tab = Tab::new(new_tab_id, tab_title);
 
-        let cols = self.screen_cols;
-        let rows = self.screen_rows.saturating_sub(1); // 1 line for tabbar
-        let base_y = if self.tab_bar.position == TabBarPosition::Top {
-            1
-        } else {
-            0
-        };
+        let workspace = self.workspace_rect();
 
         if !self.sock_path.is_empty() {
-            let pty_pair = crate::pty::open_nonblocking_pty(cols, rows)?;
+            let pty_pair = crate::pty::open_nonblocking_pty(workspace.width, workspace.height)?;
             let pane_id = self.next_pane_id;
             self.next_pane_id += 1;
 
@@ -502,8 +511,9 @@ impl Session {
                 new_tab_id,
                 cwd.as_deref(),
             )?;
-            let viewport = Viewport::new(0, base_y, cols, rows);
-            let rect = Rect::new(0, base_y, cols, rows);
+            let viewport =
+                Viewport::new(workspace.x, workspace.y, workspace.width, workspace.height);
+            let rect = workspace;
             let mut pane = Pane::new(pane_id, child_pid, pty_pair.master, viewport, 2000)?;
             pane.set_cell_px(self.cell_px);
             self.register_pane_sources(&mut pane)?;
@@ -701,13 +711,7 @@ impl Session {
         let _ = self.host_stdout.write_all(b"\x1b[2J\x1b[H");
         self.physical_cursor = PhysicalCursor::UNKNOWN;
 
-        let available_h = new_rows.saturating_sub(1); // 1 row reserved for Tab Bar
-        let base_y = if self.tab_bar.position == TabBarPosition::Top {
-            1
-        } else {
-            0
-        };
-        let new_bounds = Rect::new(0, base_y, new_cols, available_h);
+        let new_bounds = self.workspace_rect();
 
         for tab in &mut self.tabs {
             tab.bsp_arena.compute_layout(new_bounds);
@@ -731,7 +735,8 @@ impl Session {
         if let Some(pane) = active_tab.panes.get(&active_tab.active_pane_id) {
             (pane.viewport.width, pane.viewport.height)
         } else {
-            (self.screen_cols, self.screen_rows.saturating_sub(1))
+            let workspace = self.workspace_rect();
+            (workspace.width, workspace.height)
         }
     }
 
@@ -937,13 +942,7 @@ impl Session {
     }
 
     pub fn toggle_zoom_active_pane(&mut self) {
-        let base_y = if self.tab_bar.position == TabBarPosition::Top {
-            1
-        } else {
-            0
-        };
-        let available_h = self.screen_rows.saturating_sub(1);
-        let active_cols = self.screen_cols;
+        let workspace = self.workspace_rect();
         let active_tab = &mut self.tabs[self.active_tab_idx];
         if active_tab.panes.len() <= 1 {
             return;
@@ -953,11 +952,11 @@ impl Session {
             // Unzoom: restore BSP layout
             active_tab.apply_layout_and_notify_children();
         } else {
-            // Zoom active pane
+            // Zoom active pane into the whole content area
             let active_id = active_tab.active_pane_id;
             active_tab.zoomed_pane = Some(active_id);
             if let Some(pane) = active_tab.panes.get_mut(&active_id) {
-                pane.apply_rect(Rect::new(0, base_y, active_cols, available_h));
+                pane.apply_rect(workspace);
             }
         }
         self.note_tree_resized_tab(self.active_tab_idx);
@@ -1254,30 +1253,26 @@ impl Session {
         let preferred_axis = stashed.origin_axis;
         let mut pane = stashed.pane;
 
-        let (screen_w, screen_h) = (self.screen_cols, self.screen_rows.saturating_sub(1));
+        let workspace = self.workspace_rect();
 
         if self.tabs.is_empty() {
             let new_tab_id = self.create_new_tab(None).map_err(|e| e.to_string())?;
             let tab = self.tabs.iter_mut().find(|t| t.id == new_tab_id).unwrap();
-            let base_y = 1;
-            pane.apply_rect(Rect::new(0, base_y, screen_w, screen_h));
-            tab.bsp_arena = BspArena::new(pane_id, Rect::new(0, base_y, screen_w, screen_h));
+            pane.apply_rect(workspace);
+            tab.bsp_arena = BspArena::new(pane_id, workspace);
             tab.active_pane_id = pane_id;
             tab.panes.insert(pane_id, pane);
             self.invalidate_all_panes();
-            self.needs_render = true;
             return Ok(pane_id);
         }
 
         let active_tab = &mut self.tabs[self.active_tab_idx];
         if active_tab.panes.is_empty() {
-            let base_y = 1;
-            pane.apply_rect(Rect::new(0, base_y, screen_w, screen_h));
-            active_tab.bsp_arena = BspArena::new(pane_id, Rect::new(0, base_y, screen_w, screen_h));
+            pane.apply_rect(workspace);
+            active_tab.bsp_arena = BspArena::new(pane_id, workspace);
             active_tab.active_pane_id = pane_id;
             active_tab.panes.insert(pane_id, pane);
             self.invalidate_all_panes();
-            self.needs_render = true;
             return Ok(pane_id);
         }
 
@@ -1320,13 +1315,11 @@ impl Session {
                 );
                 let new_tab_id = self.create_new_tab(None).map_err(|e| e.to_string())?;
                 let tab = self.tabs.iter_mut().find(|t| t.id == new_tab_id).unwrap();
-                let base_y = 1;
-                pane.apply_rect(Rect::new(0, base_y, screen_w, screen_h));
-                tab.bsp_arena = BspArena::new(pane_id, Rect::new(0, base_y, screen_w, screen_h));
+                pane.apply_rect(workspace);
+                tab.bsp_arena = BspArena::new(pane_id, workspace);
                 tab.active_pane_id = pane_id;
                 tab.panes.insert(pane_id, pane);
                 self.invalidate_all_panes();
-                self.needs_render = true;
                 Ok(pane_id)
             }
         }
@@ -1940,12 +1933,14 @@ impl Session {
             &self.theme,
         );
 
-        // 2. Composition for active panes
+        // 2. Composition for active panes. Pane content is clipped to the
+        // content area, NEVER the full screen: a stale/oversized pane rect
+        // must not be able to paint the chrome row (the stray-glyph class).
+        let screen_rect = self.workspace_rect();
         let active_tab = &mut self.tabs[self.active_tab_idx];
         let is_single_pane = active_tab.panes.len() == 1 || active_tab.zoomed_pane.is_some();
         let zoomed_id = active_tab.zoomed_pane;
         let active_pane_id = active_tab.active_pane_id;
-        let screen_rect = Rect::new(0, 0, self.screen_cols, self.screen_rows);
 
         #[inline(always)]
         fn blit_pane_row(
@@ -2510,12 +2505,12 @@ impl Session {
                 let new_pane_id = self.next_pane_id;
                 let tab_id = active_tab.id;
                 let (active_w, active_h) = self.active_pane_size();
-                let (split_w, split_h) = match axis {
-                    SplitAxis::Vertical => ((active_w.saturating_sub(1) / 2).max(1), active_h),
-                    SplitAxis::Horizontal => (active_w, (active_h.saturating_sub(1) / 2).max(1)),
-                };
+                let size = axis.second_pane_size(GridSize::new(
+                    active_w as usize,
+                    active_h as usize,
+                ));
                 let cwd = self.active_pane_cwd();
-                match crate::pty::open_nonblocking_pty(split_w, split_h) {
+                match crate::pty::open_nonblocking_pty(size.width as u16, size.height as u16) {
                     Ok(pair) => {
                         let child_pid = match crate::pty::spawn_login_shell(
                             pair.slave,
@@ -4766,6 +4761,105 @@ mod tests {
             .filter_map(|c| char::from_u32(c.codepoint))
             .collect();
         assert_eq!(last_live, "line-19");
+    }
+
+    // ---- Layout ownership regressions (docs/65 Rule 6) -------------------
+
+    fn bar_text(session: &Session) -> String {
+        let row = session.tab_bar_rect().y as usize;
+        session
+            .compositor
+            .front_row(row)
+            .iter()
+            .filter_map(|c| char::from_u32(c.codepoint))
+            .collect()
+    }
+
+    fn assert_host_in_sync(session: &Session) {
+        for row in 0..session.screen_rows as usize {
+            assert_eq!(
+                session.compositor.front_row(row),
+                session.compositor.back_row(row),
+                "row {row} was never emitted to the host: front/back diverged"
+            );
+        }
+    }
+
+    /// A pane rect that reaches into the chrome row (what a stale layout
+    /// looks like) must be clipped, never painted over the bar.
+    #[test]
+    fn oversized_pane_cannot_paint_the_tab_bar_row() {
+        let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
+        let (_stdout_r, stdout_w) = pipe().unwrap();
+        let mut session = Session::new(event_loop.handle(), stdout_w, 80, 24, String::new());
+        let (_r1, w1) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+        let p1 = session
+            .add_pane(0, w1, Viewport::new(0, 0, 80, 23))
+            .unwrap();
+
+        session.render_frame().unwrap();
+        let bar_row = session.tab_bar_rect().y as usize;
+        let clean: Vec<TerminalCell> = session.compositor.front_row(bar_row).to_vec();
+
+        let pane = session.tabs[0].panes.get_mut(&p1).unwrap();
+        pane.apply_rect(Rect::new(0, 0, 80, 24));
+        pane.viewport.damage.mark_all(24);
+        session.tab_bar.mark_dirty();
+        session.needs_render = true;
+        session.render_frame().unwrap();
+
+        assert_eq!(
+            session.compositor.front_row(bar_row),
+            clean.as_slice(),
+            "pane content must never reach the chrome row"
+        );
+    }
+
+    /// Closing tabs must blank the columns the closed labels occupied — the
+    /// reported "stray 2 after closing tabs" artifact, reproduced at the
+    /// compositor level where the stale glyph used to hide.
+    #[test]
+    fn closing_tabs_never_leaves_stale_labels_in_the_bar() {
+        let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
+        let (_stdout_r, stdout_w) = pipe().unwrap();
+        let mut session = Session::new(event_loop.handle(), stdout_w, 80, 24, String::new());
+        for _ in 1..5 {
+            session.create_new_tab(None).unwrap();
+        }
+        session.render_frame().unwrap();
+
+        for _ in 0..3 {
+            session.close_tab(1);
+            session.render_frame().unwrap();
+            assert_host_in_sync(&session);
+        }
+
+        let text = bar_text(&session);
+        assert!(text.contains("#1") && text.contains("#5"), "got {text:?}");
+        for stale in ["#2", "#3", "#4"] {
+            assert!(!text.contains(stale), "stale label {stale:?} in {text:?}");
+        }
+    }
+
+    /// Tab identity is monotonic: closing tab 2 must not let the next tab
+    /// reuse id 2 while another tab still answers to it.
+    #[test]
+    fn tab_ids_stay_unique_after_close_and_create() {
+        let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
+        let (_stdout_r, stdout_w) = pipe().unwrap();
+        let mut session = Session::new(event_loop.handle(), stdout_w, 80, 24, String::new());
+        for _ in 1..5 {
+            session.create_new_tab(None).unwrap();
+        }
+        assert_eq!(session.create_new_tab(None).unwrap(), 6);
+        session.close_tab(2);
+        let fresh = session.create_new_tab(None).unwrap();
+        assert_eq!(fresh, 7, "ids are allocated once, never recycled");
+        assert_eq!(session.tabs.iter().filter(|t| t.id == fresh).count(), 1);
+        let mut ids: Vec<u32> = session.tabs.iter().map(|t| t.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), session.tabs.len(), "duplicate tab ids: {ids:?}");
     }
 }
 

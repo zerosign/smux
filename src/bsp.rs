@@ -242,6 +242,20 @@ pub enum SplitAxis {
     Vertical,   // Split horizontally into Left and Right (vertical split line)
 }
 
+impl SplitAxis {
+    /// Size of the NEW (second) pane when `area` is split 50/50 with the
+    /// one-cell divider — derived from `Rect::split_with_divider`, the same
+    /// authority BSP uses, instead of a parallel `(n - 1) / 2` at each call
+    /// site that only matched for certain ratios.
+    #[inline]
+    #[must_use]
+    pub fn second_pane_size(self, area: GridSize) -> GridSize {
+        let rect = Rect::new(0, 0, area.width as u16, area.height as u16);
+        let (_, second) = rect.split_with_divider(self, 0.5);
+        second.grid_size()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResizeDirection {
     Left,

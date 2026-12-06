@@ -36,7 +36,7 @@ use calloop::generic::Generic;
 use calloop::signals::{Signal, Signals};
 use calloop::{EventLoop, Interest, Mode, PostAction};
 
-use crate::bsp::{ResizeDirection, SplitAxis};
+use crate::bsp::{GridSize, ResizeDirection, SplitAxis};
 use crate::choose_tree::TreeInput;
 use crate::copy_mode::CopyInput;
 use crate::compositor::Viewport;
@@ -46,7 +46,6 @@ use crate::mouse::parse_sgr_mouse;
 use crate::pty::{TerminalGuard, open_nonblocking_pty, spawn_login_shell};
 use crate::render_policy::RenderDecision;
 use crate::session::Session;
-use crate::tabbar::TabBarPosition;
 
 /// Checks whether `bytes` contains any CSI arrow sequence that would need
 /// conversion under DECCKM (cursor key mode). Returns `true` if at least one
@@ -243,15 +242,17 @@ fn main() -> io::Result<()> {
         sock_path.display()
     );
 
-    // Initial Login Shell
-    let pty_pair = open_nonblocking_pty(cols, rows.saturating_sub(1))?;
+    // Initial Login Shell — pane geometry comes from the same screen split
+    // the renderer and the tab bar use (no local `rows - 1` / `base_y`).
+    let workspace = session.workspace_rect();
+    let pty_pair = open_nonblocking_pty(workspace.width, workspace.height)?;
     let child_pid = spawn_login_shell(pty_pair.slave, &sock_path.to_string_lossy(), 1, 1, None)?;
-    let base_y = if session.tab_bar.position == TabBarPosition::Top {
-        1
-    } else {
-        0
-    };
-    let viewport = Viewport::new(0, base_y, cols, rows.saturating_sub(1));
+    let viewport = Viewport::new(
+        workspace.x,
+        workspace.y,
+        workspace.width,
+        workspace.height,
+    );
     session.add_pane(child_pid, pty_pair.master, viewport)?;
 
     // Register Host Stdin with calloop
@@ -448,10 +449,14 @@ fn main() -> io::Result<()> {
                 match action {
                     Action::SplitVertical => {
                         let (active_w, active_h) = session.active_pane_size();
-                        let split_w = (active_w.saturating_sub(1) / 2).max(1);
-                        let split_h = active_h;
+                        let size = SplitAxis::Vertical.second_pane_size(GridSize::new(
+                            active_w as usize,
+                            active_h as usize,
+                        ));
                         let cwd = session.active_pane_cwd();
-                        if let Ok(pair) = open_nonblocking_pty(split_w, split_h) {
+                        if let Ok(pair) =
+                            open_nonblocking_pty(size.width as u16, size.height as u16)
+                        {
                             let active_tab = &session.tabs[session.active_tab_idx];
                             let new_id = session.next_pane_id;
                             let child_pid = spawn_login_shell(
@@ -466,10 +471,12 @@ fn main() -> io::Result<()> {
                     }
                     Action::SplitHorizontal => {
                         let (active_w, active_h) = session.active_pane_size();
-                        let split_w = active_w;
-                        let split_h = (active_h.saturating_sub(1) / 2).max(1);
+                        let size = SplitAxis::Horizontal
+                            .second_pane_size(GridSize::new(active_w as usize, active_h as usize));
                         let cwd = session.active_pane_cwd();
-                        if let Ok(pair) = open_nonblocking_pty(split_w, split_h) {
+                        if let Ok(pair) =
+                            open_nonblocking_pty(size.width as u16, size.height as u16)
+                        {
                             let active_tab = &session.tabs[session.active_tab_idx];
                             let new_id = session.next_pane_id;
                             let child_pid = spawn_login_shell(

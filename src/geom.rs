@@ -210,6 +210,157 @@ impl Rect {
     }
 }
 
+/// Cell-space box model: the gutter between a box and its content, or
+/// between two sibling boxes. Deliberately the *whole* of our CSS
+/// vocabulary — no nesting algorithm, no percentages, no cascade. Compose
+/// by insetting a `Rect` or by adding a `RowFlow` gap; anything that needs
+/// more is a layout feature that should own that math, not a call site
+/// re-deriving `x + 1 .. right - 1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Insets {
+    pub top: u16,
+    pub right: u16,
+    pub bottom: u16,
+    pub left: u16,
+}
+
+impl Insets {
+    pub const ZERO: Self = Self {
+        top: 0,
+        right: 0,
+        bottom: 0,
+        left: 0,
+    };
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn all(n: u16) -> Self {
+        Self {
+            top: n,
+            right: n,
+            bottom: n,
+            left: n,
+        }
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn symmetric(vertical: u16, horizontal: u16) -> Self {
+        Self {
+            top: vertical,
+            right: horizontal,
+            bottom: vertical,
+            left: horizontal,
+        }
+    }
+
+    /// Total columns consumed by left + right.
+    #[inline(always)]
+    #[must_use]
+    pub const fn cols(self) -> u16 {
+        self.left.saturating_add(self.right)
+    }
+
+    /// Total rows consumed by top + bottom.
+    #[inline(always)]
+    #[must_use]
+    pub const fn rows(self) -> u16 {
+        self.top.saturating_add(self.bottom)
+    }
+}
+
+impl Rect {
+    /// The content box of `self`: shrink by padding, saturating to empty
+    /// (an over-padded box yields a zero-area rect, never a wrapped negative).
+    #[inline(always)]
+    #[must_use]
+    pub const fn inset(self, padding: Insets) -> Rect {
+        Rect::new(
+            self.x.saturating_add(padding.left),
+            self.y.saturating_add(padding.top),
+            self.width.saturating_sub(padding.cols()),
+            self.height.saturating_sub(padding.rows()),
+        )
+    }
+
+    /// The margin box of `self`: grow by the outer gutter. `inset` is the
+    /// exact inverse whenever the box has room.
+    #[inline(always)]
+    #[must_use]
+    pub const fn margin(self, gutter: Insets) -> Rect {
+        Rect::new(
+            self.x.saturating_sub(gutter.left),
+            self.y.saturating_sub(gutter.top),
+            self.width.saturating_add(gutter.cols()),
+            self.height.saturating_add(gutter.rows()),
+        )
+    }
+
+    /// One-row compositing span, derived from the box instead of each
+    /// caller passing `x .. right`.
+    #[inline(always)]
+    #[must_use]
+    pub const fn content_span(self) -> ColSpan {
+        ColSpan::new(self.x as usize, self.right() as usize)
+    }
+}
+
+/// Which edge a fixed chrome band occupies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Edge {
+    Top,
+    Bottom,
+}
+
+/// The screen divided into its chrome band (tab bar, status line) and the
+/// content area that remains. THE owner of the `rows - 1` / `base_y`
+/// arithmetic: every feature that needs pane space asks this, so the
+/// reservation can never be recomputed with a different case in mind (the
+/// stray-glyph class came from panes and the bar disagreeing about which
+/// row is the bar's).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScreenLayout {
+    pub screen: Rect,
+    pub chrome: Rect,
+    pub content: Rect,
+}
+
+impl ScreenLayout {
+    /// No chrome: content is the whole screen, chrome is an empty band on
+    /// `edge` (so `chrome.y` is still a valid row for callers that read it).
+    #[inline]
+    #[must_use]
+    pub fn full(screen: Rect) -> Self {
+        Self::with_chrome(screen, Edge::Bottom, 0)
+    }
+
+    /// Split `screen` into a `band`-row chrome rect on `edge` and the
+    /// remaining content. A band taller than the screen takes everything.
+    #[inline]
+    #[must_use]
+    pub fn with_chrome(screen: Rect, edge: Edge, band: u16) -> Self {
+        let band = band.min(screen.height);
+        let content_h = screen.height.saturating_sub(band);
+        let (chrome_y, content_y) = match edge {
+            Edge::Top => (screen.y, screen.y.saturating_add(band)),
+            Edge::Bottom => (screen.y.saturating_add(content_h), screen.y),
+        };
+        Self {
+            screen,
+            chrome: Rect::new(screen.x, chrome_y, screen.width, band),
+            content: Rect::new(screen.x, content_y, screen.width, content_h),
+        }
+    }
+
+    /// Rows a feature may paint pane content into.
+    #[inline(always)]
+    #[must_use]
+    pub const fn content_rows(self) -> std::ops::Range<usize> {
+        let start = self.content.y as usize;
+        start..self.content.bottom() as usize
+    }
+}
+
 /// Left-to-right row distribution with a fixed gap — the shared shape of
 /// tab bars, border runs, and any "items across a row" layout. `place`
 /// returns typed `ColSpan`s and reports overflow instead of each feature
@@ -318,6 +469,47 @@ mod tests {
         assert_eq!((inner.x, inner.y, inner.width, inner.height), (1, 1, 10, 4));
         // Degenerate box keeps at least one content column.
         assert_eq!(Rect::new(0, 0, 2, 2).inset_all(1).width, 1);
+    }
+
+    #[test]
+    fn insets_compose_as_inverse_boxes() {
+        let outer = Rect::new(3, 2, 20, 10);
+        let content = outer.inset(Insets::symmetric(1, 2));
+        assert_eq!((content.x, content.y, content.width, content.height), (5, 3, 16, 8));
+        assert_eq!(content.margin(Insets::symmetric(1, 2)), outer);
+        // Over-padding saturates to an empty box instead of wrapping.
+        let tiny = Rect::new(0, 0, 2, 1).inset(Insets::all(5));
+        assert_eq!((tiny.width, tiny.height), (0, 0));
+        assert_eq!(Insets::all(2).cols(), 4);
+        assert_eq!(Insets::symmetric(1, 3).rows(), 2);
+        assert_eq!(Rect::new(4, 0, 6, 1).content_span(), ColSpan::new(4, 10));
+    }
+
+    #[test]
+    fn screen_layout_tiles_without_overlap() {
+        for rows in 0..6u16 {
+            for edge in [Edge::Top, Edge::Bottom] {
+                let screen = Rect::new(0, 0, 80, rows);
+                let layout = ScreenLayout::with_chrome(screen, edge, 1);
+                // The two regions never overlap and together fill the screen.
+                assert!(layout.chrome.clip(layout.content).grid_size().area() == 0);
+                assert_eq!(layout.content.height + layout.chrome.height, rows);
+                assert_eq!(layout.content.width, layout.screen.width);
+                match edge {
+                    Edge::Top => assert_eq!(layout.content.y, layout.chrome.bottom()),
+                    Edge::Bottom => assert_eq!(layout.chrome.y, layout.content.bottom()),
+                }
+                // A band taller than the screen consumes it entirely.
+                let huge = ScreenLayout::with_chrome(screen, edge, 99);
+                assert_eq!(huge.content.height, 0);
+                assert_eq!(huge.chrome.grid_size(), screen.grid_size());
+            }
+        }
+        // Row 0 is the bar for Top; the last row for Bottom — the two
+        // conventions that used to be re-derived at six call sites.
+        let g = Rect::new(0, 0, 80, 24);
+        assert_eq!(ScreenLayout::with_chrome(g, Edge::Top, 1).chrome.y, 0);
+        assert_eq!(ScreenLayout::with_chrome(g, Edge::Bottom, 1).chrome.y, 23);
     }
 
     #[test]
