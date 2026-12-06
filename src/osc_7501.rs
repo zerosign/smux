@@ -218,6 +218,34 @@ impl Default for PaneRecordStore {
     }
 }
 
+fn parse_program_state(
+    state: &str,
+    kind_str: Option<&str>,
+    progress_val: Option<u8>,
+) -> Option<ProgramState> {
+    match state {
+        "idle" => Some(ProgramState::Idle),
+        "working" => Some(ProgramState::Working {
+            progress: progress_val,
+        }),
+        "done" => Some(ProgramState::Done),
+        "error" => Some(ProgramState::Error),
+        "blocked" => {
+            let kind = match kind_str {
+                Some("permission") => Some(BlockedKind::Permission),
+                Some("question") => Some(BlockedKind::Question),
+                Some("auth") => Some(BlockedKind::Auth),
+                _ => None,
+            };
+            Some(ProgramState::Blocked {
+                kind,
+                progress: progress_val,
+            })
+        }
+        _ => None,
+    }
+}
+
 pub fn parse_osc_7501(payload: &[u8]) -> Option<Osc7501Command> {
     if payload.is_empty() || payload.len() > 4096 {
         return None;
@@ -302,27 +330,7 @@ pub fn parse_osc_7501(payload: &[u8]) -> Option<Osc7501Command> {
         });
     }
 
-    let parsed_state = match state {
-        "idle" => ProgramState::Idle,
-        "working" => ProgramState::Working {
-            progress: progress_val,
-        },
-        "done" => ProgramState::Done,
-        "error" => ProgramState::Error,
-        "blocked" => {
-            let kind = match kind_str {
-                Some("permission") => Some(BlockedKind::Permission),
-                Some("question") => Some(BlockedKind::Question),
-                Some("auth") => Some(BlockedKind::Auth),
-                _ => None,
-            };
-            ProgramState::Blocked {
-                kind,
-                progress: progress_val,
-            }
-        }
-        _ => return None,
-    };
+    let parsed_state = parse_program_state(state, kind_str, progress_val)?;
 
     Some(Osc7501Command::Report(ProgramRecord {
         id: id_str.unwrap_or("").to_string(),

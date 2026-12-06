@@ -498,6 +498,11 @@ impl BspArena {
         }
     }
 
+    /// Splits `target_pane_id` along `axis` with `ratio`, returning `(first_rect, second_rect)`.
+    ///
+    /// # Errors
+    /// Returns [`BspError::TargetNotFound`] if `target_pane_id` is absent, or
+    /// [`BspError::PaneTooSmall`] if fewer than 2 cells remain along `axis`.
     pub fn split_pane(
         &mut self,
         target_pane_id: u32,
@@ -614,6 +619,11 @@ impl BspArena {
     }
 
     /// Toggle the immediate parent split axis of `target_pane_id` between Horizontal and Vertical.
+    ///
+    /// # Errors
+    /// Returns [`BspError::TargetNotFound`] if `target_pane_id` is absent,
+    /// [`BspError::NoParentSplit`] if it is the root leaf, or
+    /// [`BspError::PaneTooSmall`] if the parent rect cannot split on the flipped axis.
     pub fn toggle_split_axis(&mut self, target_pane_id: u32) -> Result<SplitAxis, BspError> {
         let leaf_idx = self
             .find_leaf(target_pane_id)
@@ -665,6 +675,10 @@ impl BspArena {
     }
 
     /// Swap the order of sibling panes inside the immediate parent split of `target_pane_id`.
+    ///
+    /// # Errors
+    /// Returns [`BspError::TargetNotFound`] if `target_pane_id` is absent or
+    /// [`BspError::NoParentSplit`] if it has no parent split node.
     pub fn swap_sibling_panes(&mut self, target_pane_id: u32) -> Result<(), BspError> {
         let leaf_idx = self
             .find_leaf(target_pane_id)

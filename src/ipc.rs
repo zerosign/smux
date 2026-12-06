@@ -30,6 +30,10 @@ pub fn get_socket_path() -> PathBuf {
     dir.join(format!("smux-{}.sock", std::process::id()))
 }
 
+/// Binds the non-blocking Unix domain socket listener for the control plane API.
+///
+/// # Errors
+/// Returns an `io::Error` if binding the socket path or setting `O_NONBLOCK` fails.
 pub fn create_ipc_listener() -> std::io::Result<(UnixListener, PathBuf)> {
     let sock_path = if let Ok(sock) = std::env::var("SMUX_SOCK") {
         PathBuf::from(sock)
@@ -107,6 +111,10 @@ pub enum ControlCommand {
 impl ControlCommand {
     /// Parse a trimmed control line. This is the ONLY place that splits the
     /// wire format; `dispatch_control_command` consumes the result.
+    ///
+    /// # Errors
+    /// Returns [`ControlParseError::Empty`] on blank input, [`ControlParseError::Missing`]
+    /// when a required operand is omitted, or [`ControlParseError::Unknown`] for an unrecognized verb.
     pub fn parse(cmd_line: &str) -> Result<Self, ControlParseError> {
         let parts: Vec<&str> = cmd_line.split_whitespace().collect();
         let Some(&name) = parts.first() else {
@@ -195,6 +203,10 @@ impl ControlCommand {
     }
 }
 
+/// Connects to the running `smux` control socket, sends `cmd_args`, and prints the JSON response.
+///
+/// # Errors
+/// Returns an `io::Error` if connecting to the socket, writing the command, or reading the reply fails.
 pub fn run_client_command(cmd_args: &[String]) -> std::io::Result<()> {
     let sock_path = get_socket_path();
     let mut stream = UnixStream::connect(&sock_path).map_err(|e| {

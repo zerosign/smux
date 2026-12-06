@@ -272,6 +272,9 @@ impl KeyEngine {
 /// Expand a whitespace-separated key spec into every wire byte sequence it may
 /// arrive as. Plain arrows expand to both CSI and SS3 forms, so one binding
 /// covers `DECCKM` on and off without duplicate config entries.
+///
+/// # Errors
+/// Returns an error string if any key token is invalid or if `spec` expands to zero bytes.
 pub fn expand_key_seq(spec: &str) -> Result<Vec<Vec<u8>>, String> {
     let mut forms: Vec<Vec<u8>> = vec![Vec::new()];
     for tok in spec.split_whitespace() {
@@ -301,6 +304,66 @@ enum Base {
     Byte(u8),   // plain control byte, no modified form
 }
 
+fn named_key_base(name: &str) -> Option<Base> {
+    Some(match name {
+        "up" => Base::Letter(b'A'),
+        "down" => Base::Letter(b'B'),
+        "right" => Base::Letter(b'C'),
+        "left" => Base::Letter(b'D'),
+        "home" => Base::Letter(b'H'),
+        "end" => Base::Letter(b'F'),
+        "insert" => Base::Tilde(b'2'),
+        "delete" | "del" => Base::Tilde(b'3'),
+        "pgup" => Base::Tilde(b'5'),
+        "pgdn" => Base::Tilde(b'6'),
+        "enter" | "return" => Base::Byte(0x0d),
+        "tab" => Base::Byte(0x09),
+        "esc" => Base::Byte(0x1b),
+        "space" => Base::Byte(0x20),
+        "backspace" => Base::Byte(0x7f),
+        _ => return None,
+    })
+}
+
+fn encode_single_char_token(
+    tok: &str,
+    rest: &str,
+    shift: bool,
+    alt: bool,
+    ctrl: bool,
+) -> Result<Vec<Vec<u8>>, String> {
+    let mut chars = rest.chars();
+    let (Some(c), None) = (chars.next(), chars.next()) else {
+        return Err(format!("unknown key token: \"{tok}\""));
+    };
+    if !c.is_ascii() {
+        return Err(format!("unknown key token: \"{tok}\""));
+    }
+    let mut b = c as u8;
+    if ctrl {
+        b = match b {
+            b'a'..=b'z' | b'A'..=b'Z' => (b | 0x20) & 0x1f,
+            b'[' => 0x1b,
+            b'\\' => 0x1c,
+            b']' => 0x1d,
+            b'^' => 0x1e,
+            b'_' => 0x1f,
+            _ => return Err(format!("cannot combine Ctrl with '{c}'")),
+        };
+    } else if shift {
+        if !b.is_ascii_alphabetic() {
+            return Err("Shift+char is layout-dependent; write the shifted glyph (e.g. \"+\") directly".to_string());
+        }
+        b = b.to_ascii_uppercase();
+    }
+    let mut wire = Vec::with_capacity(2);
+    if alt {
+        wire.push(0x1b);
+    }
+    wire.push(b);
+    Ok(vec![wire])
+}
+
 fn expand_key_token(tok: &str) -> Result<Vec<Vec<u8>>, String> {
     let mut shift = false;
     let mut alt = false;
@@ -326,58 +389,9 @@ fn expand_key_token(tok: &str) -> Result<Vec<Vec<u8>>, String> {
     }
 
     let named = rest.to_ascii_lowercase();
-    let base = match named.as_str() {
-        "up" => Base::Letter(b'A'),
-        "down" => Base::Letter(b'B'),
-        "right" => Base::Letter(b'C'),
-        "left" => Base::Letter(b'D'),
-        "home" => Base::Letter(b'H'),
-        "end" => Base::Letter(b'F'),
-        "insert" => Base::Tilde(b'2'),
-        "delete" | "del" => Base::Tilde(b'3'),
-        "pgup" => Base::Tilde(b'5'),
-        "pgdn" => Base::Tilde(b'6'),
-        "enter" | "return" => Base::Byte(0x0d),
-        "tab" => Base::Byte(0x09),
-        "esc" => Base::Byte(0x1b),
-        "space" => Base::Byte(0x20),
-        "backspace" => Base::Byte(0x7f),
-        _ => {
-            // Single character: preserve the ORIGINAL case (H vs h are
-            // distinct wires; named keys above matched case-insensitively).
-            let mut chars = rest.chars();
-            match (chars.next(), chars.next()) {
-                (Some(c), None) if c.is_ascii() => {
-                    // Characters: modifiers fold into the byte itself.
-                    let mut b = c as u8;
-                    if ctrl {
-                        b = match b {
-                            b'a'..=b'z' | b'A'..=b'Z' => (b | 0x20) & 0x1f,
-                            b'[' => 0x1b,
-                            b'\\' => 0x1c,
-                            b']' => 0x1d,
-                            b'^' => 0x1e,
-                            b'_' => 0x1f,
-                            _ => {
-                                return Err(format!("cannot combine Ctrl with '{c}'"));
-                            }
-                        };
-                    } else if shift {
-                        if !b.is_ascii_alphabetic() {
-                            return Err("Shift+char is layout-dependent; write the shifted glyph (e.g. \"+\") directly".to_string());
-                        }
-                        b = b.to_ascii_uppercase();
-                    }
-                    let mut wire = Vec::with_capacity(2);
-                    if alt {
-                        wire.push(0x1b);
-                    }
-                    wire.push(b);
-                    return Ok(vec![wire]);
-                }
-                _ => return Err(format!("unknown key token: \"{tok}\"")),
-            }
-        }
+    let Some(base) = named_key_base(&named) else {
+        // Single character: preserve the ORIGINAL case (H vs h are distinct wires).
+        return encode_single_char_token(tok, rest, shift, alt, ctrl);
     };
 
     // xterm modifier bits: shift=1, alt=2, ctrl=4; CSI param = 1 + bits.

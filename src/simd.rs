@@ -139,6 +139,120 @@ fn emit_ul_color(ul: u32, buf: &mut crate::sink::FrameBuffer) {
     }
 }
 
+struct ActiveExtras<'a> {
+    ul_color: u32,
+    link: Option<&'a str>,
+}
+
+impl<'a> ActiveExtras<'a> {
+    #[inline]
+    fn sync(
+        &mut self,
+        cell: &TerminalCell,
+        row: usize,
+        col: usize,
+        frame: &mut FrameScope,
+        extras: Option<&RenderExtras<'a>>,
+    ) {
+        if !frame.pen.matches(cell.fg_color, cell.bg_color, cell.attr) {
+            frame.pen.sync(cell.fg_color, cell.bg_color, cell.attr, frame.buf);
+            if self.ul_color != 0 {
+                self.ul_color = 0;
+            }
+        }
+
+        if (cell.flags & (FLAG_UL_COLOR | FLAG_HYPERLINK)) != 0 {
+            if let Some(ex) = extras {
+                let target_ul = if (cell.flags & FLAG_UL_COLOR) != 0 {
+                    ex.ul_colors.get(&(row, col)).copied().unwrap_or(0)
+                } else {
+                    0
+                };
+                if target_ul != self.ul_color {
+                    if target_ul == 0 {
+                        frame.buf.write_str("\x1b[59m");
+                    } else {
+                        emit_ul_color(target_ul, frame.buf);
+                    }
+                    self.ul_color = target_ul;
+                }
+                let target_link = if (cell.flags & FLAG_HYPERLINK) != 0 {
+                    ex.links.get(&(row, col)).copied()
+                } else {
+                    None
+                };
+                if target_link != self.link {
+                    if let Some(url) = target_link {
+                        frame.buf.write_str("\x1b]8;;");
+                        frame.buf.write_str(url);
+                        frame.buf.write_str("\x1b\\");
+                    } else {
+                        frame.buf.write_str("\x1b]8;;\x1b\\");
+                    }
+                    self.link = target_link;
+                }
+            }
+        } else {
+            if self.ul_color != 0 {
+                frame.buf.write_str("\x1b[59m");
+                self.ul_color = 0;
+            }
+            if self.link.is_some() {
+                frame.buf.write_str("\x1b]8;;\x1b\\");
+                self.link = None;
+            }
+        }
+    }
+
+    #[inline]
+    fn finish(self, frame: &mut FrameScope) {
+        if self.ul_color != 0 {
+            frame.buf.write_str("\x1b[59m");
+        }
+        if self.link.is_some() {
+            frame.buf.write_str("\x1b]8;;\x1b\\");
+        }
+    }
+}
+
+/// Space run-length coalescing via ECH + CUF (\x1b[nX\x1b[nC) for >= 10 blanks.
+#[inline]
+fn try_emit_blank_run(
+    front_row: &[TerminalCell],
+    back_row: &mut [TerminalCell],
+    col: usize,
+    frame: &mut FrameScope,
+) -> Option<usize> {
+    let cell = &front_row[col];
+    let cp = cell.codepoint;
+    if (cp != 0 && cp != 32)
+        || (cell.flags & (FLAG_UL_COLOR | FLAG_HYPERLINK | FLAG_GRAPHEME)) != 0
+    {
+        return None;
+    }
+    let mut blank_end = col + 1;
+    while blank_end < front_row.len() {
+        let c = &front_row[blank_end];
+        if (c.codepoint != 0 && c.codepoint != 32)
+            || c.flags != 0
+            || c.bg_color != cell.bg_color
+            || c.attr != cell.attr
+            || *c == back_row[blank_end]
+        {
+            break;
+        }
+        blank_end += 1;
+    }
+    let blank_len = blank_end - col;
+    if blank_len >= 10 {
+        frame.buf.write_ech_cuf(cells(blank_len));
+        back_row[col..blank_end].copy_from_slice(&front_row[col..blank_end]);
+        Some(blank_end)
+    } else {
+        None
+    }
+}
+
 pub fn diff_and_render_rows_with_extras(
     front: &[TerminalCell],
     back: &mut [TerminalCell],
@@ -147,8 +261,7 @@ pub fn diff_and_render_rows_with_extras(
     frame: &mut FrameScope,
     extras: Option<&RenderExtras<'_>>,
 ) {
-    let mut active_ul_color: u32 = 0;
-    let mut active_link: Option<&str> = None;
+    let mut active = ActiveExtras { ul_color: 0, link: None };
 
     for row in damage {
         let row_start = row * cols;
@@ -193,86 +306,12 @@ pub fn diff_and_render_rows_with_extras(
                     col += 1;
                     continue;
                 }
-                let fg = front_row[col].fg_color;
-                let bg = front_row[col].bg_color;
-                let attr = front_row[col].attr;
-                if !frame.pen.matches(fg, bg, attr) {
-                    frame.pen.sync(fg, bg, attr, frame.buf);
-                    if active_ul_color != 0 {
-                        // SGR 0 inside Pen::sync resets underline color too
-                        active_ul_color = 0;
-                    }
+                active.sync(&front_row[col], row, col, frame, extras);
+                if let Some(next_col) = try_emit_blank_run(front_row, back_row, col, frame) {
+                    col = next_col;
+                    continue;
                 }
-
-                // Sidecar SGR 58 underline color & OSC 8 hyperlink (only when flag bit is set)
-                if (cell_flags & (FLAG_UL_COLOR | FLAG_HYPERLINK)) != 0 {
-                    if let Some(ex) = extras {
-                        let target_ul = if (cell_flags & FLAG_UL_COLOR) != 0 {
-                            ex.ul_colors.get(&(row, col)).copied().unwrap_or(0)
-                        } else {
-                            0
-                        };
-                        if target_ul != active_ul_color {
-                            if target_ul == 0 {
-                                frame.buf.write_str("\x1b[59m");
-                            } else {
-                                emit_ul_color(target_ul, frame.buf);
-                            }
-                            active_ul_color = target_ul;
-                        }
-                        let target_link = if (cell_flags & FLAG_HYPERLINK) != 0 {
-                            ex.links.get(&(row, col)).copied()
-                        } else {
-                            None
-                        };
-                        if target_link != active_link {
-                            if let Some(url) = target_link {
-                                frame.buf.write_str("\x1b]8;;");
-                                frame.buf.write_str(url);
-                                frame.buf.write_str("\x1b\\");
-                            } else {
-                                frame.buf.write_str("\x1b]8;;\x1b\\");
-                            }
-                            active_link = target_link;
-                        }
-                    }
-                } else {
-                    if active_ul_color != 0 {
-                        frame.buf.write_str("\x1b[59m");
-                        active_ul_color = 0;
-                    }
-                    if active_link.is_some() {
-                        frame.buf.write_str("\x1b]8;;\x1b\\");
-                        active_link = None;
-                    }
-                }
-
                 let cp = front_row[col].codepoint;
-                // Space run-length coalescing via ECH + CUF (\x1b[nX\x1b[nC) for >= 10 blanks
-                if (cp == 0 || cp == 32)
-                    && (cell_flags & (FLAG_UL_COLOR | FLAG_HYPERLINK | FLAG_GRAPHEME)) == 0
-                {
-                    let mut blank_end = col + 1;
-                    while blank_end < cols {
-                        let c = &front_row[blank_end];
-                        if (c.codepoint != 0 && c.codepoint != 32)
-                            || c.flags != 0
-                            || c.bg_color != bg
-                            || c.attr != attr
-                            || *c == back_row[blank_end]
-                        {
-                            break;
-                        }
-                        blank_end += 1;
-                    }
-                    let blank_len = blank_end - col;
-                    if blank_len >= 10 {
-                        frame.buf.write_ech_cuf(cells(blank_len));
-                        back_row[col..blank_end].copy_from_slice(&front_row[col..blank_end]);
-                        col = blank_end;
-                        continue;
-                    }
-                }
                 back_row[col] = front_row[col];
                 if (cell_flags & FLAG_GRAPHEME) != 0
                     && let Some(ex) = extras
@@ -304,12 +343,7 @@ pub fn diff_and_render_rows_with_extras(
         }
     }
 
-    if active_ul_color != 0 {
-        frame.buf.write_str("\x1b[59m");
-    }
-    if active_link.is_some() {
-        frame.buf.write_str("\x1b]8;;\x1b\\");
-    }
+    active.finish(frame);
 }
 
 #[cfg(test)]
@@ -328,7 +362,7 @@ mod tests {
 
         for pos in [0, 1, 2, 3, 15, 16] {
             front.fill(TerminalCell::SPACE);
-            front[pos] = TerminalCell::new('X', 0xFFFFFFFF, 0x00000000);
+            front[pos] = TerminalCell::new('X', 0xFFFF_FFFF, 0x0000_0000);
             assert_eq!(find_next_diff_col(&front, &back, 0), pos);
         }
     }
@@ -338,9 +372,9 @@ mod tests {
         let cols = 20;
         let mut front = vec![TerminalCell::SPACE; cols];
         let mut back = vec![TerminalCell::SPACE; cols];
-        front[1] = TerminalCell::new('A', 0xFFFFFFFF, 0x00000000);
+        front[1] = TerminalCell::new('A', 0xFFFF_FFFF, 0x0000_0000);
         // 2-cell unchanged gap at cols 2..4 (<= JUMP_COST_THRESHOLD), then 'B' at col 4
-        front[4] = TerminalCell::new('B', 0xFFFFFFFF, 0x00000000);
+        front[4] = TerminalCell::new('B', 0xFFFF_FFFF, 0x0000_0000);
 
         let mut damage = DamageTracker::new();
         damage.mark_row(0);
@@ -354,8 +388,7 @@ mod tests {
         let out = String::from_utf8_lossy(scope.buf.as_bytes());
         assert!(
             out.contains("A  B"),
-            "Expected bridged output 'A  B', got {:?}",
-            out
+            "Expected bridged output 'A  B', got {out:?}"
         );
         assert_eq!(front, back);
     }
@@ -364,7 +397,7 @@ mod tests {
     fn test_ech_cuf_coalescing_and_lazy_sync_framing() {
         let cols = 25;
         let front = vec![TerminalCell::SPACE; cols];
-        let mut back = vec![TerminalCell::new('Z', 0xFFFFFFFF, 0x00000000); cols];
+        let mut back = vec![TerminalCell::new('Z', 0xFFFF_FFFF, 0x0000_0000); cols];
 
         let mut damage = DamageTracker::new();
         damage.mark_row(0);
@@ -384,8 +417,7 @@ mod tests {
         );
         assert!(
             out.contains("\x1b[25X\x1b[25C"),
-            "Expected ECH+CUF, got {:?}",
-            out
+            "Expected ECH+CUF, got {out:?}"
         );
         assert!(
             out.contains("\x1b[?2026l"),
@@ -400,13 +432,11 @@ mod tests {
         let out2 = String::from_utf8_lossy(buf2.as_bytes());
         assert!(
             !out2.contains("\x1b[?2026h"),
-            "Did not expect 2026h on no-op frame: {:?}",
-            out2
+            "Did not expect 2026h on no-op frame: {out2:?}"
         );
         assert!(
             !out2.contains("\x1b[?2026l"),
-            "Did not expect 2026l on no-op frame: {:?}",
-            out2
+            "Did not expect 2026l on no-op frame: {out2:?}"
         );
     }
 
@@ -416,15 +446,17 @@ mod tests {
         let mut front = vec![TerminalCell::SPACE; cols];
         let mut back = vec![TerminalCell::SPACE; cols];
 
-        let mut c0 = TerminalCell::new('A', 0xFFFFFFFF, 0x00000000);
+        let mut c0 = TerminalCell::new('A', 0xFFFF_FFFF, 0x0000_0000);
         c0.attr = crate::pen::attr::underline_with_style(3); // curly underline
         c0.flags = FLAG_UL_COLOR | FLAG_HYPERLINK;
         front[0] = c0;
 
-        let mut c1 = TerminalCell::default();
-        c1.codepoint = 0;
-        c1.width = 2;
-        c1.flags = FLAG_GRAPHEME;
+        let c1 = TerminalCell {
+            codepoint: 0,
+            width: 2,
+            flags: FLAG_GRAPHEME,
+            ..TerminalCell::default()
+        };
         front[1] = c1;
 
         let mut ul_colors = HashMap::new();
@@ -459,28 +491,23 @@ mod tests {
         let out = String::from_utf8_lossy(buf.as_bytes());
         assert!(
             out.contains("\x1b[4:3m"),
-            "Expected curly underline, got {:?}",
-            out
+            "Expected curly underline, got {out:?}"
         );
         assert!(
             out.contains("\x1b[58;2;255;0;0m"),
-            "Expected SGR 58 red, got {:?}",
-            out
+            "Expected SGR 58 red, got {out:?}"
         );
         assert!(
             out.contains("\x1b]8;;https://example.com\x1b\\"),
-            "Expected OSC 8 open, got {:?}",
-            out
+            "Expected OSC 8 open, got {out:?}"
         );
         assert!(
             out.contains("👨‍💻"),
-            "Expected grapheme cluster, got {:?}",
-            out
+            "Expected grapheme cluster, got {out:?}"
         );
         assert!(
             out.contains("\x1b[0m\x1b]8;;\x1b\\"),
-            "Expected SGR 0 + OSC 8 close, got {:?}",
-            out
+            "Expected SGR 0 + OSC 8 close, got {out:?}"
         );
     }
 }

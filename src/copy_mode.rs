@@ -172,54 +172,61 @@ impl Pane {
     }
 
     /// Route one stdin chunk while this pane is in scrollback / copy mode.
+    fn route_search_input(&mut self, bytes: &[u8]) -> Option<CopyInput> {
+        match bytes {
+            b"\r" | b"\n" => {
+                let query = self
+                    .copy_mode
+                    .as_mut()
+                    .and_then(|cm| cm.search_input.take())
+                    .unwrap_or_default();
+                if !query.is_empty() {
+                    self.seek_match(&query, true);
+                    if let Some(cm) = &mut self.copy_mode {
+                        cm.search_query = Some(query); // set even on no-match, as before
+                    }
+                }
+                Some(CopyInput::Render)
+            }
+            b"\x1b" => {
+                if let Some(cm) = &mut self.copy_mode {
+                    cm.search_input = None;
+                }
+                Some(CopyInput::Render)
+            }
+            b"\x08" | b"\x7f" => {
+                if let Some(cm) = &mut self.copy_mode
+                    && let Some(ref mut input) = cm.search_input
+                {
+                    input.pop();
+                }
+                Some(CopyInput::Render)
+            }
+            _ => {
+                if bytes.iter().any(|b| *b < 0x20 || *b == 0x7f) {
+                    return Some(CopyInput::Render);
+                }
+                if let Ok(s) = std::str::from_utf8(bytes) {
+                    if let Some(cm) = &mut self.copy_mode
+                        && let Some(ref mut input) = cm.search_input
+                    {
+                        input.push_str(s);
+                    }
+                    return Some(CopyInput::Render);
+                }
+                // Invalid UTF-8 fragment: fall through to navigation
+                None
+            }
+        }
+    }
+
     pub fn route_copy_input(&mut self, bytes: &[u8]) -> CopyInput {
         // 1. Search prompt: printable bytes build the query; control
         //    sequences are swallowed (never injected raw into the prompt).
-        //    Short borrows only: the query jump needs &mut self.
-        if self.copy_mode.as_ref().is_some_and(|cm| cm.search_input.is_some()) {
-            match bytes {
-                b"\r" | b"\n" => {
-                    let query = self
-                        .copy_mode
-                        .as_mut()
-                        .and_then(|cm| cm.search_input.take())
-                        .unwrap_or_default();
-                    if !query.is_empty() {
-                        self.seek_match(&query, true);
-                        if let Some(cm) = &mut self.copy_mode {
-                            cm.search_query = Some(query); // set even on no-match, as before
-                        }
-                    }
-                    return CopyInput::Render;
-                }
-                b"\x1b" => {
-                    if let Some(cm) = &mut self.copy_mode {
-                        cm.search_input = None;
-                    }
-                    return CopyInput::Render;
-                }
-                b"\x08" | b"\x7f" => {
-                    if let Some(cm) = &mut self.copy_mode
-                        && let Some(ref mut input) = cm.search_input {
-                            input.pop();
-                        }
-                    return CopyInput::Render;
-                }
-                _ => {
-                    if bytes.iter().any(|b| *b < 0x20 || *b == 0x7f) {
-                        return CopyInput::Render;
-                    }
-                    if let Ok(s) = std::str::from_utf8(bytes) {
-                        if let Some(cm) = &mut self.copy_mode
-                            && let Some(ref mut input) = cm.search_input {
-                                input.push_str(s);
-                            }
-                        return CopyInput::Render;
-                    }
-                    // Invalid UTF-8 fragment: fall through to navigation
-                    // exactly like the old inline handler.
-                }
-            }
+        if self.copy_mode.as_ref().is_some_and(|cm| cm.search_input.is_some())
+            && let Some(action) = self.route_search_input(bytes)
+        {
+            return action;
         }
 
         // 2. Multi-byte navigation.

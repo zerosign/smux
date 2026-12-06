@@ -549,6 +549,602 @@ impl VteDispatcher<'_> {
     }
 }
 
+impl VteDispatcher<'_> {
+    fn write_ascii_chunk_to_row(&mut self, cur_row: usize, start_idx: usize, chunk: &[u8]) {
+        let to_write = chunk.len();
+        let end_idx = start_idx + to_write;
+        let has_wide = self.grid.is_row_wide(cur_row) && {
+            (start_idx > 0 && self.grid.screen.cells[start_idx].flags == FLAG_WIDE_SPACER)
+                || (end_idx < self.grid.screen.cells.len()
+                    && self.grid.screen.cells[end_idx - 1].width == 2)
+                || self.grid.screen.cells[start_idx..end_idx]
+                    .iter()
+                    .any(|c| c.flags != 0 || c.width > 1)
+        };
+
+        if has_wide {
+            let template = self.grid.cursor.pen.ascii_template;
+            for (offset, &b) in chunk.iter().enumerate() {
+                let cell_idx = start_idx + offset;
+                self.grid.screen.break_pair_at(cell_idx);
+                let mut cell = template;
+                cell.codepoint = u32::from(b);
+                self.grid.screen.cells[cell_idx] = cell;
+            }
+        } else {
+            let mut cell = self.grid.cursor.pen.ascii_template;
+            let mut offset = 0;
+            let dst = &mut self.grid.screen.cells[start_idx..end_idx];
+            while offset + 4 <= to_write {
+                let cps = std::simd::Simd::<u8, 4>::from_slice(&chunk[offset..offset + 4])
+                    .cast::<u32>();
+                let mut c0 = cell;
+                let mut c1 = cell;
+                let mut c2 = cell;
+                let mut c3 = cell;
+                c0.codepoint = cps[0];
+                c1.codepoint = cps[1];
+                c2.codepoint = cps[2];
+                c3.codepoint = cps[3];
+                dst[offset] = c0;
+                dst[offset + 1] = c1;
+                dst[offset + 2] = c2;
+                dst[offset + 3] = c3;
+                offset += 4;
+            }
+            while offset < to_write {
+                cell.codepoint = u32::from(chunk[offset]);
+                dst[offset] = cell;
+                offset += 1;
+            }
+        }
+    }
+
+    fn wrap_cursor_for_width(&mut self, char_w: usize) {
+        if self.grid.cursor.pos.row >= self.grid.screen.height {
+            self.grid.cursor.pos.row = self.grid.screen.height.saturating_sub(1);
+        }
+        if self.grid.cursor.pos.col >= self.grid.screen.width
+            || (char_w == 2 && self.grid.cursor.pos.col + 1 >= self.grid.screen.width)
+        {
+            if char_w == 2 && self.grid.cursor.pos.col + 1 == self.grid.screen.width {
+                let pad_idx =
+                    self.grid.row_start(self.grid.cursor.pos.row) + self.grid.cursor.pos.col;
+                if pad_idx < self.grid.screen.cells.len() {
+                    self.grid.screen.cells[pad_idx] = TerminalCell::default();
+                    self.grid.host.note_sixel_span_write(
+                        self.grid.cursor.pos.row,
+                        self.grid.cursor.pos.col,
+                        self.grid.cursor.pos.col + char_w,
+                    );
+                    self.viewport.damage.mark_row(self.grid.cursor.pos.row);
+                }
+            }
+            if self.grid.modes.auto_wrap() {
+                self.grid.cursor.pos.col = 0;
+                if self.grid.cursor.pos.row == self.grid.screen.scroll_bottom {
+                    self.grid.scroll_up_one_line(self.scrollback, self.viewport);
+                } else if self.grid.cursor.pos.row + 1 < self.grid.screen.height {
+                    self.grid.cursor.pos.row += 1;
+                }
+            } else {
+                self.grid.cursor.pos.col = self.grid.screen.width.saturating_sub(char_w);
+            }
+        }
+    }
+
+    fn csi_cursor_motion(&mut self, params: &CsiParams, action: u8) -> bool {
+        match action {
+            // Cursor Position (CUP / HVP)
+            b'H' | b'f' => {
+                let row = params.get(0, 1) as usize;
+                let col = params.get(1, 1) as usize;
+                self.grid.cursor.pos.row = if self.grid.modes.origin_mode() {
+                    (self.grid.screen.scroll_top + row.saturating_sub(1))
+                        .min(self.grid.screen.scroll_bottom)
+                } else {
+                    (row.saturating_sub(1)).min(self.grid.screen.height.saturating_sub(1))
+                };
+                self.grid.cursor.pos.col =
+                    (col.saturating_sub(1)).min(self.grid.screen.width.saturating_sub(1));
+                self.viewport.cursor_col = cells(self.grid.cursor.pos.col);
+                self.viewport.cursor_row = cells(self.grid.cursor.pos.row);
+            }
+            // Cursor Up (CUU)
+            b'A' => {
+                let n = params.get(0, 1) as usize;
+                self.grid.cursor.pos.row = self.grid.cursor.pos.row.saturating_sub(n.max(1));
+                self.viewport.cursor_row = cells(self.grid.cursor.pos.row);
+            }
+            // Cursor Down (CUD) / VPR
+            b'B' | b'e' => {
+                let n = params.get(0, 1) as usize;
+                self.grid.cursor.pos.row = (self.grid.cursor.pos.row + n.max(1))
+                    .min(self.grid.screen.height.saturating_sub(1));
+                self.viewport.cursor_row = cells(self.grid.cursor.pos.row);
+            }
+            // Cursor Forward (CUF) / HPR
+            b'C' | b'a' => {
+                let n = params.get(0, 1) as usize;
+                self.grid.cursor.pos.col = (self.grid.cursor.pos.col + n.max(1))
+                    .min(self.grid.screen.width.saturating_sub(1));
+                self.viewport.cursor_col = cells(self.grid.cursor.pos.col);
+            }
+            // Cursor Back (CUB)
+            b'D' => {
+                let n = params.get(0, 1) as usize;
+                let clamped = self
+                    .grid
+                    .cursor
+                    .pos
+                    .col
+                    .min(self.grid.screen.width.saturating_sub(1));
+                self.grid.cursor.pos.col = clamped.saturating_sub(n.max(1));
+                self.viewport.cursor_col = cells(self.grid.cursor.pos.col);
+            }
+            // Cursor Next Line (CNL)
+            b'E' => {
+                let n = params.get(0, 1) as usize;
+                self.grid.cursor.pos.col = 0;
+                self.grid.cursor.pos.row = (self.grid.cursor.pos.row + n.max(1))
+                    .min(self.grid.screen.height.saturating_sub(1));
+                self.viewport.cursor_col = 0;
+                self.viewport.cursor_row = cells(self.grid.cursor.pos.row);
+            }
+            // Cursor Preceding Line (CPL)
+            b'F' => {
+                let n = params.get(0, 1) as usize;
+                self.grid.cursor.pos.col = 0;
+                self.grid.cursor.pos.row = self.grid.cursor.pos.row.saturating_sub(n.max(1));
+                self.viewport.cursor_col = 0;
+                self.viewport.cursor_row = cells(self.grid.cursor.pos.row);
+            }
+            // Cursor Character Absolute (CHA) / HPA
+            b'G' | b'\x60' => {
+                let col = params.get(0, 1) as usize;
+                self.grid.cursor.pos.col = col
+                    .saturating_sub(1)
+                    .min(self.grid.screen.width.saturating_sub(1));
+                self.viewport.cursor_col = cells(self.grid.cursor.pos.col);
+            }
+            // Line Position Absolute (VPA)
+            b'd' => {
+                let row = params.get(0, 1) as usize;
+                self.grid.cursor.pos.row = if self.grid.modes.origin_mode() {
+                    (self.grid.screen.scroll_top + row.saturating_sub(1))
+                        .min(self.grid.screen.scroll_bottom)
+                } else {
+                    row.saturating_sub(1)
+                        .min(self.grid.screen.height.saturating_sub(1))
+                };
+                self.viewport.cursor_row = cells(self.grid.cursor.pos.row);
+            }
+            // Cursor Forward Tabulation (CHT)
+            b'I' => {
+                let n = (params.get(0, 1) as usize).max(1);
+                let tab_stops = 8;
+                for _ in 0..n {
+                    let cur = self.grid.cursor.pos.col;
+                    let next = ((cur / tab_stops) + 1) * tab_stops;
+                    self.grid.cursor.pos.col = next.min(self.grid.screen.width.saturating_sub(1));
+                }
+                self.viewport.cursor_col = cells(self.grid.cursor.pos.col);
+            }
+            // Cursor Backward Tabulation (CBT)
+            b'Z' => {
+                let n = (params.get(0, 1) as usize).max(1);
+                let tab_stops = 8;
+                for _ in 0..n {
+                    let cur = self.grid.cursor.pos.col;
+                    if cur > 0 {
+                        self.grid.cursor.pos.col = ((cur - 1) / tab_stops) * tab_stops;
+                    }
+                }
+                self.viewport.cursor_col = cells(self.grid.cursor.pos.col);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn erase_in_display(&mut self, mode: u16) {
+        let w = self.grid.screen.width;
+        let h = self.grid.screen.height;
+        let cur_row = self.grid.cursor.pos.row;
+        let cur_col = self.grid.cursor.pos.col;
+        match mode {
+            0 => {
+                self.grid.erase_row_cols(cur_row, cur_col..w, self.viewport);
+                for r in (cur_row + 1)..h {
+                    self.grid.erase_row_cols(r, 0..w, self.viewport);
+                }
+            }
+            1 => {
+                for r in 0..cur_row {
+                    self.grid.erase_row_cols(r, 0..w, self.viewport);
+                }
+                self.grid
+                    .erase_row_cols(cur_row, 0..(cur_col + 1), self.viewport);
+            }
+            2 => {
+                let empty = self.grid.erase_cell();
+                self.grid.reset_row_map();
+                self.grid.screen.cells.fill(empty);
+                self.grid.extras.clear_screen_cells();
+                self.grid.clear_all_wide();
+                self.viewport.damage.mark_all(h);
+            }
+            3 => self.scrollback.clear(),
+            _ => {}
+        }
+    }
+
+    fn csi_erase_and_scroll(&mut self, params: &CsiParams, is_private: bool, action: u8) -> bool {
+        match action {
+            // Erase in Display (ED)
+            b'J' => self.erase_in_display(params.get(0, 0)),
+            // Erase in Line (EL)
+            b'K' => {
+                let w = self.grid.screen.width;
+                let cur_row = self.grid.cursor.pos.row;
+                let cur_col = self.grid.cursor.pos.col.min(w.saturating_sub(1));
+                match params.get(0, 0) {
+                    0 => self.grid.erase_row_cols(cur_row, cur_col..w, self.viewport),
+                    1 => self
+                        .grid
+                        .erase_row_cols(cur_row, 0..(cur_col + 1), self.viewport),
+                    2 => self.grid.erase_row_cols(cur_row, 0..w, self.viewport),
+                    _ => {}
+                }
+            }
+            // Set Scrolling Region (DECSTBM)
+            b'r' if !is_private => {
+                let top = params.get(0, 1) as usize;
+                let bot = params.get(1, cells(self.grid.screen.height)) as usize;
+                let top = if top == 0 { 0 } else { top.saturating_sub(1) }
+                    .min(self.grid.screen.height.saturating_sub(1));
+                let bot = if bot == 0 {
+                    self.grid.screen.height.saturating_sub(1)
+                } else {
+                    bot.saturating_sub(1)
+                }
+                .min(self.grid.screen.height.saturating_sub(1));
+                if top < bot {
+                    self.grid.screen.scroll_top = top;
+                    self.grid.screen.scroll_bottom = bot;
+                } else {
+                    self.grid.screen.scroll_top = 0;
+                    self.grid.screen.scroll_bottom = self.grid.screen.height.saturating_sub(1);
+                }
+                self.grid.cursor.pos.row = 0;
+                self.grid.cursor.pos.col = 0;
+                self.viewport.cursor_col = 0;
+                self.viewport.cursor_row = 0;
+            }
+            // Scroll Up (SU)
+            b'S' => {
+                let n = params.get(0, 1) as usize;
+                let top = self.grid.screen.scroll_top;
+                let bot = self.grid.screen.scroll_bottom;
+                self.grid
+                    .scroll_up_region(top, bot, n.max(1), self.scrollback, self.viewport);
+            }
+            // Scroll Down (SD)
+            b'T' => {
+                let n = params.get(0, 1) as usize;
+                let top = self.grid.screen.scroll_top;
+                let bot = self.grid.screen.scroll_bottom;
+                self.grid
+                    .scroll_down_region(top, bot, n.max(1), self.viewport);
+            }
+            // Insert Line (IL)
+            b'L' => {
+                let n = (params.get(0, 1) as usize).max(1);
+                let cur = self.grid.cursor.pos.row;
+                if cur >= self.grid.screen.scroll_top && cur <= self.grid.screen.scroll_bottom {
+                    let bot = self.grid.screen.scroll_bottom;
+                    self.grid.scroll_down_region(cur, bot, n, self.viewport);
+                }
+            }
+            // Delete Line (DL)
+            b'M' => {
+                let n = (params.get(0, 1) as usize).max(1);
+                let cur = self.grid.cursor.pos.row;
+                if cur >= self.grid.screen.scroll_top && cur <= self.grid.screen.scroll_bottom {
+                    let bot = self.grid.screen.scroll_bottom;
+                    self.grid.delete_line_region(cur, bot, n, self.viewport);
+                }
+            }
+            // Erase Character (ECH)
+            b'X' => {
+                let n = (params.get(0, 1) as usize).max(1);
+                let cur = self.grid.cursor.pos.col;
+                let end = (cur + n).min(self.grid.screen.width);
+                self.grid
+                    .erase_row_cols(self.grid.cursor.pos.row, cur..end, self.viewport);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn csi_dch_ich(&mut self, params: &CsiParams, action: u8) -> bool {
+        let n = (params.get(0, 1) as usize).max(1);
+        let row = self.grid.cursor.pos.row;
+        let row_start = self.grid.row_start(row);
+        let cur = self
+            .grid
+            .screen
+            .snap_col_to_pair_start(row, self.grid.cursor.pos.col);
+        let w = self.grid.screen.width;
+        if cur >= w {
+            return matches!(action, b'P' | b'@');
+        }
+        match action {
+            b'P' => {
+                let mut shift = n.min(w - cur);
+                if cur + shift < w && self.grid.screen.is_spacer_at(row, cur + shift) {
+                    shift += 1;
+                }
+                let src = row_start + cur + shift;
+                let dst = row_start + cur;
+                let count = w - cur - shift;
+                if count > 0 {
+                    self.grid.screen.cells.copy_within(src..src + count, dst);
+                }
+                let empty = self.grid.erase_cell();
+                for c in &mut self.grid.screen.cells[dst + count..row_start + w] {
+                    *c = empty;
+                }
+                self.grid.host.note_sixel_span_write(row, cur, w);
+                self.viewport.damage.mark_row(row);
+                true
+            }
+            b'@' => {
+                let shift = n.min(w - cur);
+                let count = w - cur - shift;
+                let src = row_start + cur;
+                let dst = row_start + cur + shift;
+                if count > 0 {
+                    self.grid.screen.cells.copy_within(src..src + count, dst);
+                    self.grid.screen.truncate_row_edge(row);
+                }
+                let empty = self.grid.erase_cell();
+                for c in &mut self.grid.screen.cells[src..src + shift] {
+                    *c = empty;
+                }
+                self.grid.host.note_sixel_span_write(row, cur, w);
+                self.viewport.damage.mark_row(row);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn csi_queries(
+        &mut self,
+        params: &CsiParams,
+        intermediates: &[u8],
+        is_private: bool,
+        action: u8,
+    ) -> bool {
+        match action {
+            // XTWINOPS - Window Operations
+            b't' => {
+                match params.get(0, 0) {
+                    14 => {
+                        let (pw, ph) = self.grid.cell_px.grid_pixels(self.grid.screen.size());
+                        let resp = format!("\x1b[4;{ph};{pw}t");
+                        self.write_pty_response(resp.as_bytes());
+                    }
+                    16 => {
+                        let resp = format!(
+                            "\x1b[6;{};{}t",
+                            self.grid.cell_px.height, self.grid.cell_px.width
+                        );
+                        self.write_pty_response(resp.as_bytes());
+                    }
+                    18 => {
+                        let resp = format!(
+                            "\x1b[8;{};{}t",
+                            self.grid.screen.height, self.grid.screen.width
+                        );
+                        self.write_pty_response(resp.as_bytes());
+                    }
+                    _ => {}
+                }
+                true
+            }
+            // Primary / Secondary Device Attributes (DA1 / DA2)
+            b'c' => {
+                if params.has_prefix(b'>') || intermediates.first() == Some(&b'>') {
+                    self.write_pty_response(b"\x1b[>0;10;0c");
+                    log::trace!(
+                        "Replied to DA2 query from PTY fd {}",
+                        self.grid.pty_master_fd
+                    );
+                } else {
+                    self.write_pty_response(b"\x1b[?62;1;2;4;6;9;15;22c");
+                    log::trace!(
+                        "Replied to DA1 query from PTY fd {}",
+                        self.grid.pty_master_fd
+                    );
+                }
+                true
+            }
+            // Device Status Report (DSR / CPR - \x1b[5n, \x1b[6n, \x1b[?996n)
+            b'n' => {
+                let code = params.get(0, 0);
+                if is_private && code == 996 {
+                    let scheme = if self.grid.host.is_light_theme() { 2 } else { 1 };
+                    let response = format!("\x1b[?997;{scheme}n");
+                    self.write_pty_response(response.as_bytes());
+                } else if code == 5 {
+                    self.write_pty_response(b"\x1b[0n");
+                    log::trace!(
+                        "Replied to DSR 5n status query from PTY fd {}",
+                        self.grid.pty_master_fd
+                    );
+                } else if code == 6 {
+                    let col = self
+                        .grid
+                        .cursor
+                        .pos
+                        .col
+                        .min(self.grid.screen.width.saturating_sub(1))
+                        + 1;
+                    let response = if is_private {
+                        format!("\x1b[?{};{}R", self.grid.cursor.pos.row + 1, col)
+                    } else {
+                        format!("\x1b[{};{}R", self.grid.cursor.pos.row + 1, col)
+                    };
+                    self.write_pty_response(response.as_bytes());
+                    log::trace!(
+                        "Replied to CPR query from PTY fd {}: {}",
+                        self.grid.pty_master_fd,
+                        response
+                    );
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn csi_style_and_reset(
+        &mut self,
+        params: &CsiParams,
+        intermediates: &[u8],
+        is_private: bool,
+        action: u8,
+    ) -> bool {
+        match action {
+            // DECSCUSR - Set Cursor Style (\x1b[n q)
+            b'q' if intermediates.first() == Some(&b' ') => {
+                if let Some((shape, blink)) = match params.get(0, 1) {
+                    1 => Some((crate::cursor::CursorShape::Block, true)),
+                    2 => Some((crate::cursor::CursorShape::Block, false)),
+                    3 => Some((crate::cursor::CursorShape::Underline, true)),
+                    4 => Some((crate::cursor::CursorShape::Underline, false)),
+                    5 => Some((crate::cursor::CursorShape::Bar, true)),
+                    6 => Some((crate::cursor::CursorShape::Bar, false)),
+                    _ => None,
+                } {
+                    self.grid.cursor.style.shape = shape;
+                    self.grid.cursor.style.deccsusr_blink = blink;
+                }
+                true
+            }
+            // XTVERSION (\x1b[>0q)
+            b'q' if intermediates.first() == Some(&b'>') => {
+                self.write_pty_response(b"\x1bP>|smux(0.1)\x1b\\");
+                true
+            }
+            // Soft Terminal Reset (DECSTR: \x1b[!p)
+            b'p' if intermediates.first() == Some(&b'!') || params.has_prefix(b'!') => {
+                self.grid.screen.scroll_top = 0;
+                self.grid.screen.scroll_bottom = self.grid.screen.height.saturating_sub(1);
+                // Cursor position is NOT changed by DECSTR per VT510 specification.
+                self.grid.cursor.saved_pos = crate::bsp::GridPos::ZERO;
+                self.grid.cursor.saved_pen = Pen::DEFAULT;
+                self.grid.cursor.pen = Pen::DEFAULT;
+                self.grid.cursor.style = CursorStyle::DEFAULT;
+                self.grid.charset.reset();
+                self.grid.modes.reset_soft();
+                self.grid.update_fast_ascii_flag();
+                true
+            }
+            // DECRQM — Request Mode (DEC Private Mode: \x1b[? Ps $ p)
+            b'p' if intermediates.first() == Some(&b'$') && is_private => {
+                let mode = params.get(0, 0);
+                let is_known = matches!(mode, 25 | 47 | 1047 | 1049)
+                    || TerminalModes::dec_mode_bit(mode).is_some();
+                let state = if is_known {
+                    if self.dec_mode_value(mode) { 1 } else { 2 }
+                } else {
+                    0
+                };
+                let response = format!("\x1b[?{mode};{state}$y");
+                self.write_pty_response(response.as_bytes());
+                log::trace!("Replied to DECRQM query for mode {mode} -> state {state}");
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn csi_modes_and_cursor_stack(
+        &mut self,
+        params: &CsiParams,
+        intermediates: &[u8],
+        is_private: bool,
+        action: u8,
+    ) -> bool {
+        match action {
+            b's' if !is_private && intermediates.is_empty() => self.grid.cursor.save(),
+            b's' if is_private => {
+                for &mode in params.used() {
+                    let value = self.dec_mode_value(mode);
+                    self.grid.modes.xtsave(mode, value);
+                }
+            }
+            b'u' if !is_private
+                && !params.has_prefix(b'>')
+                && !params.has_prefix(b'<')
+                && !params.has_prefix(b'=')
+                && intermediates.is_empty() =>
+            {
+                self.grid.cursor.restore(self.grid.screen.size());
+                self.viewport.sync_cursor(self.grid.cursor.pos);
+            }
+            b'u' if is_private && params.is_empty() => {
+                let flags = self.grid.modes.kitty_query_flags();
+                let response = format!("\x1b[?{flags}u");
+                self.write_pty_response(response.as_bytes());
+                log::trace!(
+                    "Replied to Kitty keyboard query from PTY fd {}: {}",
+                    self.grid.pty_master_fd,
+                    response
+                );
+            }
+            b'u' if is_private => {
+                for &mode in params.used() {
+                    if let Some(saved) = self.grid.modes.xtrestore(mode) {
+                        self.set_dec_mode(mode, saved);
+                    }
+                }
+            }
+            b'u' if params.has_prefix(b'>') || intermediates.first() == Some(&b'>') => {
+                self.grid.modes.kitty_push(param(params.get(0, 0)));
+            }
+            b'u' if params.has_prefix(b'<') || intermediates.first() == Some(&b'<') => {
+                self.grid.modes.kitty_pop(params.get(0, 1).max(1) as usize);
+            }
+            b'u' if params.has_prefix(b'=') || intermediates.first() == Some(&b'=') => {
+                self.grid
+                    .modes
+                    .kitty_set(param(params.get(0, 0)), params.get(1, 1));
+            }
+            b'h' | b'l' if is_private => {
+                let set = action == b'h';
+                for &mode in params.used() {
+                    self.set_dec_mode(mode, set);
+                }
+            }
+            b'h' | b'l' if !is_private => {
+                if params.used().contains(&4) {
+                    self.grid
+                        .modes
+                        .set_bit(mode_bits::INSERT_MODE, action == b'h');
+                    self.grid.update_fast_ascii_flag();
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
 impl TerminalHandler for VteDispatcher<'_> {
     #[inline]
     fn print_ascii_run(&mut self, mut text: &[u8]) {
@@ -573,11 +1169,7 @@ impl TerminalHandler for VteDispatcher<'_> {
                 }
             }
 
-            let avail = self
-                .grid
-                .screen
-                .width
-                .saturating_sub(self.grid.cursor.pos.col);
+            let avail = self.grid.screen.width.saturating_sub(self.grid.cursor.pos.col);
             if avail == 0 {
                 break;
             }
@@ -587,65 +1179,9 @@ impl TerminalHandler for VteDispatcher<'_> {
             text = &text[to_write..];
 
             let cur_row = self.grid.cursor.pos.row;
-            let r_start = self.grid.row_start(cur_row);
-            let start_idx = r_start + self.grid.cursor.pos.col;
-            let end_idx = start_idx + to_write;
-
-            if end_idx <= self.grid.screen.cells.len() {
-                // Ahead-of-time check: does this row contain any wide characters?
-                let has_wide = self.grid.is_row_wide(cur_row) && {
-                    if (start_idx > 0
-                        && self.grid.screen.cells[start_idx].flags == FLAG_WIDE_SPACER)
-                        || (end_idx < self.grid.screen.cells.len()
-                            && self.grid.screen.cells[end_idx - 1].width == 2)
-                    {
-                        true
-                    } else {
-                        self.grid.screen.cells[start_idx..end_idx]
-                            .iter()
-                            .any(|c| c.flags != 0 || c.width > 1)
-                    }
-                };
-
-                if has_wide {
-                    // Safe fallback for wide-character overwrites: break_pair_at
-                    // wipes any fully/partially covered pair before the 1-width store.
-                    let template = self.grid.cursor.pen.ascii_template;
-                    for (offset, &b) in chunk.iter().enumerate() {
-                        let cell_idx = start_idx + offset;
-                        self.grid.screen.break_pair_at(cell_idx);
-                        let mut cell = template;
-                        cell.codepoint = u32::from(b);
-                        self.grid.screen.cells[cell_idx] = cell;
-                    }
-                } else {
-                    // Explicit std::simd 4-lane u8 -> u32 widening into pre-computed Pen template
-                    let mut cell = self.grid.cursor.pen.ascii_template;
-                    let mut offset = 0;
-                    let dst = &mut self.grid.screen.cells[start_idx..end_idx];
-                    while offset + 4 <= to_write {
-                        let cps = std::simd::Simd::<u8, 4>::from_slice(&chunk[offset..offset + 4])
-                            .cast::<u32>();
-                        let mut c0 = cell;
-                        let mut c1 = cell;
-                        let mut c2 = cell;
-                        let mut c3 = cell;
-                        c0.codepoint = cps[0];
-                        c1.codepoint = cps[1];
-                        c2.codepoint = cps[2];
-                        c3.codepoint = cps[3];
-                        dst[offset] = c0;
-                        dst[offset + 1] = c1;
-                        dst[offset + 2] = c2;
-                        dst[offset + 3] = c3;
-                        offset += 4;
-                    }
-                    while offset < to_write {
-                        cell.codepoint = u32::from(chunk[offset]);
-                        dst[offset] = cell;
-                        offset += 1;
-                    }
-                }
+            let start_idx = self.grid.row_start(cur_row) + self.grid.cursor.pos.col;
+            if start_idx + to_write <= self.grid.screen.cells.len() {
+                self.write_ascii_chunk_to_row(cur_row, start_idx, chunk);
 
                 self.grid.host.note_sixel_span_write(
                     cur_row,
@@ -739,39 +1275,7 @@ impl TerminalHandler for VteDispatcher<'_> {
             return;
         }
         self.grid.extras.clear_pending_zwj();
-
-        if self.grid.cursor.pos.row >= self.grid.screen.height {
-            self.grid.cursor.pos.row = self.grid.screen.height.saturating_sub(1);
-        }
-        if self.grid.cursor.pos.col >= self.grid.screen.width
-            || (char_w == 2 && self.grid.cursor.pos.col + 1 >= self.grid.screen.width)
-        {
-            if char_w == 2 && self.grid.cursor.pos.col + 1 == self.grid.screen.width {
-                // Wide char cannot fit in the final column; blank it out before wrapping
-                let pad_idx =
-                    self.grid.row_start(self.grid.cursor.pos.row) + self.grid.cursor.pos.col;
-                if pad_idx < self.grid.screen.cells.len() {
-                    self.grid.screen.cells[pad_idx] = TerminalCell::default();
-                    self.grid.host.note_sixel_span_write(
-                self.grid.cursor.pos.row,
-                self.grid.cursor.pos.col,
-                self.grid.cursor.pos.col + char_w,
-            );
-            self.viewport.damage.mark_row(self.grid.cursor.pos.row);
-                }
-            }
-            if self.grid.modes.auto_wrap() {
-                // Auto-wrap to next line
-                self.grid.cursor.pos.col = 0;
-                if self.grid.cursor.pos.row == self.grid.screen.scroll_bottom {
-                    self.grid.scroll_up_one_line(self.scrollback, self.viewport);
-                } else if self.grid.cursor.pos.row + 1 < self.grid.screen.height {
-                    self.grid.cursor.pos.row += 1;
-                }
-            } else {
-                self.grid.cursor.pos.col = self.grid.screen.width.saturating_sub(char_w);
-            }
-        }
+        self.wrap_cursor_for_width(char_w);
 
         let r_start = self.grid.row_start(self.grid.cursor.pos.row);
         let idx = r_start + self.grid.cursor.pos.col;
@@ -902,315 +1406,18 @@ impl TerminalHandler for VteDispatcher<'_> {
 
     fn csi_dispatch(&mut self, params: &CsiParams, intermediates: &[u8], action: u8) {
         let is_private = params.has_prefix(b'?') || intermediates.first() == Some(&b'?');
+        if self.csi_cursor_motion(params, action)
+            || self.csi_erase_and_scroll(params, is_private, action)
+            || self.csi_dch_ich(params, action)
+            || self.csi_queries(params, intermediates, is_private, action)
+            || self.csi_style_and_reset(params, intermediates, is_private, action)
+            || self.csi_modes_and_cursor_stack(params, intermediates, is_private, action)
+        {
+            self.sync_cursor();
+            return;
+        }
 
         match action {
-            // Cursor Position (CUP / HVP)
-            b'H' | b'f' => {
-                let row = params.get(0, 1) as usize;
-                let col = params.get(1, 1) as usize;
-                self.grid.cursor.pos.row = if self.grid.modes.origin_mode() {
-                    (self.grid.screen.scroll_top + row.saturating_sub(1))
-                        .min(self.grid.screen.scroll_bottom)
-                } else {
-                    (row.saturating_sub(1)).min(self.grid.screen.height.saturating_sub(1))
-                };
-                self.grid.cursor.pos.col =
-                    (col.saturating_sub(1)).min(self.grid.screen.width.saturating_sub(1));
-                self.viewport.cursor_col = cells(self.grid.cursor.pos.col);
-                self.viewport.cursor_row = cells(self.grid.cursor.pos.row);
-            }
-            // Cursor Up (CUU)
-            b'A' => {
-                let n = params.get(0, 1) as usize;
-                self.grid.cursor.pos.row = self.grid.cursor.pos.row.saturating_sub(n.max(1));
-                self.viewport.cursor_row = cells(self.grid.cursor.pos.row);
-            }
-            // Cursor Down (CUD) / VPR
-            b'B' | b'e' => {
-                let n = params.get(0, 1) as usize;
-                self.grid.cursor.pos.row = (self.grid.cursor.pos.row + n.max(1))
-                    .min(self.grid.screen.height.saturating_sub(1));
-                self.viewport.cursor_row = cells(self.grid.cursor.pos.row);
-            }
-            // Cursor Forward (CUF) / HPR
-            b'C' | b'a' => {
-                let n = params.get(0, 1) as usize;
-                self.grid.cursor.pos.col = (self.grid.cursor.pos.col + n.max(1))
-                    .min(self.grid.screen.width.saturating_sub(1));
-                self.viewport.cursor_col = cells(self.grid.cursor.pos.col);
-            }
-            // Cursor Back (CUB)
-            b'D' => {
-                let n = params.get(0, 1) as usize;
-                let clamped = self
-                    .grid
-                    .cursor
-                    .pos
-                    .col
-                    .min(self.grid.screen.width.saturating_sub(1));
-                self.grid.cursor.pos.col = clamped.saturating_sub(n.max(1));
-                self.viewport.cursor_col = cells(self.grid.cursor.pos.col);
-            }
-            // Cursor Next Line (CNL)
-            b'E' => {
-                let n = params.get(0, 1) as usize;
-                self.grid.cursor.pos.col = 0;
-                self.grid.cursor.pos.row = (self.grid.cursor.pos.row + n.max(1))
-                    .min(self.grid.screen.height.saturating_sub(1));
-                self.viewport.cursor_col = 0;
-                self.viewport.cursor_row = cells(self.grid.cursor.pos.row);
-            }
-            // Cursor Preceding Line (CPL)
-            b'F' => {
-                let n = params.get(0, 1) as usize;
-                self.grid.cursor.pos.col = 0;
-                self.grid.cursor.pos.row = self.grid.cursor.pos.row.saturating_sub(n.max(1));
-                self.viewport.cursor_col = 0;
-                self.viewport.cursor_row = cells(self.grid.cursor.pos.row);
-            }
-            // Erase in Display (ED)
-            b'J' => {
-                let w = self.grid.screen.width;
-                let h = self.grid.screen.height;
-                let cur_row = self.grid.cursor.pos.row;
-                let cur_col = self.grid.cursor.pos.col;
-                match params.get(0, 0) {
-                    0 => {
-                        self.grid.erase_row_cols(cur_row, cur_col..w, self.viewport);
-                        for r in (cur_row + 1)..h {
-                            self.grid.erase_row_cols(r, 0..w, self.viewport);
-                        }
-                    }
-                    1 => {
-                        for r in 0..cur_row {
-                            self.grid.erase_row_cols(r, 0..w, self.viewport);
-                        }
-                        self.grid
-                            .erase_row_cols(cur_row, 0..(cur_col + 1), self.viewport);
-                    }
-                    2 => {
-                        let empty = self.grid.erase_cell();
-                        self.grid.reset_row_map();
-                        self.grid.screen.cells.fill(empty);
-                        self.grid.extras.clear_screen_cells();
-                        self.grid.clear_all_wide();
-                        self.viewport.damage.mark_all(h);
-                    }
-                    3 => self.scrollback.clear(),
-                    _ => {}
-                }
-            }
-            // Erase in Line (EL)
-            b'K' => {
-                let w = self.grid.screen.width;
-                let cur_row = self.grid.cursor.pos.row;
-                let cur_col = self.grid.cursor.pos.col.min(w.saturating_sub(1));
-                match params.get(0, 0) {
-                    0 => self.grid.erase_row_cols(cur_row, cur_col..w, self.viewport),
-                    1 => self
-                        .grid
-                        .erase_row_cols(cur_row, 0..(cur_col + 1), self.viewport),
-                    2 => self.grid.erase_row_cols(cur_row, 0..w, self.viewport),
-                    _ => {}
-                }
-            }
-            // Cursor Character Absolute (CHA) / HPA
-            b'G' | b'\x60' => {
-                let col = params.get(0, 1) as usize;
-                self.grid.cursor.pos.col = col
-                    .saturating_sub(1)
-                    .min(self.grid.screen.width.saturating_sub(1));
-                self.viewport.cursor_col = cells(self.grid.cursor.pos.col);
-            }
-            // Line Position Absolute (VPA)
-            b'd' => {
-                let row = params.get(0, 1) as usize;
-                self.grid.cursor.pos.row = if self.grid.modes.origin_mode() {
-                    (self.grid.screen.scroll_top + row.saturating_sub(1))
-                        .min(self.grid.screen.scroll_bottom)
-                } else {
-                    row.saturating_sub(1)
-                        .min(self.grid.screen.height.saturating_sub(1))
-                };
-                self.viewport.cursor_row = cells(self.grid.cursor.pos.row);
-            }
-            // Set Scrolling Region (DECSTBM)
-            b'r' if !is_private => {
-                let top = params.get(0, 1) as usize;
-                let bot = params.get(1, cells(self.grid.screen.height)) as usize;
-                let top = if top == 0 { 0 } else { top.saturating_sub(1) }
-                    .min(self.grid.screen.height.saturating_sub(1));
-                let bot = if bot == 0 {
-                    self.grid.screen.height.saturating_sub(1)
-                } else {
-                    bot.saturating_sub(1)
-                }
-                .min(self.grid.screen.height.saturating_sub(1));
-                if top < bot {
-                    self.grid.screen.scroll_top = top;
-                    self.grid.screen.scroll_bottom = bot;
-                } else {
-                    self.grid.screen.scroll_top = 0;
-                    self.grid.screen.scroll_bottom = self.grid.screen.height.saturating_sub(1);
-                }
-                self.grid.cursor.pos.row = 0;
-                self.grid.cursor.pos.col = 0;
-                self.viewport.cursor_col = 0;
-                self.viewport.cursor_row = 0;
-            }
-            // Scroll Up (SU)
-            b'S' => {
-                let n = params.get(0, 1) as usize;
-                let top = self.grid.screen.scroll_top;
-                let bot = self.grid.screen.scroll_bottom;
-                self.grid
-                    .scroll_up_region(top, bot, n.max(1), self.scrollback, self.viewport);
-            }
-            // Scroll Down (SD)
-            b'T' => {
-                let n = params.get(0, 1) as usize;
-                let top = self.grid.screen.scroll_top;
-                let bot = self.grid.screen.scroll_bottom;
-                self.grid
-                    .scroll_down_region(top, bot, n.max(1), self.viewport);
-            }
-            // Insert Line (IL)
-            b'L' => {
-                let n = (params.get(0, 1) as usize).max(1);
-                let cur = self.grid.cursor.pos.row;
-                if cur >= self.grid.screen.scroll_top && cur <= self.grid.screen.scroll_bottom {
-                    let bot = self.grid.screen.scroll_bottom;
-                    self.grid.scroll_down_region(cur, bot, n, self.viewport);
-                }
-            }
-            // Delete Line (DL)
-            b'M' => {
-                let n = (params.get(0, 1) as usize).max(1);
-                let cur = self.grid.cursor.pos.row;
-                if cur >= self.grid.screen.scroll_top && cur <= self.grid.screen.scroll_bottom {
-                    let bot = self.grid.screen.scroll_bottom;
-                    self.grid.delete_line_region(cur, bot, n, self.viewport);
-                }
-            }
-            // Erase Character (ECH)
-            b'X' => {
-                let n = (params.get(0, 1) as usize).max(1);
-                let cur = self.grid.cursor.pos.col;
-                let end = (cur + n).min(self.grid.screen.width);
-                // erase_row_cols performs pair_closed_range expansion (docs/60 Phase D).
-                self.grid
-                    .erase_row_cols(self.grid.cursor.pos.row, cur..end, self.viewport);
-            }
-            // Cursor Forward Tabulation (CHT)
-            b'I' => {
-                let n = (params.get(0, 1) as usize).max(1);
-                let tab_stops = 8;
-                for _ in 0..n {
-                    let cur = self.grid.cursor.pos.col;
-                    let next = ((cur / tab_stops) + 1) * tab_stops;
-                    self.grid.cursor.pos.col = next.min(self.grid.screen.width.saturating_sub(1));
-                }
-                self.viewport.cursor_col = cells(self.grid.cursor.pos.col);
-            }
-            // Cursor Backward Tabulation (CBT)
-            b'Z' => {
-                let n = (params.get(0, 1) as usize).max(1);
-                let tab_stops = 8;
-                for _ in 0..n {
-                    let cur = self.grid.cursor.pos.col;
-                    if cur > 0 {
-                        self.grid.cursor.pos.col = ((cur - 1) / tab_stops) * tab_stops;
-                    }
-                }
-                self.viewport.cursor_col = cells(self.grid.cursor.pos.col);
-            }
-            // XTWINOPS - Window Operations
-            b't' => {
-                let code = params.get(0, 0);
-                match code {
-                    14 => {
-                        let (pw, ph) = self.grid.cell_px.grid_pixels(self.grid.screen.size());
-                        let resp = format!("\x1b[4;{ph};{pw}t");
-                        self.write_pty_response(resp.as_bytes());
-                    }
-                    16 => {
-                        let resp = format!(
-                            "\x1b[6;{};{}t",
-                            self.grid.cell_px.height, self.grid.cell_px.width
-                        );
-                        self.write_pty_response(resp.as_bytes());
-                    }
-                    18 => {
-                        let resp = format!(
-                            "\x1b[8;{};{}t",
-                            self.grid.screen.height, self.grid.screen.width
-                        );
-                        self.write_pty_response(resp.as_bytes());
-                    }
-                    _ => {}
-                }
-            }
-            // Delete Character (DCH)
-            b'P' => {
-                let n = (params.get(0, 1) as usize).max(1);
-                let row = self.grid.cursor.pos.row;
-                let row_start = self.grid.row_start(row);
-                // Pair-atomic span (docs/60 Phase D): never start inside a pair…
-                let cur = self
-                    .grid
-                    .screen
-                    .snap_col_to_pair_start(row, self.grid.cursor.pos.col);
-                let w = self.grid.screen.width;
-                if cur < w {
-                    // …and never end between a primary and its spacer.
-                    let mut shift = n.min(w - cur);
-                    if cur + shift < w && self.grid.screen.is_spacer_at(row, cur + shift) {
-                        shift += 1;
-                    }
-                    let src = row_start + cur + shift;
-                    let dst = row_start + cur;
-                    let count = w - cur - shift;
-                    if count > 0 {
-                        self.grid.screen.cells.copy_within(src..src + count, dst);
-                    }
-                    let empty = self.grid.erase_cell();
-                    for c in &mut self.grid.screen.cells[dst + count..row_start + w] {
-                        *c = empty;
-                    }
-                    self.grid.host.note_sixel_span_write(row, cur, w);
-                    self.viewport.damage.mark_row(row);
-                }
-            }
-            // Insert Character (ICH)
-            b'@' => {
-                let n = (params.get(0, 1) as usize).max(1);
-                let row = self.grid.cursor.pos.row;
-                let row_start = self.grid.row_start(row);
-                // Pair-atomic boundary: never start inside a pair (docs/60 Phase D).
-                let cur = self
-                    .grid
-                    .screen
-                    .snap_col_to_pair_start(row, self.grid.cursor.pos.col);
-                let w = self.grid.screen.width;
-                if cur < w {
-                    let shift = n.min(w - cur);
-                    let count = w - cur - shift;
-                    let src = row_start + cur;
-                    let dst = row_start + cur + shift;
-                    if count > 0 {
-                        self.grid.screen.cells.copy_within(src..src + count, dst);
-                        // A pair pushed off the row edge loses its spacer half: the clipped
-                        // primary is blanked (same rule as resize_matrix, O(1)).
-                        self.grid.screen.truncate_row_edge(row);
-                    }
-                    let empty = self.grid.erase_cell();
-                    for c in &mut self.grid.screen.cells[src..src + shift] {
-                        *c = empty;
-                    }
-                    self.grid.host.note_sixel_span_write(row, cur, w);
-                    self.viewport.damage.mark_row(row);
-                }
-            }
             // SGR (Select Graphic Rendition) - Colors & Attributes
             b'm' if params.has_prefix(b'>') => {
                 // xterm modifyOtherKeys: CSI > 4 ; <mode> m
@@ -1237,205 +1444,6 @@ impl TerminalHandler for VteDispatcher<'_> {
                     }
                 }
             }
-            // Primary / Secondary Device Attributes (DA1 / DA2)
-            b'c' => {
-                if params.has_prefix(b'>') || intermediates.first() == Some(&b'>') {
-                    let response = b"\x1b[>0;10;0c";
-                    self.write_pty_response(response);
-                    log::trace!(
-                        "Replied to DA2 query from PTY fd {}",
-                        self.grid.pty_master_fd
-                    );
-                } else {
-                    let response = b"\x1b[?62;1;2;4;6;9;15;22c";
-                    self.write_pty_response(response);
-                    log::trace!(
-                        "Replied to DA1 query from PTY fd {}",
-                        self.grid.pty_master_fd
-                    );
-                }
-            }
-            // Device Status Report (DSR / CPR - \x1b[5n, \x1b[6n, \x1b[?996n)
-            b'n' => {
-                let code = params.get(0, 0);
-                if is_private && code == 996 {
-                    let scheme = if self.grid.host.is_light_theme() {
-                        2
-                    } else {
-                        1
-                    };
-                    let response = format!("\x1b[?997;{scheme}n");
-                    self.write_pty_response(response.as_bytes());
-                } else if code == 5 {
-                    let response = b"\x1b[0n";
-                    self.write_pty_response(response);
-                    log::trace!(
-                        "Replied to DSR 5n status query from PTY fd {}",
-                        self.grid.pty_master_fd
-                    );
-                } else if code == 6 {
-                    let col = self
-                        .grid
-                        .cursor
-                        .pos
-                        .col
-                        .min(self.grid.screen.width.saturating_sub(1))
-                        + 1;
-                    let response = if is_private {
-                        format!("\x1b[?{};{}R", self.grid.cursor.pos.row + 1, col)
-                    } else {
-                        format!("\x1b[{};{}R", self.grid.cursor.pos.row + 1, col)
-                    };
-                    self.write_pty_response(response.as_bytes());
-                    log::trace!(
-                        "Replied to CPR query from PTY fd {}: {}",
-                        self.grid.pty_master_fd,
-                        response
-                    );
-                }
-            }
-            // Save Cursor (ANSI.SYS / SCO: \x1b[s)
-            b's' if !is_private && intermediates.is_empty() => {
-                self.grid.cursor.save();
-            }
-            // XTSAVE (\x1b[? Ps s): save current DEC private mode values
-            b's' if is_private => {
-                for &mode in params.used() {
-                    let value = self.dec_mode_value(mode);
-                    self.grid.modes.xtsave(mode, value);
-                }
-            }
-            // Restore Cursor (ANSI.SYS / SCO: \x1b[u)
-            b'u' if !is_private
-                && !params.has_prefix(b'>')
-                && !params.has_prefix(b'<')
-                && !params.has_prefix(b'=')
-                && intermediates.is_empty() =>
-            {
-                self.grid.cursor.restore(self.grid.screen.size());
-                self.viewport.sync_cursor(self.grid.cursor.pos);
-            }
-            // Kitty keyboard protocol query (\x1b[?u — no parameters)
-            b'u' if is_private && params.is_empty() => {
-                let flags = self.grid.modes.kitty_query_flags();
-                let response = format!("\x1b[?{flags}u");
-                self.write_pty_response(response.as_bytes());
-                log::trace!(
-                    "Replied to Kitty keyboard query from PTY fd {}: {}",
-                    self.grid.pty_master_fd,
-                    response
-                );
-            }
-            // XTRESTORE (\x1b[? Ps u): restore saved DEC private mode values
-            b'u' if is_private => {
-                for &mode in params.used() {
-                    if let Some(saved) = self.grid.modes.xtrestore(mode) {
-                        self.set_dec_mode(mode, saved);
-                    }
-                }
-            }
-            // Kitty keyboard protocol stack push/pop/set (CSI > flags u | CSI < n u | CSI = flags ; mode u)
-            b'u' if params.has_prefix(b'>') || intermediates.first() == Some(&b'>') => {
-                self.grid.modes.kitty_push(param(params.get(0, 0)));
-            }
-            b'u' if params.has_prefix(b'<') || intermediates.first() == Some(&b'<') => {
-                self.grid.modes.kitty_pop(params.get(0, 1).max(1) as usize);
-            }
-            b'u' if params.has_prefix(b'=') || intermediates.first() == Some(&b'=') => {
-                self.grid
-                    .modes
-                    .kitty_set(param(params.get(0, 0)), params.get(1, 1));
-            }
-            // Mode Set/Reset (DECSET / DECRST)
-            b'h' if is_private => {
-                for &mode in params.used() {
-                    self.set_dec_mode(mode, true);
-                }
-            }
-            b'l' if is_private => {
-                for &mode in params.used() {
-                    self.set_dec_mode(mode, false);
-                }
-            }
-            // Standard Modes (SM / RM)
-            b'h' if !is_private => {
-                if params.used().contains(&4) {
-                    self.grid.modes.set_bit(mode_bits::INSERT_MODE, true);
-                    self.grid.update_fast_ascii_flag();
-                }
-            }
-            b'l' if !is_private => {
-                if params.used().contains(&4) {
-                    self.grid.modes.set_bit(mode_bits::INSERT_MODE, false);
-                    self.grid.update_fast_ascii_flag();
-                }
-            }
-            // DECSCUSR - Set Cursor Style (\x1b[n q)
-            b'q' if intermediates.first() == Some(&b' ') => {
-                let code = params.get(0, 1);
-                match code {
-                    1 => {
-                        self.grid.cursor.style.shape = crate::cursor::CursorShape::Block;
-                        self.grid.cursor.style.deccsusr_blink = true;
-                    }
-                    2 => {
-                        self.grid.cursor.style.shape = crate::cursor::CursorShape::Block;
-                        self.grid.cursor.style.deccsusr_blink = false;
-                    }
-                    3 => {
-                        self.grid.cursor.style.shape = crate::cursor::CursorShape::Underline;
-                        self.grid.cursor.style.deccsusr_blink = true;
-                    }
-                    4 => {
-                        self.grid.cursor.style.shape = crate::cursor::CursorShape::Underline;
-                        self.grid.cursor.style.deccsusr_blink = false;
-                    }
-                    5 => {
-                        self.grid.cursor.style.shape = crate::cursor::CursorShape::Bar;
-                        self.grid.cursor.style.deccsusr_blink = true;
-                    }
-                    6 => {
-                        self.grid.cursor.style.shape = crate::cursor::CursorShape::Bar;
-                        self.grid.cursor.style.deccsusr_blink = false;
-                    }
-                    _ => {}
-                }
-            }
-            // XTVERSION (\x1b[>0q)
-            b'q' if intermediates.first() == Some(&b'>') => {
-                let response = b"\x1bP>|smux(0.1)\x1b\\";
-                self.write_pty_response(response);
-            }
-            // Soft Terminal Reset (DECSTR: \x1b[!p)
-            b'p' if intermediates.first() == Some(&b'!') || params.has_prefix(b'!') => {
-                self.grid.screen.scroll_top = 0;
-                self.grid.screen.scroll_bottom = self.grid.screen.height.saturating_sub(1);
-                // Cursor position is NOT changed by DECSTR per VT510 specification.
-                self.grid.cursor.saved_pos = crate::bsp::GridPos::ZERO;
-                self.grid.cursor.saved_pen = Pen::DEFAULT;
-                self.grid.cursor.pen = Pen::DEFAULT;
-                self.grid.cursor.style = CursorStyle::DEFAULT;
-                self.grid.charset.reset();
-                self.grid.modes.reset_soft();
-                self.grid.update_fast_ascii_flag();
-            }
-            // DECRQM — Request Mode (DEC Private Mode: \x1b[? Ps $ p)
-            b'p' if intermediates.first() == Some(&b'$')
-                && is_private => {
-                    let mode = params.get(0, 0);
-                    let is_known = matches!(mode, 25 | 47 | 1047 | 1049)
-                        || TerminalModes::dec_mode_bit(mode).is_some();
-                    let state = if is_known {
-                        if self.dec_mode_value(mode) { 1 } else { 2 } // 1 = set, 2 = reset
-                    } else {
-                        0 // not recognized
-                    };
-                    let response = format!("\x1b[?{mode};{state}$y");
-                    self.write_pty_response(response.as_bytes());
-                    log::trace!(
-                        "Replied to DECRQM query for mode {mode} -> state {state}"
-                    );
-                }
             _ => {}
         }
         self.sync_cursor();

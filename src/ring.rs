@@ -22,6 +22,13 @@ unsafe impl Send for Buffer {}
 unsafe impl Sync for Buffer {}
 
 impl Buffer {
+    /// Allocates a double-mapped virtual ring buffer backed by `memfd_create`.
+    ///
+    /// # Errors
+    /// Returns an `io::Error` if `memfd_create`, `ftruncate`, or `mmap` fails.
+    ///
+    /// # Panics
+    /// Panics if the anonymous reservation `mmap` succeeds yet returns a null pointer.
     pub fn new(capacity_lines: usize, cols: usize) -> io::Result<Self> {
         let page_size = 4096;
         let raw_line_bytes = cols * std::mem::size_of::<TerminalCell>();
@@ -125,6 +132,10 @@ impl Buffer {
         }
     }
 
+    /// Advises the kernel with `MADV_DONTNEED` for `inactive_lines` worth of whole pages.
+    ///
+    /// # Errors
+    /// Returns an `io::Error` if `madvise` fails.
     pub fn reclaim_inactive_memory(&self, inactive_lines: usize) -> io::Result<()> {
         let pages_to_reclaim = (inactive_lines * self.line_bytes) / 4096;
         if pages_to_reclaim == 0 {
@@ -172,9 +183,9 @@ mod tests {
         let cols = 80;
         let mut buffer = Buffer::new(capacity, cols).unwrap();
 
-        for i in 0..150 {
+        for i in 0..150u32 {
             let mut line = vec![TerminalCell::default(); cols];
-            line[0].codepoint = i as u32;
+            line[0].codepoint = i;
             buffer.append_line(&line);
         }
 

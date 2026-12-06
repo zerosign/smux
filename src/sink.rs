@@ -265,6 +265,10 @@ impl HostStdout {
         Self { fd }
     }
 
+    /// Writes `buf` to the host stdout fd using `writev`, polling on `EAGAIN`/`EINTR`.
+    ///
+    /// # Errors
+    /// Returns an `io::Error` if `writev` fails with a non-transient errno.
     pub fn flush(&mut self, buf: &FrameBuffer) -> io::Result<usize> {
         let mut bytes = buf.as_bytes();
         let total = bytes.len();
@@ -287,10 +291,18 @@ impl HostStdout {
         Ok(total - bytes.len())
     }
 
+    /// Flushes a rendered frame buffer to the host stdout fd.
+    ///
+    /// # Errors
+    /// Returns an `io::Error` if [`HostStdout::flush`] fails.
     pub fn flush_frame(&mut self, frame: &FrameBuffer) -> io::Result<usize> {
         self.flush(frame)
     }
 
+    /// Writes the entire `data` slice to the host stdout fd.
+    ///
+    /// # Errors
+    /// Returns an `io::Error` if `write` fails with a non-transient errno.
     pub fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
         let mut slice = data;
         while !slice.is_empty() {

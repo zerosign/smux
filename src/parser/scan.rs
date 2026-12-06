@@ -121,7 +121,7 @@ mod tests {
         for pos in [0, 15, 16, 17, 31, 32, 33, 63, 64, 99] {
             buf.fill(b'A');
             buf[pos] = 0x1b;
-            assert_eq!(scan_ascii_run(&buf), pos, "failed at pos {}", pos);
+            assert_eq!(scan_ascii_run(&buf), pos, "failed at pos {pos}");
         }
     }
 }

@@ -325,9 +325,9 @@ mod tests {
         assert!(f.ingest(b"ls -la\n").is_none());
         let r = f.ingest(b"\x1b[A").unwrap(); // ESC forces classification
         assert_eq!(r.bytes, b"\x1b[A".to_vec());
-        assert!(r.spans.is_empty());
+        assert_eq!(r.spans, []);
         assert!(!f.in_paste());
-        assert!(f.carry().is_empty());
+        assert_eq!(f.carry(), b"");
     }
 
     #[test]
@@ -347,16 +347,16 @@ mod tests {
         let mut f = PasteFramer::default();
         let r = f.ingest(b"x\x1b[20").unwrap();
         assert_eq!(r.bytes, b"x".to_vec());
-        assert!(r.spans.is_empty());
+        assert_eq!(r.spans, []);
         assert_eq!(f.carry(), b"\x1b[20");
         let r2 = f.ingest(b"0~body\x1b[201~").unwrap();
         assert_eq!(r2.bytes, b"body".to_vec());
         assert_eq!(r2.spans, vec![PasteSpan::new(0, 4)]);
-        assert!(f.carry().is_empty());
+        assert_eq!(f.carry(), b"");
         // Bare trailing ESC is NOT carried (latency rule).
         let r3 = f.ingest(b"z\x1b").unwrap();
         assert_eq!(r3.bytes, b"z\x1b".to_vec());
-        assert!(f.carry().is_empty());
+        assert_eq!(f.carry(), b"");
     }
 
     #[test]
@@ -364,11 +364,11 @@ mod tests {
         let mut f = PasteFramer::default();
         let p1 = f.ingest(b"\x1b[200~hello wor").unwrap();
         // Unconfirmed content stays in the framer, NOT in the buffer.
-        assert!(p1.bytes.is_empty());
-        assert!(p1.spans.is_empty());
+        assert_eq!(p1.bytes, b"");
+        assert_eq!(p1.spans, []);
         assert!(f.in_paste());
         let p2 = f.ingest(b"ld\x1b[20").unwrap();
-        assert!(p2.spans.is_empty());
+        assert_eq!(p2.spans, []);
         let done = f.ingest(b"1~tail").unwrap();
         // Confirmed on the third read: payload + trailing keys, ordered.
         assert_eq!(done.bytes, b"hello worldtail".to_vec());

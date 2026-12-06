@@ -427,7 +427,8 @@ mod tests {
     #[test]
     fn eviction_and_clear() {
         let mut g = GraphicsState::default();
-        for i in 1..=(MAX_IMAGES as u32 + 4) {
+        let max_images = u32::try_from(MAX_IMAGES).unwrap();
+        for i in 1..=(max_images + 4) {
             g.note_place(
                 format!("a=p,i={i},c=1,r=1").as_bytes(),
                 GridPos::new(0, 0),
@@ -438,7 +439,7 @@ mod tests {
         assert_eq!(g.count as usize, MAX_IMAGES);
         // Oldest evicted: id 1 gone, newest present.
         let rects = g.snapshot_rects();
-        assert!(g.slots.iter().any(|s| s.id == (MAX_IMAGES as u32 + 4)));
+        assert!(g.slots.iter().any(|s| s.id == (max_images + 4)));
         assert!(!g.slots.iter().any(|s| s.id == 1));
         assert_eq!(rects.iter().count(), MAX_IMAGES);
 

@@ -615,7 +615,7 @@ mod tests {
                 let screen = Rect::new(0, 0, 80, rows);
                 let layout = ScreenLayout::with_chrome(screen, edge, 1);
                 // The two regions never overlap and together fill the screen.
-                assert!(layout.chrome.clip(layout.content).grid_size().area() == 0);
+                assert_eq!(layout.chrome.clip(layout.content).grid_size().area(), 0);
                 assert_eq!(layout.content.height + layout.chrome.height, rows);
                 assert_eq!(layout.content.width, layout.screen.width);
                 match edge {

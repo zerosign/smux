@@ -6,9 +6,9 @@ use std::os::fd::AsRawFd;
 
 #[test]
 fn test_xterm_256_colors() {
-    assert_eq!(xterm_256_to_rgb(0), 0x000000FF);
-    assert_eq!(xterm_256_to_rgb(1), 0xCC0000FF);
-    assert_eq!(xterm_256_to_rgb(15), 0xEEEEECFF);
+    assert_eq!(xterm_256_to_rgb(0), 0x0000_00FF);
+    assert_eq!(xterm_256_to_rgb(1), 0xCC00_00FF);
+    assert_eq!(xterm_256_to_rgb(15), 0xEEEE_ECFF);
     // Test color cube and grayscale
     assert_ne!(xterm_256_to_rgb(16), 0);
     assert_ne!(xterm_256_to_rgb(232), 0);
@@ -430,9 +430,7 @@ fn test_alternate_screen_resize_and_restore_cleanliness() {
             assert_eq!(
                 dispatcher.grid.screen.cells[r * 60 + c].codepoint,
                 0,
-                "Row {} col {} should be clean default",
-                r,
-                c
+                "Row {r} col {c} should be clean default",
             );
         }
     }
@@ -503,14 +501,14 @@ fn test_vte_sgr_empty_param_reset_and_bce() {
     // 3. Reset via empty \x1b[m (omitted parameter)
     parser.advance(&mut dispatcher, b"\x1b[m");
     assert_eq!(dispatcher.grid.cursor.pen, Pen::DEFAULT);
-    assert_eq!(dispatcher.grid.cursor.pen.bg, 0x00000000);
+    assert_eq!(dispatcher.grid.cursor.pen.bg, 0x0000_0000);
     assert_eq!(dispatcher.grid.cursor.pen.attr, 0);
 
     // 4. Following EL should erase with default background (0)
     dispatcher.grid.cursor.pos.col = 5;
     parser.advance(&mut dispatcher, b"\x1b[K");
     let reset_cell = dispatcher.grid.screen.cells[5];
-    assert_eq!(reset_cell.bg_color, 0x00000000);
+    assert_eq!(reset_cell.bg_color, 0x0000_0000);
 }
 
 #[test]
@@ -679,11 +677,10 @@ fn test_vte_xtgettcap_dcs_query() {
     let out = std::str::from_utf8(&buf[..n]).unwrap();
     assert!(
         out.contains("\x1bP1+r524742=382f382f38\x1b\\"),
-        "got {:?}",
-        out
+        "got {out:?}"
     );
-    assert!(out.contains("\x1bP1+r5463\x1b\\"), "got {:?}", out);
-    assert!(out.contains("\x1bP0+r666f6f\x1b\\"), "got {:?}", out);
+    assert!(out.contains("\x1bP1+r5463\x1b\\"), "got {out:?}");
+    assert!(out.contains("\x1bP0+r666f6f\x1b\\"), "got {out:?}");
 }
 
 #[test]
@@ -1072,7 +1069,12 @@ fn test_alt_screen_shrink_preserves_saved_primary_scrollback_and_clips_wide_edge
 fn feed_streams(cols: usize, rows: usize, streams: &[&str]) -> (PaneGrid, Buffer, Viewport) {
     let mut grid = PaneGrid::new(GridSize::new(cols, rows), -1);
     let mut scrollback = Buffer::new(100, cols).unwrap();
-    let mut viewport = Viewport::new(0, 0, cols as u16, rows as u16);
+    let mut viewport = Viewport::new(
+        0,
+        0,
+        u16::try_from(cols).unwrap(),
+        u16::try_from(rows).unwrap(),
+    );
     let mut status = PaneRecordStore::new();
     let mut parser = SmuxParser::new();
     {
@@ -1321,7 +1323,7 @@ fn test_osc9_progress_stays_state_not_notification() {
 fn test_osc9_numeric_family_dropped() {
     // `9;<other-digits>;…` ConEmu taskbar family: foot ignores, so must we.
     let (grid, _, _) = feed_streams(20, 5, &["\x1b]9;7;nope\x07"]);
-    assert!(grid.host.pending_events().is_empty());
+    assert_eq!(grid.host.pending_events(), []);
 }
 
 #[test]
@@ -1416,7 +1418,12 @@ fn test_sixel_overlay_replaced_and_survives_plain_writes() {
 fn feed_streams_in(grid: &mut PaneGrid, s: &str) {
     // local continuation helper for overlay state-machine tests
     let mut scrollback = Buffer::new(100, grid.width()).unwrap();
-    let mut viewport = Viewport::new(0, 0, grid.width() as u16, grid.height() as u16);
+    let mut viewport = Viewport::new(
+        0,
+        0,
+        u16::try_from(grid.width()).unwrap(),
+        u16::try_from(grid.height()).unwrap(),
+    );
     let mut status = PaneRecordStore::new();
     let mut parser = SmuxParser::new();
     {

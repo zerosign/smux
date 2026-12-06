@@ -50,6 +50,10 @@ pub fn open_nonblocking_pty(size: crate::bsp::GridSize) -> io::Result<PtyPair> {
     Ok(PtyPair { master, slave })
 }
 
+/// Spawns `$SHELL` attached to `slave` with `SMUX_*` environment variables and controlling TTY setup.
+///
+/// # Errors
+/// Returns an `io::Error` if cloning `slave` descriptors, running `setsid`/`TIOCSCTTY`, or spawning the child fails.
 pub fn spawn_login_shell(
     slave: OwnedFd,
     sock_path: &str,
@@ -97,6 +101,10 @@ pub struct TerminalGuard {
 }
 
 impl TerminalGuard {
+    /// Saves the host terminal termios, switches stdin to raw mode, and enables alt screen + mouse tracking.
+    ///
+    /// # Errors
+    /// Returns an `io::Error` if `tcgetattr` or `tcsetattr` on stdin fails.
     pub fn enter_raw_mode() -> io::Result<Self> {
         let stdin = rustix::stdio::stdin();
         let orig = tcgetattr(stdin)?;

@@ -149,6 +149,331 @@ impl SmuxParser {
         self.parse(bytes, handler);
     }
 
+    #[inline]
+    fn step_escape<H: TerminalHandler>(&mut self, b: u8, handler: &mut H) {
+        match b {
+            b'[' => {
+                self.params.reset();
+                self.intermediates = [0; 4];
+                self.inter_len = 0;
+                self.state = ParserState::CsiEntry;
+            }
+            b']' => {
+                self.clear_string_buf();
+                self.osc_num = 0;
+                self.osc_num_parsed = false;
+                self.state = ParserState::OscString;
+            }
+            b'_' => {
+                self.clear_string_buf();
+                self.state = ParserState::ApcString;
+            }
+            b'P' => {
+                self.params.reset();
+                self.intermediates = [0; 4];
+                self.inter_len = 0;
+                self.clear_string_buf();
+                self.state = ParserState::DcsEntry;
+            }
+            0x20..=0x2F => {
+                if (self.inter_len as usize) < self.intermediates.len() {
+                    self.intermediates[self.inter_len as usize] = b;
+                    self.inter_len += 1;
+                }
+                self.state = ParserState::EscapeIntermediate;
+            }
+            0x30..=0x7E => {
+                handler.esc_dispatch(&self.intermediates[..self.inter_len as usize], b);
+                self.state = ParserState::Ground;
+            }
+            0x1B => {
+                self.inter_len = 0;
+            }
+            0x00..=0x1F => {
+                handler.execute(b);
+            }
+            _ => {
+                self.state = ParserState::Ground;
+            }
+        }
+    }
+
+    #[inline]
+    fn step_csi_entry<H: TerminalHandler>(&mut self, b: u8, handler: &mut H) {
+        match b {
+            b'!' | b'<' | b'=' | b'?' | b'>' => {
+                self.params.prefix = Some(b);
+                self.state = ParserState::CsiParam;
+            }
+            b'0'..=b'9' => {
+                self.params.push_digit(b - b'0');
+                self.state = ParserState::CsiParam;
+            }
+            b';' => {
+                self.params.next_param();
+                self.state = ParserState::CsiParam;
+            }
+            b':' => {
+                self.params.next_subparam();
+                self.state = ParserState::CsiParam;
+            }
+            0x20..=0x2F => {
+                if (self.inter_len as usize) < self.intermediates.len() {
+                    self.intermediates[self.inter_len as usize] = b;
+                    self.inter_len += 1;
+                }
+                self.state = ParserState::CsiIntermediate;
+            }
+            0x40..=0x7E => {
+                self.params.finalize();
+                handler.csi_dispatch(
+                    &self.params,
+                    &self.intermediates[..self.inter_len as usize],
+                    b,
+                );
+                self.state = ParserState::Ground;
+            }
+            0x1B => {
+                self.inter_len = 0;
+                self.state = ParserState::Escape;
+            }
+            0x00..=0x1F => {
+                handler.execute(b);
+            }
+            _ => {
+                self.state = ParserState::CsiIgnore;
+            }
+        }
+    }
+
+    fn step_escape_intermediate<H: TerminalHandler>(&mut self, b: u8, handler: &mut H) {
+        match b {
+            0x20..=0x2F => {
+                if (self.inter_len as usize) < self.intermediates.len() {
+                    self.intermediates[self.inter_len as usize] = b;
+                    self.inter_len += 1;
+                }
+            }
+            0x30..=0x7E => {
+                handler.esc_dispatch(&self.intermediates[..self.inter_len as usize], b);
+                self.state = ParserState::Ground;
+            }
+            0x1B => {
+                self.inter_len = 0;
+                self.state = ParserState::Escape;
+            }
+            0x00..=0x1F => {
+                handler.execute(b);
+            }
+            _ => {
+                self.state = ParserState::Ground;
+            }
+        }
+    }
+
+    fn step_csi_param<H: TerminalHandler>(&mut self, bytes: &[u8], i: &mut usize, handler: &mut H) {
+        let len = bytes.len();
+        while *i < len {
+            let b = bytes[*i];
+            *i += 1;
+
+            match b {
+                b'0'..=b'9' => {
+                    self.params.push_digit(b - b'0');
+                }
+                b';' => {
+                    self.params.next_param();
+                }
+                b':' => {
+                    self.params.next_subparam();
+                }
+                0x20..=0x2F => {
+                    if (self.inter_len as usize) < self.intermediates.len() {
+                        self.intermediates[self.inter_len as usize] = b;
+                        self.inter_len += 1;
+                    }
+                    self.state = ParserState::CsiIntermediate;
+                    break;
+                }
+                0x40..=0x7E => {
+                    self.params.finalize();
+                    handler.csi_dispatch(
+                        &self.params,
+                        &self.intermediates[..self.inter_len as usize],
+                        b,
+                    );
+                    self.state = ParserState::Ground;
+                    break;
+                }
+                0x1B => {
+                    self.inter_len = 0;
+                    self.state = ParserState::Escape;
+                    break;
+                }
+                0x00..=0x1F => {
+                    handler.execute(b);
+                }
+                _ => {
+                    self.state = ParserState::CsiIgnore;
+                    break;
+                }
+            }
+        }
+    }
+
+    fn step_csi_intermediate<H: TerminalHandler>(&mut self, b: u8, handler: &mut H) {
+        match b {
+            0x20..=0x2F => {
+                if (self.inter_len as usize) < self.intermediates.len() {
+                    self.intermediates[self.inter_len as usize] = b;
+                    self.inter_len += 1;
+                }
+            }
+            0x40..=0x7E => {
+                self.params.finalize();
+                handler.csi_dispatch(
+                    &self.params,
+                    &self.intermediates[..self.inter_len as usize],
+                    b,
+                );
+                self.state = ParserState::Ground;
+            }
+            0x1B => {
+                self.inter_len = 0;
+                self.state = ParserState::Escape;
+            }
+            0x00..=0x1F => {
+                handler.execute(b);
+            }
+            _ => {
+                self.state = ParserState::CsiIgnore;
+            }
+        }
+    }
+
+    fn step_osc_string<H: TerminalHandler>(&mut self, b: u8, handler: &mut H) {
+        if b == 0x07 {
+            handler.osc_dispatch(self.osc_num, &self.string_buf);
+            self.state = ParserState::Ground;
+        } else if b == 0x1B {
+            self.state = ParserState::OscEscape;
+        } else if b == b';' && !self.osc_num_parsed {
+            self.osc_num_parsed = true;
+            let s = std::str::from_utf8(&self.string_buf).unwrap_or("");
+            self.osc_num = s.parse::<u32>().unwrap_or(0);
+            self.string_buf.clear();
+        } else if self.string_buf.len() < MAX_STRING_BUF {
+            self.string_buf.push(b);
+        }
+    }
+
+    fn step_dcs_param(&mut self, b: u8, is_entry: bool) {
+        match b {
+            b'0'..=b'9' => {
+                self.params.push_digit(b - b'0');
+                if is_entry {
+                    self.state = ParserState::DcsParam;
+                }
+            }
+            b';' => {
+                self.params.next_param();
+                if is_entry {
+                    self.state = ParserState::DcsParam;
+                }
+            }
+            0x20..=0x2F => {
+                if (self.inter_len as usize) < self.intermediates.len() {
+                    self.intermediates[self.inter_len as usize] = b;
+                    self.inter_len += 1;
+                }
+            }
+            0x40..=0x7E => {
+                self.params.finalize();
+                self.dcs_action = b;
+                self.state = ParserState::DcsPassthrough;
+            }
+            0x1B => {
+                self.state = ParserState::Escape;
+            }
+            _ => {}
+        }
+    }
+
+    fn scan_string_until_esc_or_bel(&mut self, bytes: &[u8], i: &mut usize) -> Option<u8> {
+        let start = *i;
+        while *i < bytes.len() && bytes[*i] != 0x1B && bytes[*i] != 0x07 {
+            *i += 1;
+        }
+        self.push_string_slice(&bytes[start..*i]);
+        if *i < bytes.len() {
+            let b = bytes[*i];
+            *i += 1;
+            Some(b)
+        } else {
+            None
+        }
+    }
+
+    fn step_ground<H: TerminalHandler>(
+        &mut self,
+        bytes: &[u8],
+        i: &mut usize,
+        handler: &mut H,
+    ) {
+        let len = bytes.len();
+        let run = scan_ascii_run(&bytes[*i..]);
+        if run > 0 {
+            handler.print_ascii_run(&bytes[*i..*i + run]);
+            *i += run;
+            if *i >= len {
+                return;
+            }
+        }
+
+        let b = bytes[*i];
+        *i += 1;
+
+        if b == 0x1B {
+            self.intermediates = [0; 4];
+            self.inter_len = 0;
+            self.state = ParserState::Escape;
+            if *i < len && bytes[*i] == b'[' {
+                *i += 1;
+                self.params.reset();
+                self.state = ParserState::CsiEntry;
+            }
+        } else if b < 0x20 || b == 0x7F {
+            if b != 0x7F {
+                handler.execute(b);
+            }
+        } else if b >= 0x80 {
+            self.handle_utf8_byte(b, handler);
+        } else {
+            handler.print_char(b as char);
+        }
+    }
+
+    fn dispatch_dcs<H: TerminalHandler>(&self, handler: &mut H) {
+        handler.dcs_dispatch(
+            &self.params,
+            &self.intermediates[..self.inter_len as usize],
+            self.dcs_action,
+            &self.string_buf,
+        );
+    }
+
+    fn step_st_escape(&mut self, b: u8, i: &mut usize) -> bool {
+        if b == b'\\' {
+            self.state = ParserState::Ground;
+            true
+        } else {
+            // Aborted string sequence; reprocess `b` in Escape state
+            self.state = ParserState::Escape;
+            *i -= 1;
+            false
+        }
+    }
+
     /// Primary parsing loop. In Ground state, printable ASCII runs are vectorized
     /// in 64-bit chunks before falling back to scalar state transitions.
     pub fn parse<H: TerminalHandler>(&mut self, bytes: &[u8], handler: &mut H) {
@@ -158,258 +483,35 @@ impl SmuxParser {
         while i < len {
             match self.state {
                 ParserState::Ground => {
-                    // Fast-path: Scan printable ASCII run
-                    let run = scan_ascii_run(&bytes[i..]);
-                    if run > 0 {
-                        handler.print_ascii_run(&bytes[i..i + run]);
-                        i += run;
-                        if i >= len {
-                            break;
-                        }
-                    }
-
-                    let b = bytes[i];
-                    i += 1;
-
-                    if b == 0x1B {
-                        self.intermediates = [0; 4];
-                        self.inter_len = 0;
-                        self.state = ParserState::Escape;
-                        // Fast chaining: if next byte is '[', enter CsiEntry directly
-                        if i < len && bytes[i] == b'[' {
-                            i += 1;
-                            self.params.reset();
-                            self.state = ParserState::CsiEntry;
-                        }
-                    } else if b < 0x20 || b == 0x7F {
-                        // C0 control character or DEL
-                        if b != 0x7F {
-                            handler.execute(b);
-                        }
-                    } else if b >= 0x80 {
-                        // Multi-byte UTF-8 sequence start or continuation
-                        self.handle_utf8_byte(b, handler);
-                    } else {
-                        // Single ASCII character (fallback)
-                        handler.print_char(b as char);
-                    }
+                    self.step_ground(bytes, &mut i, handler);
                 }
 
                 ParserState::Escape => {
                     let b = bytes[i];
                     i += 1;
-
-                    match b {
-                        b'[' => {
-                            self.params.reset();
-                            self.intermediates = [0; 4];
-                            self.inter_len = 0;
-                            self.state = ParserState::CsiEntry;
-                        }
-                        b']' => {
-                            self.clear_string_buf();
-                            self.osc_num = 0;
-                            self.osc_num_parsed = false;
-                            self.state = ParserState::OscString;
-                        }
-                        b'_' => {
-                            // Kitty Graphics Protocol / APC
-                            self.clear_string_buf();
-                            self.state = ParserState::ApcString;
-                        }
-                        b'P' => {
-                            // Device Control String (DCS)
-                            self.params.reset();
-                            self.intermediates = [0; 4];
-                            self.inter_len = 0;
-                            self.clear_string_buf();
-                            self.state = ParserState::DcsEntry;
-                        }
-                        0x20..=0x2F => {
-                            // Escape Intermediate (e.g. '(', ')', '#')
-                            if (self.inter_len as usize) < self.intermediates.len() {
-                                self.intermediates[self.inter_len as usize] = b;
-                                self.inter_len += 1;
-                            }
-                            self.state = ParserState::EscapeIntermediate;
-                        }
-                        0x30..=0x7E => {
-                            // Final ESC action (e.g. 'M' reverse index, 'c' RIS reset, '7' save cursor)
-                            handler.esc_dispatch(&self.intermediates[..self.inter_len as usize], b);
-                            self.state = ParserState::Ground;
-                        }
-                        0x1B => {
-                            // Repeat ESC
-                            self.inter_len = 0;
-                        }
-                        0x00..=0x1F => {
-                            handler.execute(b);
-                        }
-                        _ => {
-                            self.state = ParserState::Ground;
-                        }
-                    }
+                    self.step_escape(b, handler);
                 }
 
                 ParserState::EscapeIntermediate => {
                     let b = bytes[i];
                     i += 1;
-
-                    match b {
-                        0x20..=0x2F => {
-                            if (self.inter_len as usize) < self.intermediates.len() {
-                                self.intermediates[self.inter_len as usize] = b;
-                                self.inter_len += 1;
-                            }
-                        }
-                        0x30..=0x7E => {
-                            handler.esc_dispatch(&self.intermediates[..self.inter_len as usize], b);
-                            self.state = ParserState::Ground;
-                        }
-                        0x1B => {
-                            self.inter_len = 0;
-                            self.state = ParserState::Escape;
-                        }
-                        0x00..=0x1F => {
-                            handler.execute(b);
-                        }
-                        _ => {
-                            self.state = ParserState::Ground;
-                        }
-                    }
+                    self.step_escape_intermediate(b, handler);
                 }
 
                 ParserState::CsiEntry => {
                     let b = bytes[i];
                     i += 1;
-
-                    match b {
-                        b'!' | b'<' | b'=' | b'?' | b'>' => {
-                            self.params.prefix = Some(b);
-                            self.state = ParserState::CsiParam;
-                        }
-                        b'0'..=b'9' => {
-                            self.params.push_digit(b - b'0');
-                            self.state = ParserState::CsiParam;
-                        }
-                        b';' => {
-                            self.params.next_param();
-                            self.state = ParserState::CsiParam;
-                        }
-                        b':' => {
-                            self.params.next_subparam();
-                            self.state = ParserState::CsiParam;
-                        }
-                        0x20..=0x2F => {
-                            if (self.inter_len as usize) < self.intermediates.len() {
-                                self.intermediates[self.inter_len as usize] = b;
-                                self.inter_len += 1;
-                            }
-                            self.state = ParserState::CsiIntermediate;
-                        }
-                        0x40..=0x7E => {
-                            // Final action character (e.g. 'm', 'H', 'J', 'K')
-                            self.params.finalize();
-                            handler.csi_dispatch(
-                                &self.params,
-                                &self.intermediates[..self.inter_len as usize],
-                                b,
-                            );
-                            self.state = ParserState::Ground;
-                        }
-                        0x1B => {
-                            self.inter_len = 0;
-                            self.state = ParserState::Escape;
-                        }
-                        0x00..=0x1F => {
-                            handler.execute(b);
-                        }
-                        _ => {
-                            self.state = ParserState::CsiIgnore;
-                        }
-                    }
+                    self.step_csi_entry(b, handler);
                 }
 
                 ParserState::CsiParam => {
-                    while i < len {
-                        let b = bytes[i];
-                        i += 1;
-
-                        match b {
-                            b'0'..=b'9' => {
-                                self.params.push_digit(b - b'0');
-                            }
-                            b';' => {
-                                self.params.next_param();
-                            }
-                            b':' => {
-                                self.params.next_subparam();
-                            }
-                            0x20..=0x2F => {
-                                if (self.inter_len as usize) < self.intermediates.len() {
-                                    self.intermediates[self.inter_len as usize] = b;
-                                    self.inter_len += 1;
-                                }
-                                self.state = ParserState::CsiIntermediate;
-                                break;
-                            }
-                            0x40..=0x7E => {
-                                self.params.finalize();
-                                handler.csi_dispatch(
-                                    &self.params,
-                                    &self.intermediates[..self.inter_len as usize],
-                                    b,
-                                );
-                                self.state = ParserState::Ground;
-                                break;
-                            }
-                            0x1B => {
-                                self.inter_len = 0;
-                                self.state = ParserState::Escape;
-                                break;
-                            }
-                            0x00..=0x1F => {
-                                handler.execute(b);
-                            }
-                            _ => {
-                                self.state = ParserState::CsiIgnore;
-                                break;
-                            }
-                        }
-                    }
+                    self.step_csi_param(bytes, &mut i, handler);
                 }
 
                 ParserState::CsiIntermediate => {
                     let b = bytes[i];
                     i += 1;
-
-                    match b {
-                        0x20..=0x2F => {
-                            if (self.inter_len as usize) < self.intermediates.len() {
-                                self.intermediates[self.inter_len as usize] = b;
-                                self.inter_len += 1;
-                            }
-                        }
-                        0x40..=0x7E => {
-                            self.params.finalize();
-                            handler.csi_dispatch(
-                                &self.params,
-                                &self.intermediates[..self.inter_len as usize],
-                                b,
-                            );
-                            self.state = ParserState::Ground;
-                        }
-                        0x1B => {
-                            self.inter_len = 0;
-                            self.state = ParserState::Escape;
-                        }
-                        0x00..=0x1F => {
-                            handler.execute(b);
-                        }
-                        _ => {
-                            self.state = ParserState::CsiIgnore;
-                        }
-                    }
+                    self.step_csi_intermediate(b, handler);
                 }
 
                 ParserState::CsiIgnore => {
@@ -425,48 +527,19 @@ impl SmuxParser {
                 ParserState::OscString => {
                     let b = bytes[i];
                     i += 1;
-
-                    if b == 0x07 {
-                        // BEL terminated
-                        handler.osc_dispatch(self.osc_num, &self.string_buf);
-                        self.state = ParserState::Ground;
-                    } else if b == 0x1B {
-                        self.state = ParserState::OscEscape;
-                    } else if b == b';' && !self.osc_num_parsed {
-                        // Semicolon delimiter separates OSC command number from payload
-                        self.osc_num_parsed = true;
-                        let s = std::str::from_utf8(&self.string_buf).unwrap_or("");
-                        self.osc_num = s.parse::<u32>().unwrap_or(0);
-                        self.string_buf.clear();
-                    } else if self.string_buf.len() < MAX_STRING_BUF {
-                        self.string_buf.push(b);
-                    }
+                    self.step_osc_string(b, handler);
                 }
 
                 ParserState::OscEscape => {
                     let b = bytes[i];
                     i += 1;
-
-                    if b == b'\\' {
-                        // String Terminator (ST) \x1b\
+                    if self.step_st_escape(b, &mut i) {
                         handler.osc_dispatch(self.osc_num, &self.string_buf);
-                        self.state = ParserState::Ground;
-                    } else {
-                        // Aborted OSC sequence; reprocess `b` in Escape state
-                        self.state = ParserState::Escape;
-                        i -= 1;
                     }
                 }
 
                 ParserState::ApcString => {
-                    let start = i;
-                    while i < bytes.len() && bytes[i] != 0x1B && bytes[i] != 0x07 {
-                        i += 1;
-                    }
-                    self.push_string_slice(&bytes[start..i]);
-                    if i < bytes.len() {
-                        let b = bytes[i];
-                        i += 1;
+                    if let Some(b) = self.scan_string_until_esc_or_bel(bytes, &mut i) {
                         if b == 0x07 {
                             handler.apc_dispatch(&self.string_buf);
                             self.state = ParserState::Ground;
@@ -479,94 +552,29 @@ impl SmuxParser {
                 ParserState::ApcEscape => {
                     let b = bytes[i];
                     i += 1;
-
-                    if b == b'\\' {
+                    if self.step_st_escape(b, &mut i) {
                         handler.apc_dispatch(&self.string_buf);
-                        self.state = ParserState::Ground;
-                    } else {
-                        self.state = ParserState::Escape;
-                        i -= 1;
                     }
                 }
 
                 ParserState::DcsEntry => {
                     let b = bytes[i];
                     i += 1;
-
-                    match b {
-                        b'0'..=b'9' => {
-                            self.params.push_digit(b - b'0');
-                            self.state = ParserState::DcsParam;
-                        }
-                        b';' => {
-                            self.params.next_param();
-                            self.state = ParserState::DcsParam;
-                        }
-                        0x20..=0x2F => {
-                            if (self.inter_len as usize) < self.intermediates.len() {
-                                self.intermediates[self.inter_len as usize] = b;
-                                self.inter_len += 1;
-                            }
-                        }
-                        0x40..=0x7E => {
-                            self.params.finalize();
-                            self.dcs_action = b;
-                            self.state = ParserState::DcsPassthrough;
-                        }
-                        0x1B => {
-                            self.state = ParserState::Escape;
-                        }
-                        _ => {}
-                    }
+                    self.step_dcs_param(b, true);
                 }
 
                 ParserState::DcsParam => {
                     let b = bytes[i];
                     i += 1;
-
-                    match b {
-                        b'0'..=b'9' => {
-                            self.params.push_digit(b - b'0');
-                        }
-                        b';' => {
-                            self.params.next_param();
-                        }
-                        0x20..=0x2F => {
-                            if (self.inter_len as usize) < self.intermediates.len() {
-                                self.intermediates[self.inter_len as usize] = b;
-                                self.inter_len += 1;
-                            }
-                        }
-                        0x40..=0x7E => {
-                            self.params.finalize();
-                            self.dcs_action = b;
-                            self.state = ParserState::DcsPassthrough;
-                        }
-                        0x1B => {
-                            self.state = ParserState::Escape;
-                        }
-                        _ => {}
-                    }
+                    self.step_dcs_param(b, false);
                 }
 
                 ParserState::DcsPassthrough => {
-                    let start = i;
-                    while i < bytes.len() && bytes[i] != 0x1B && bytes[i] != 0x07 {
-                        i += 1;
-                    }
-                    self.push_string_slice(&bytes[start..i]);
-                    if i < bytes.len() {
-                        let b = bytes[i];
-                        i += 1;
+                    if let Some(b) = self.scan_string_until_esc_or_bel(bytes, &mut i) {
                         if b == 0x1B {
                             self.state = ParserState::DcsEscape;
                         } else {
-                            handler.dcs_dispatch(
-                                &self.params,
-                                &self.intermediates[..self.inter_len as usize],
-                                self.dcs_action,
-                                &self.string_buf,
-                            );
+                            self.dispatch_dcs(handler);
                             self.state = ParserState::Ground;
                         }
                     }
@@ -575,18 +583,8 @@ impl SmuxParser {
                 ParserState::DcsEscape => {
                     let b = bytes[i];
                     i += 1;
-
-                    if b == b'\\' {
-                        handler.dcs_dispatch(
-                            &self.params,
-                            &self.intermediates[..self.inter_len as usize],
-                            self.dcs_action,
-                            &self.string_buf,
-                        );
-                        self.state = ParserState::Ground;
-                    } else {
-                        self.state = ParserState::Escape;
-                        i -= 1;
+                    if self.step_st_escape(b, &mut i) {
+                        self.dispatch_dcs(handler);
                     }
                 }
             }
@@ -772,7 +770,7 @@ mod tests {
 
         // '🦀' is [0xF0, 0x9F, 0xA6, 0x80]
         parser.parse(&[0xF0, 0x9F], &mut handler);
-        assert!(handler.chars.is_empty());
+        assert_eq!(handler.chars, []);
         parser.parse(&[0xA6, 0x80], &mut handler);
         assert_eq!(handler.chars, vec!['🦀']);
     }

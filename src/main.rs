@@ -184,6 +184,444 @@ CONFIG:
     );
 }
 
+fn handle_tab_rename_input(session: &mut Session, bytes: &[u8]) {
+    match bytes {
+        b"\r" | b"\n" => {
+            let new_title = session.tab_renaming.take().unwrap_or_default();
+            if !new_title.is_empty() {
+                session.tabs[session.active_tab_idx].title = new_title;
+                session.tab_bar.mark_dirty();
+                session.update_host_window_title();
+            }
+            session.needs_render = true;
+        }
+        b"\x1b" => {
+            session.tab_renaming = None;
+            session.needs_render = true;
+        }
+        b"\x08" | b"\x7f" => {
+            if let Some(ref mut input) = session.tab_renaming {
+                input.pop();
+            }
+            session.needs_render = true;
+        }
+        _ => {
+            // Never inject raw control/escape sequences (arrows, modified arrows,
+            // Ctrl+S, Alt+key) into the title: swallow them while renaming.
+            if bytes.iter().any(|b| *b < 0x20 || *b == 0x7f) {
+                session.needs_render = true;
+                return;
+            }
+            if let Ok(s) = std::str::from_utf8(bytes) {
+                if let Some(ref mut input) = session.tab_renaming {
+                    input.push_str(s);
+                }
+                session.needs_render = true;
+            }
+        }
+    }
+}
+
+fn split_pane_with_axis(
+    session: &mut Session,
+    sock_path: &std::path::Path,
+    axis: SplitAxis,
+) -> io::Result<()> {
+    let (active_w, active_h) = session.active_pane_size();
+    let size = axis.second_pane_size(GridSize::new(active_w as usize, active_h as usize));
+    let cwd = session.active_pane_cwd();
+    if let Ok(pair) = open_nonblocking_pty(size) {
+        let active_tab = &session.tabs[session.active_tab_idx];
+        let new_id = session.next_pane_id;
+        let child_pid = spawn_login_shell(
+            pair.slave,
+            &sock_path.to_string_lossy(),
+            new_id,
+            active_tab.id,
+            cwd.as_deref(),
+        )?;
+        let _ = session.split_active_pane(child_pid, axis, pair.master);
+    }
+    Ok(())
+}
+
+fn execute_action(
+    session: &mut Session,
+    action: Action,
+    sock_path: &std::path::Path,
+    resize_step: u16,
+) -> io::Result<()> {
+    match action {
+        Action::SplitVertical => split_pane_with_axis(session, sock_path, SplitAxis::Vertical)?,
+        Action::SplitHorizontal => split_pane_with_axis(session, sock_path, SplitAxis::Horizontal)?,
+        Action::NewTab => {
+            let _ = session.create_new_tab(None);
+        }
+        Action::CloseTab => {
+            let _ = session.close_tab(session.active_tab_idx);
+        }
+        Action::NextTab => {
+            let next = (session.active_tab_idx + 1) % session.tabs.len();
+            session.switch_to_tab(next);
+        }
+        Action::PrevTab => {
+            let prev = if session.active_tab_idx == 0 {
+                session.tabs.len().saturating_sub(1)
+            } else {
+                session.active_tab_idx - 1
+            };
+            session.switch_to_tab(prev);
+        }
+        Action::ClosePane => {
+            let target = session.tabs[session.active_tab_idx].active_pane_id;
+            session.close_pane_and_check_exit(target);
+        }
+        Action::ForceClosePane => {
+            let target = session.tabs[session.active_tab_idx].active_pane_id;
+            session.force_close_pane(target);
+        }
+        Action::Detach => session.should_exit = true,
+        Action::SelectTab(idx) => session.switch_to_tab(idx as usize),
+        Action::FocusNextPane => {
+            let focus_change = {
+                let active_tab = &mut session.tabs[session.active_tab_idx];
+                if active_tab.panes.len() > 1 {
+                    let mut pane_ids: Vec<u32> = active_tab.panes.keys().copied().collect();
+                    pane_ids.sort_unstable();
+                    pane_ids
+                        .iter()
+                        .position(|&id| id == active_tab.active_pane_id)
+                        .map(|pos| {
+                            let prev_id = active_tab.active_pane_id;
+                            let next_id = pane_ids[(pos + 1) % pane_ids.len()];
+                            active_tab.active_pane_id = next_id;
+                            (prev_id, next_id)
+                        })
+                } else {
+                    None
+                }
+            };
+            if let Some((prev_id, next_id)) = focus_change {
+                session.update_pane_focus(prev_id, next_id);
+                session.needs_render = true;
+                log::debug!("Switched active pane focus to {next_id}");
+            }
+        }
+        Action::FocusPaneLeft => session.focus_pane_direction(-1, 0),
+        Action::FocusPaneRight => session.focus_pane_direction(1, 0),
+        Action::FocusPaneUp => session.focus_pane_direction(0, -1),
+        Action::FocusPaneDown => session.focus_pane_direction(0, 1),
+        Action::ResizePaneLeft => session.resize_active_pane(ResizeDirection::Left, resize_step),
+        Action::ResizePaneRight => session.resize_active_pane(ResizeDirection::Right, resize_step),
+        Action::ResizePaneUp => session.resize_active_pane(ResizeDirection::Up, resize_step),
+        Action::ResizePaneDown => session.resize_active_pane(ResizeDirection::Down, resize_step),
+        Action::EnterCopyMode => {
+            let active_tab = &mut session.tabs[session.active_tab_idx];
+            if let Some(pane) = active_tab.panes.get_mut(&active_tab.active_pane_id) {
+                pane.scroll_up(1);
+                session.needs_render = true;
+            }
+        }
+        Action::ToggleZoom => session.toggle_zoom_active_pane(),
+        Action::PasteBuffer => {
+            if !session.clipboard_buffer.is_empty() {
+                let content = session.clipboard_buffer.clone();
+                session.deliver_paste(content.as_bytes());
+            }
+        }
+        Action::RenameTab => {
+            session.tab_renaming = Some(String::new());
+            session.needs_render = true;
+        }
+        Action::ChooseTree => session.open_choose_tree(),
+        Action::Redraw => session.force_redraw_screen(),
+        Action::StashPane => {
+            let _ = session.stash_active_pane();
+        }
+        Action::ToggleSplit => {
+            let _ = session.toggle_active_split_axis();
+        }
+        Action::SwapPane => {
+            let _ = session.swap_active_pane();
+        }
+        Action::SendLiteral(b) => {
+            let pane_id = session.tabs[session.active_tab_idx].active_pane_id;
+            session.write_to_pane(pane_id, &[b]);
+        }
+    }
+    Ok(())
+}
+
+fn handle_scrollback_input(
+    session: &mut Session,
+    key_engine: &mut KeyEngine,
+    bytes: &[u8],
+) {
+    key_engine.reset();
+    // Scrollback/copy-mode keymap is owned by copy_mode.rs
+    // (docs/65); only Session effects remain here.
+    let outcome = {
+        let active_tab = &mut session.tabs[session.active_tab_idx];
+        match active_tab.panes.get_mut(&active_tab.active_pane_id) {
+            Some(pane) => pane.route_copy_input(bytes),
+            None => CopyInput::Nothing,
+        }
+    };
+    match outcome {
+        CopyInput::Render | CopyInput::Exit => session.needs_render = true,
+        CopyInput::CopyAndExit(text) => {
+            session.needs_render = true;
+            session.copy_text_to_clipboard(&text);
+        }
+        CopyInput::Nothing => {}
+    }
+}
+
+fn handle_stdin_bytes(
+    session: &mut Session,
+    key_engine: &mut KeyEngine,
+    sock_path: &std::path::Path,
+    raw: &[u8],
+) -> io::Result<()> {
+    log::trace!("stdin read {} bytes: {:?}", raw.len(), raw);
+    let now = std::time::Instant::now();
+    session.last_input_at = Some(now);
+    session.governor.on_stdin(raw.len(), session.paste.in_paste(), now);
+
+    // Bracketed paste framing (DEC 2004) is consumed FIRST: while a paste
+    // is in flight its bytes are data — the keybinding engine, prompts,
+    // and mouse sniffing never see them. Returns None when the chunk is
+    // untouched (keystroke fast path, zero copy).
+    let rewritten: Vec<u8>;
+    let bytes: &[u8] = match session.ingest_stdin(raw) {
+        Some(v) => {
+            if v.is_empty() {
+                return Ok(());
+            }
+            rewritten = v;
+            &rewritten
+        }
+        None => raw,
+    };
+
+    if bytes.starts_with(b"\x1b[<") {
+        if let Some((mouse_evt, _)) = parse_sgr_mouse(bytes) {
+            session.handle_mouse_event(&mouse_evt);
+        }
+        return Ok(());
+    }
+
+    if let Some(ref mut tree) = session.choose_tree {
+        match tree.handle_input(bytes) {
+            TreeInput::Render => session.needs_render = true,
+            TreeInput::Select(target) => session.apply_choose_tree_target(target),
+            TreeInput::Close => session.close_choose_tree(),
+            TreeInput::Swallow => {}
+        }
+        return Ok(());
+    }
+
+    if session.tab_renaming.is_some() {
+        key_engine.reset();
+        handle_tab_rename_input(session, bytes);
+        return Ok(());
+    }
+
+    let is_scrolled = {
+        let active_tab = &session.tabs[session.active_tab_idx];
+        active_tab
+            .panes
+            .get(&active_tab.active_pane_id)
+            .is_some_and(|p| p.viewport.scroll_offset > 0)
+    };
+
+    if !is_scrolled && key_engine.is_idle() && !key_engine.touches_root(bytes) {
+        let (pane_id, cursor_key_mode) = {
+            let active_tab = &session.tabs[session.active_tab_idx];
+            match active_tab.panes.get(&active_tab.active_pane_id) {
+                Some(pane) => (
+                    Some(active_tab.active_pane_id),
+                    pane.grid.modes().cursor_key_mode(),
+                ),
+                None => (None, false),
+            }
+        };
+        if let Some(pane_id) = pane_id {
+            let adjusted = adjust_input_for_cursor_mode(bytes, cursor_key_mode);
+            session.write_to_pane(pane_id, &adjusted);
+        }
+        return Ok(());
+    }
+
+    if is_scrolled {
+        handle_scrollback_input(session, key_engine, bytes);
+        return Ok(());
+    }
+
+    let mut pass_buf: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut exec_actions: Vec<Action> = Vec::new();
+    for &byte in bytes {
+        key_engine.process_byte(byte, |ev| match ev {
+            InputEvent::PassThrough(b) => pass_buf.push(b),
+            InputEvent::Execute(a) => exec_actions.push(a),
+        });
+    }
+    if !pass_buf.is_empty() {
+        let target = {
+            let active_tab = &session.tabs[session.active_tab_idx];
+            active_tab
+                .panes
+                .get(&active_tab.active_pane_id)
+                .map(|pane| {
+                    (
+                        active_tab.active_pane_id,
+                        adjust_input_for_cursor_mode(&pass_buf, pane.grid.modes().cursor_key_mode()),
+                    )
+                })
+        };
+        if let Some((pane_id, adjusted)) = target {
+            session.write_to_pane(pane_id, &adjusted);
+        }
+    }
+
+    for action in exec_actions {
+        execute_action(session, action, sock_path, key_engine.resize_step)?;
+    }
+    Ok(())
+}
+
+fn run_event_loop(
+    event_loop: &mut EventLoop<Session>,
+    session: &mut Session,
+) -> io::Result<()> {
+    loop {
+        let recently_active = session
+            .last_input_at
+            .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(200));
+        let timeout = if session.pty_yielded {
+            Some(std::time::Duration::ZERO)
+        } else if session.needs_render || recently_active {
+            Some(std::time::Duration::from_millis(8))
+        } else {
+            None
+        };
+        session.pty_yielded = false;
+
+        event_loop
+            .dispatch(timeout, session)
+            .map_err(|e| io::Error::other(e.to_string()))?;
+
+        if session.should_exit {
+            log::info!("Session should_exit is true, exiting event loop");
+            break;
+        }
+
+        let is_syncing = session
+            .tabs
+            .get(session.active_tab_idx)
+            .and_then(|t| t.panes.get(&t.active_pane_id))
+            .is_some_and(|p| p.grid.modes().sync_output());
+
+        if session.needs_render {
+            let now = std::time::Instant::now();
+            match session.governor.evaluate(now, is_syncing) {
+                RenderDecision::Immediate => {
+                    session.render_frame()?;
+                    session.governor.on_render_complete(now);
+                }
+                RenderDecision::BatchDebounced => {
+                    // Drain coalesced PTY packets to prevent rendering incomplete frame bursts
+                    for _ in 0..16 {
+                        let prev_bytes = session.bytes_ingested;
+                        event_loop
+                            .dispatch(Some(std::time::Duration::ZERO), session)
+                            .map_err(|e| io::Error::other(e.to_string()))?;
+                        if session.bytes_ingested == prev_bytes || session.should_exit {
+                            break;
+                        }
+                    }
+                    session.render_frame()?;
+                    session.governor.on_render_complete(now);
+                }
+                RenderDecision::Wait => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+fn register_aux_sources(
+    loop_handle: &calloop::LoopHandle<'static, Session>,
+    session: &Session,
+    ipc_listener: std::os::unix::net::UnixListener,
+) -> io::Result<()> {
+    // Paste-output flusher: a timerfd ticked at 25 ms, armed only while a pane
+    // has pending paste output (non-blocking PTY writes that hit EAGAIN).
+    // Disarmed (zero interval) whenever drained, so the loop never wakes for it.
+    let flush_source = Generic::new(
+        session.flush.try_clone_fd().expect("clone flush timerfd"),
+        Interest::READ,
+        Mode::Level,
+    );
+    loop_handle
+        .insert_source(flush_source, move |_readiness, _fd, session| {
+            session.flush_pending_outputs();
+            Ok(PostAction::Continue)
+        })
+        .map_err(|e| io::Error::other(e.to_string()))?;
+
+    // Register Unix Domain Socket Listener with calloop
+    let ipc_raw_fd = ipc_listener.as_raw_fd();
+    let ipc_source = Generic::new(
+        unsafe { BorrowedFd::borrow_raw(ipc_raw_fd) },
+        Interest::READ,
+        Mode::Level,
+    );
+    loop_handle
+        .insert_source(ipc_source, move |_readiness, _fd, session| {
+            while let Ok((mut stream, _)) = ipc_listener.accept() {
+                let mut reader = BufReader::new(&stream);
+                let mut line = String::new();
+                if reader.read_line(&mut line).is_ok() {
+                    let response = session.dispatch_control_command(line.trim());
+                    let _ = stream.write_all(response.as_bytes());
+                    let _ = stream.write_all(b"\n");
+                }
+            }
+            Ok(PostAction::Continue)
+        })
+        .map_err(|e| io::Error::other(e.to_string()))?;
+
+    // Register SignalFd for SIGWINCH (window resize), SIGCHLD (child exit), SIGINT, SIGTERM
+    let signals = Signals::new(&[
+        Signal::SIGWINCH,
+        Signal::SIGCHLD,
+        Signal::SIGINT,
+        Signal::SIGTERM,
+    ])?;
+    loop_handle
+        .insert_source(signals, move |event, _metadata, session| match event.signal() {
+            Signal::SIGWINCH => {
+                if let Ok(new_ws) = rustix::termios::tcgetwinsize(rustix::stdio::stdout())
+                    && new_ws.ws_col > 0
+                    && new_ws.ws_row > 0
+                {
+                    session.set_cell_px(crate::bsp::CellPx::from_winsize(&new_ws));
+                    session.handle_resize(new_ws.ws_col, new_ws.ws_row);
+                }
+            }
+            Signal::SIGCHLD => {
+                // Reap exited children as a safety net when the PTY master
+                // does not report EOF/EIO (slave held open by background job).
+                session.reap_children();
+            }
+            _ => {}
+        })
+        .map_err(|e| io::Error::other(e.to_string()))?;
+
+    Ok(())
+}
+
 fn main() -> io::Result<()> {
     crate::logger::init();
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -224,7 +662,6 @@ fn main() -> io::Result<()> {
 
     // Bind Unix Domain Socket for Control Plane API
     let (ipc_listener, sock_path) = create_ipc_listener()?;
-    let ipc_raw_fd = ipc_listener.as_raw_fd();
 
     // Initialize Root Session
     let mut session = Session::new(
@@ -271,6 +708,7 @@ fn main() -> io::Result<()> {
         eprintln!("smux: keybindings: {w}");
     }
 
+    let stdin_sock_path = sock_path;
     loop_handle
         .insert_source(stdin_source, move |_readiness, fd, session| {
             let mut buf = [0u8; 1024];
@@ -278,412 +716,12 @@ fn main() -> io::Result<()> {
                 Ok(n) if n > 0 => n,
                 _ => return Ok(PostAction::Continue),
             };
-
-            log::trace!("stdin read {} bytes: {:?}", n, &buf[..n]);
-            let now = std::time::Instant::now();
-            session.last_input_at = Some(now);
-            session.governor.on_stdin(n, session.paste.in_paste(), now);
-
-            // Bracketed paste framing (DEC 2004) is consumed FIRST: while a paste
-            // is in flight its bytes are data — the keybinding engine, prompts,
-            // and mouse sniffing never see them. Returns None when the chunk is
-            // untouched (keystroke fast path, zero copy).
-            let rewritten: Vec<u8>;
-            let bytes: &[u8] = match session.ingest_stdin(&buf[..n]) {
-                Some(v) => {
-                    if v.is_empty() {
-                        return Ok(PostAction::Continue);
-                    }
-                    rewritten = v;
-                    &rewritten
-                }
-                None => &buf[..n],
-            };
-
-            // Check if mouse event
-            if bytes.starts_with(b"\x1b[<") {
-                if let Some((mouse_evt, _)) = parse_sgr_mouse(bytes) {
-                    session.handle_mouse_event(&mouse_evt);
-                }
-                return Ok(PostAction::Continue);
-            }
-
-            // Choose-tree modal: routing owned by choose_tree.rs (docs/65);
-            // only Session-side side-effects remain here.
-            if let Some(ref mut tree) = session.choose_tree {
-                match tree.handle_input(bytes) {
-                    TreeInput::Render => session.needs_render = true,
-                    TreeInput::Select(target) => session.apply_choose_tree_target(target),
-                    TreeInput::Close => session.close_choose_tree(),
-                    TreeInput::Swallow => {}
-                }
-                return Ok(PostAction::Continue);
-            }
-
-            // Check if tab renaming prompt is active
-            if session.tab_renaming.is_some() {
-                key_engine.reset();
-                match bytes {
-                    b"\r" | b"\n" => {
-                        let new_title = session.tab_renaming.take().unwrap_or_default();
-                        if !new_title.is_empty() {
-                            session.tabs[session.active_tab_idx].title = new_title;
-                            session.tab_bar.mark_dirty();
-                            session.update_host_window_title();
-                        }
-                        session.needs_render = true;
-                        return Ok(PostAction::Continue);
-                    }
-                    b"\x1b" => {
-                        session.tab_renaming = None;
-                        session.needs_render = true;
-                        return Ok(PostAction::Continue);
-                    }
-                    b"\x08" | b"\x7f" => {
-                        if let Some(ref mut input) = session.tab_renaming {
-                            input.pop();
-                        }
-                        session.needs_render = true;
-                        return Ok(PostAction::Continue);
-                    }
-                    _ => {
-                        // Never inject raw control/escape sequences (arrows, modified arrows,
-                        // Ctrl+S, Alt+key) into the title: swallow them while renaming.
-                        if bytes.iter().any(|b| *b < 0x20 || *b == 0x7f) {
-                            session.needs_render = true;
-                            return Ok(PostAction::Continue);
-                        }
-                        if let Ok(s) = std::str::from_utf8(bytes) {
-                            if let Some(ref mut input) = session.tab_renaming {
-                                input.push_str(s);
-                            }
-                            session.needs_render = true;
-                            return Ok(PostAction::Continue);
-                        }
-                    }
-                }
-            }
-
-            // Check if active pane is in scrollback mode
-            let is_scrolled = {
-                let active_tab = &session.tabs[session.active_tab_idx];
-                active_tab
-                    .panes
-                    .get(&active_tab.active_pane_id)
-                    .is_some_and(|p| p.viewport.scroll_offset > 0)
-            };
-
-            // Fast path (tmux/zellij style):
-            // When not in scrollback mode, no binding sequence is pending, and the
-            // chunk contains no first-byte of any configured sequence, write the
-            // entire chunk atomically to the PTY master. This preserves multi-byte
-            // ANSI sequences (Arrow keys, F-keys) for interactive apps like nvtop.
-            if !is_scrolled && key_engine.is_idle() && !key_engine.touches_root(bytes) {
-                let (pane_id, cursor_key_mode) = {
-                    let active_tab = &session.tabs[session.active_tab_idx];
-                    match active_tab.panes.get(&active_tab.active_pane_id) {
-                        Some(pane) => (Some(active_tab.active_pane_id), pane.grid.modes().cursor_key_mode()),
-                        None => (None, false),
-                    }
-                };
-                if let Some(pane_id) = pane_id {
-                    let adjusted = adjust_input_for_cursor_mode(bytes, cursor_key_mode);
-                    session.write_to_pane(pane_id, &adjusted);
-                }
-                return Ok(PostAction::Continue);
-            }
-
-            if is_scrolled {
-                key_engine.reset();
-                // Scrollback/copy-mode keymap is owned by copy_mode.rs
-                // (docs/65); only Session effects remain here.
-                let outcome = {
-                    let active_tab = &mut session.tabs[session.active_tab_idx];
-                    match active_tab.panes.get_mut(&active_tab.active_pane_id) {
-                        Some(pane) => pane.route_copy_input(bytes),
-                        None => CopyInput::Nothing,
-                    }
-                };
-                match outcome {
-                    CopyInput::Render | CopyInput::Exit => session.needs_render = true,
-                    CopyInput::CopyAndExit(text) => {
-                        session.needs_render = true;
-                        session.copy_text_to_clipboard(&text);
-                    }
-                    CopyInput::Nothing => {}
-                }
-                return Ok(PostAction::Continue);
-            }
-
-            // Keystroke processing: feed bytes through the trie engine.
-            // Pass-through bytes go to the child atomically; multiplexer actions
-            // execute after the flush, preserving ordering (tmux-style). Partial
-            // dead-end sequences are replayed to the child by the engine itself,
-            // so the former prefix/arrow intercept special cases are gone.
-            let mut pass_buf: Vec<u8> = Vec::with_capacity(bytes.len());
-            let mut exec_actions: Vec<Action> = Vec::new();
-            for &byte in bytes {
-                key_engine.process_byte(byte, |ev| match ev {
-                    InputEvent::PassThrough(b) => pass_buf.push(b),
-                    InputEvent::Execute(a) => exec_actions.push(a),
-                });
-            }
-            if !pass_buf.is_empty() {
-                let target = {
-                    let active_tab = &session.tabs[session.active_tab_idx];
-                    active_tab
-                        .panes
-                        .get(&active_tab.active_pane_id)
-                        .map(|pane| {
-                            (
-                                active_tab.active_pane_id,
-                                adjust_input_for_cursor_mode(&pass_buf, pane.grid.modes().cursor_key_mode()),
-                            )
-                        })
-                };
-                if let Some((pane_id, adjusted)) = target {
-                    session.write_to_pane(pane_id, &adjusted);
-                }
-            }
-
-            for action in exec_actions {
-                match action {
-                    Action::SplitVertical => {
-                        let (active_w, active_h) = session.active_pane_size();
-                        let size = SplitAxis::Vertical.second_pane_size(GridSize::new(
-                            active_w as usize,
-                            active_h as usize,
-                        ));
-                        let cwd = session.active_pane_cwd();
-                        if let Ok(pair) =
-                            open_nonblocking_pty(size)
-                        {
-                            let active_tab = &session.tabs[session.active_tab_idx];
-                            let new_id = session.next_pane_id;
-                            let child_pid = spawn_login_shell(
-                                pair.slave,
-                                &sock_path.to_string_lossy(),
-                                new_id,
-                                active_tab.id,
-                                cwd.as_deref(),
-                            )?;
-                            let _ = session.split_active_pane(child_pid, SplitAxis::Vertical, pair.master);
-                        }
-                    }
-                    Action::SplitHorizontal => {
-                        let (active_w, active_h) = session.active_pane_size();
-                        let size = SplitAxis::Horizontal
-                            .second_pane_size(GridSize::new(active_w as usize, active_h as usize));
-                        let cwd = session.active_pane_cwd();
-                        if let Ok(pair) =
-                            open_nonblocking_pty(size)
-                        {
-                            let active_tab = &session.tabs[session.active_tab_idx];
-                            let new_id = session.next_pane_id;
-                            let child_pid = spawn_login_shell(
-                                pair.slave,
-                                &sock_path.to_string_lossy(),
-                                new_id,
-                                active_tab.id,
-                                cwd.as_deref(),
-                            )?;
-                            let _ = session.split_active_pane(child_pid, SplitAxis::Horizontal, pair.master);
-                        }
-                    }
-                    Action::NewTab => {
-                        let _ = session.create_new_tab(None);
-                    }
-                    Action::CloseTab => {
-                        session.close_tab(session.active_tab_idx);
-                    }
-                    Action::NextTab => {
-                        let next = (session.active_tab_idx + 1) % session.tabs.len();
-                        session.switch_to_tab(next);
-                    }
-                    Action::PrevTab => {
-                        let prev = if session.active_tab_idx == 0 {
-                            session.tabs.len().saturating_sub(1)
-                        } else {
-                            session.active_tab_idx - 1
-                        };
-                        session.switch_to_tab(prev);
-                    }
-                    Action::ClosePane => {
-                        let active_tab = &session.tabs[session.active_tab_idx];
-                        let target = active_tab.active_pane_id;
-                        session.close_pane_and_check_exit(target);
-                    }
-                    Action::ForceClosePane => {
-                        let active_tab = &session.tabs[session.active_tab_idx];
-                        let target = active_tab.active_pane_id;
-                        session.force_close_pane(target);
-                    }
-                    Action::Detach => {
-                        session.should_exit = true;
-                    }
-                    Action::SelectTab(idx) => {
-                        session.switch_to_tab(idx as usize);
-                    }
-                    Action::FocusNextPane => {
-                        let focus_change = {
-                            let active_tab = &mut session.tabs[session.active_tab_idx];
-                            if active_tab.panes.len() > 1 {
-                                let mut pane_ids: Vec<u32> = active_tab.panes.keys().copied().collect();
-                                pane_ids.sort_unstable();
-                                if let Some(pos) = pane_ids.iter().position(|&id| id == active_tab.active_pane_id) {
-                                    let prev_id = active_tab.active_pane_id;
-                                    let next_pos = (pos + 1) % pane_ids.len();
-                                    let next_id = pane_ids[next_pos];
-                                    active_tab.active_pane_id = next_id;
-                                    Some((prev_id, next_id))
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            }
-                        };
-                        if let Some((prev_id, next_id)) = focus_change {
-                            session.update_pane_focus(prev_id, next_id);
-                            session.needs_render = true;
-                            log::debug!("Switched active pane focus to {next_id}");
-                        }
-                    }
-                    Action::FocusPaneLeft => {
-                        session.focus_pane_direction(-1, 0);
-                    }
-                    Action::FocusPaneRight => {
-                        session.focus_pane_direction(1, 0);
-                    }
-                    Action::FocusPaneUp => {
-                        session.focus_pane_direction(0, -1);
-                    }
-                    Action::FocusPaneDown => {
-                        session.focus_pane_direction(0, 1);
-                    }
-                    Action::ResizePaneLeft => {
-                        session.resize_active_pane(ResizeDirection::Left, key_engine.resize_step);
-                    }
-                    Action::ResizePaneRight => {
-                        session.resize_active_pane(ResizeDirection::Right, key_engine.resize_step);
-                    }
-                    Action::ResizePaneUp => {
-                        session.resize_active_pane(ResizeDirection::Up, key_engine.resize_step);
-                    }
-                    Action::ResizePaneDown => {
-                        session.resize_active_pane(ResizeDirection::Down, key_engine.resize_step);
-                    }
-                    Action::EnterCopyMode => {
-                        let active_tab = &mut session.tabs[session.active_tab_idx];
-                        if let Some(pane) = active_tab.panes.get_mut(&active_tab.active_pane_id) {
-                            pane.scroll_up(1);
-                            session.needs_render = true;
-                        }
-                    }
-                    Action::ToggleZoom => {
-                        session.toggle_zoom_active_pane();
-                    }
-                    Action::PasteBuffer => {
-                        if !session.clipboard_buffer.is_empty() {
-                            let content = session.clipboard_buffer.clone();
-                            session.deliver_paste(content.as_bytes());
-                        }
-                    }
-                    Action::RenameTab => {
-                        session.tab_renaming = Some(String::new());
-                        session.needs_render = true;
-                    }
-                    Action::ChooseTree => {
-                        session.open_choose_tree();
-                    }
-                    Action::Redraw => {
-                        session.force_redraw_screen();
-                    }
-                    Action::StashPane => {
-                        let _ = session.stash_active_pane();
-                    }
-                    Action::ToggleSplit => {
-                        let _ = session.toggle_active_split_axis();
-                    }
-                    Action::SwapPane => {
-                        let _ = session.swap_active_pane();
-                    }
-                    Action::SendLiteral(b) => {
-                        // Double-prefix escape (C-b C-b / C-s C-s): forward
-                        // the raw control byte to the child application.
-                        let pane_id = session.tabs[session.active_tab_idx].active_pane_id;
-                        session.write_to_pane(pane_id, &[b]);
-                    }
-                }
-            }
+            handle_stdin_bytes(session, &mut key_engine, &stdin_sock_path, &buf[..n])?;
             Ok(PostAction::Continue)
         })
         .map_err(|e| io::Error::other(e.to_string()))?;
 
-    // Paste-output flusher: a timerfd ticked at 25 ms, armed only while a pane
-    // has pending paste output (non-blocking PTY writes that hit EAGAIN).
-    // Disarmed (zero interval) whenever drained, so the loop never wakes for it.
-    let flush_source = Generic::new(
-        session.flush.try_clone_fd().expect("clone flush timerfd"),
-        Interest::READ,
-        Mode::Level,
-    );
-    loop_handle
-        .insert_source(flush_source, move |_readiness, _fd, session| {
-            session.flush_pending_outputs();
-            Ok(PostAction::Continue)
-        })
-        .map_err(|e| io::Error::other(e.to_string()))?;
-
-    // Register Unix Domain Socket Listener with calloop
-    let ipc_source = Generic::new(
-        unsafe { BorrowedFd::borrow_raw(ipc_raw_fd) },
-        Interest::READ,
-        Mode::Level,
-    );
-    loop_handle
-        .insert_source(ipc_source, move |_readiness, _fd, session| {
-            while let Ok((mut stream, _)) = ipc_listener.accept() {
-                let mut reader = BufReader::new(&stream);
-                let mut line = String::new();
-                if reader.read_line(&mut line).is_ok() {
-                    let response = session.dispatch_control_command(line.trim());
-                    let _ = stream.write_all(response.as_bytes());
-                    let _ = stream.write_all(b"\n");
-                }
-            }
-            Ok(PostAction::Continue)
-        })
-        .map_err(|e| io::Error::other(e.to_string()))?;
-
-    // Register SignalFd for SIGWINCH (window resize), SIGCHLD (child exit), SIGINT, SIGTERM
-    let signals = Signals::new(&[
-        Signal::SIGWINCH,
-        Signal::SIGCHLD,
-        Signal::SIGINT,
-        Signal::SIGTERM,
-    ])?;
-    loop_handle
-        .insert_source(signals, move |event, _metadata, session| {
-            match event.signal() {
-                Signal::SIGWINCH => {
-                    if let Ok(new_ws) = rustix::termios::tcgetwinsize(rustix::stdio::stdout())
-                        && new_ws.ws_col > 0
-                        && new_ws.ws_row > 0
-                    {
-                        session.set_cell_px(crate::bsp::CellPx::from_winsize(&new_ws));
-                        session.handle_resize(new_ws.ws_col, new_ws.ws_row);
-                    }
-                }
-                Signal::SIGCHLD => {
-                    // Reap exited children as a safety net when the PTY master
-                    // does not report EOF/EIO (slave held open by background job).
-                    session.reap_children();
-                }
-                _ => {}
-            }
-        })
-        .map_err(|e| io::Error::other(e.to_string()))?;
+    register_aux_sources(&loop_handle, &session, ipc_listener)?;
 
     // Enter Host Terminal Raw Mode (RAII Exit Guard)
     let _guard = TerminalGuard::enter_raw_mode()?;
@@ -693,61 +731,7 @@ fn main() -> io::Result<()> {
     session.update_host_window_title();
 
     // Run Event Loop
-    loop {
-        let recently_active = session
-            .last_input_at
-            .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(200));
-        let timeout = if session.pty_yielded {
-            Some(std::time::Duration::ZERO)
-        } else if session.needs_render || recently_active {
-            Some(std::time::Duration::from_millis(8))
-        } else {
-            None
-        };
-        session.pty_yielded = false;
-
-        event_loop
-            .dispatch(timeout, &mut session)
-            .map_err(|e| io::Error::other(e.to_string()))?;
-
-        if session.should_exit {
-            log::info!("Session should_exit is true, exiting event loop");
-            break;
-        }
-
-        let is_syncing = session
-            .tabs
-            .get(session.active_tab_idx)
-            .and_then(|t| t.panes.get(&t.active_pane_id))
-            .is_some_and(|p| p.grid.modes().sync_output());
-
-        if session.needs_render {
-            let now = std::time::Instant::now();
-            match session.governor.evaluate(now, is_syncing) {
-                RenderDecision::Immediate => {
-                    session.render_frame()?;
-                    session.governor.on_render_complete(now);
-                }
-                RenderDecision::BatchDebounced => {
-                    // Drain coalesced PTY packets to prevent rendering incomplete frame bursts
-                    for _ in 0..16 {
-                        let prev_bytes = session.bytes_ingested;
-                        event_loop
-                            .dispatch(Some(std::time::Duration::ZERO), &mut session)
-                            .map_err(|e| io::Error::other(e.to_string()))?;
-                        if session.bytes_ingested == prev_bytes || session.should_exit {
-                            break;
-                        }
-                    }
-                    session.render_frame()?;
-                    session.governor.on_render_complete(now);
-                }
-                RenderDecision::Wait => {}
-            }
-        }
-    }
-
-    Ok(())
+    run_event_loop(&mut event_loop, &mut session)
 }
 
 #[cfg(test)]

@@ -423,8 +423,7 @@ fn test_attention_latch_and_dirty_economics() {
         .collect();
     assert!(
         rendered.contains('⚠'),
-        "badge glyph painted, got {:?}",
-        rendered
+        "badge glyph painted, got {rendered:?}"
     );
     assert!(
         row.iter()
