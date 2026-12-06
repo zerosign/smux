@@ -42,6 +42,7 @@ impl Default for RenderGovernor {
 }
 
 impl RenderGovernor {
+    #[must_use]
     pub fn new(now: Instant) -> Self {
         Self {
             energy: 0,
@@ -73,7 +74,7 @@ impl RenderGovernor {
         // - Single character echo (40 bytes): drains 10 energy (E = 990 -> Instant).
         // - Neovim LSP popup (1,600 bytes): drains 400 energy (E = 600 -> Instant).
         // - Build log burst (4,096 bytes): drains 1024 energy (E = 0 -> Flood batch).
-        let drag = (n_bytes / 4) as u32;
+        let drag = crate::geom::count(n_bytes / 4);
         self.energy = self.energy.saturating_sub(drag);
     }
 
@@ -84,8 +85,11 @@ impl RenderGovernor {
         }
 
         // Apply continuous time decay: 1 unit of energy bleeds off every 250 µs
-        let elapsed_us = now.duration_since(self.last_update_time).as_micros() as u64;
-        let decay = (elapsed_us / 250) as u32;
+        // `as_micros` is `u128`; any idle long enough to overflow `u32` also
+        // drains all energy, so saturating is exactly what `saturating_sub`
+        // below means (and no truncating cast is needed).
+        let decay = u32::try_from(now.duration_since(self.last_update_time).as_micros() / 250)
+            .unwrap_or(u32::MAX);
         self.energy = self.energy.saturating_sub(decay);
         self.last_update_time = now;
 

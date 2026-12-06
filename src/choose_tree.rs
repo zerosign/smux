@@ -1,7 +1,7 @@
 use crate::bsp::{GridSize, Rect};
 use crate::cell::TerminalCell;
 use crate::compositor::{Compositor, RowCursor, Widget};
-use crate::geom::{CellSize, ColSpan, Insets};
+use crate::geom::{CellSize, ColSpan, Insets, cells};
 use crate::theme::Theme;
 use std::os::fd::OwnedFd;
 
@@ -42,8 +42,9 @@ pub const BADGE_STASHED: &str = " ⚑ stashed";
 
 impl EntryLine<'_> {
     /// Width in cells of the painted row (chars == cells under the
-    /// narrow-presentation rule RowCursor itself assumes).
+    /// narrow-presentation rule `RowCursor` itself assumes).
     #[inline]
+    #[must_use]
     pub fn measure(&self) -> usize {
         crate::cell::text_cells(self.prefix)
             + crate::cell::text_cells(self.title)
@@ -54,6 +55,7 @@ impl EntryLine<'_> {
 }
 
 impl ChooseTreeEntry {
+    #[must_use]
     pub fn line(&self, is_selected: bool) -> EntryLine<'_> {
         EntryLine {
             prefix: if is_selected { PREFIX_SELECTED } else { PREFIX_PLAIN },
@@ -72,6 +74,7 @@ impl ChooseTreeEntry {
 
     /// Layout-side width. Selection-invariant by construction: both prefix
     /// forms are 2 cells and the badge depends only on flags.
+    #[must_use]
     pub fn display_len(&self) -> usize {
         self.line(false).measure()
     }
@@ -142,6 +145,7 @@ impl ChooseTreeState {
 }
 
 impl ChooseTreeState {
+    #[must_use]
     pub fn new(entries: Vec<ChooseTreeEntry>, initial_selected: usize) -> Self {
         let selected_idx = initial_selected.min(entries.len().saturating_sub(1));
         Self {
@@ -174,21 +178,23 @@ impl ChooseTreeState {
         }
     }
 
+    #[must_use]
     pub fn current_target(&self) -> Option<ChooseTreeTarget> {
         self.entries.get(self.selected_idx).map(|e| e.target)
     }
 
+    #[must_use]
     pub fn target_for_tab(&self, tab_num: usize) -> Option<ChooseTreeTarget> {
         self.entries.iter().find_map(|e| {
-            if let ChooseTreeTarget::Tab { tab_idx } = e.target {
-                if tab_idx == tab_num {
+            if let ChooseTreeTarget::Tab { tab_idx } = e.target
+                && tab_idx == tab_num {
                     return Some(e.target);
                 }
-            }
             None
         })
     }
 
+    #[must_use]
     pub fn is_inside_box(&self, col_1based: u16, row_1based: u16) -> bool {
         self.bounds
             .contains(col_1based.saturating_sub(1), row_1based.saturating_sub(1))
@@ -226,7 +232,7 @@ impl ChooseTreeState {
             .entries
             .iter()
             .map(|e| CellSize::new(e.display_len(), 1))
-            .fold(CellSize::new(header_len, 1), |acc, m| acc.max(m))
+            .fold(CellSize::new(header_len, 1), super::geom::CellSize::max)
             .cols;
         let chrome = 2; // one space of gap each side (flat panel, no border glyphs)
         let box_w = CellSize::new(content_cols, 1)
@@ -309,7 +315,7 @@ impl ChooseTreeState {
 }
 
 impl Widget for ChooseTreeState {
-    #[inline(always)]
+    #[inline]
     fn bounds(&self) -> Rect {
         self.bounds
     }
@@ -331,7 +337,7 @@ impl Widget for ChooseTreeState {
         let panel_bg = theme.overlay_inner_bg;
         let panel = self
             .bounds
-            .clip(Rect::new(0, 0, screen.width as u16, screen.height as u16));
+            .clip(Rect::new(0, 0, cells(screen.width), cells(screen.height)));
         let pad = Insets::symmetric(0, 1);
         let inner = panel.inset(pad);
 
@@ -358,7 +364,7 @@ impl Widget for ChooseTreeState {
             if !hint.is_empty() {
                 let hint_start = inner
                     .right()
-                    .saturating_sub(crate::cell::text_cells(hint) as u16 + 1)
+                    .saturating_sub(cells(crate::cell::text_cells(hint)) + 1)
                     .max(inner.x);
                 RowCursor::new(top, ColSpan::new(hint_start as usize, inner.right() as usize))
                     .write_str(hint, theme.overlay_border, panel_bg, true);
@@ -386,18 +392,18 @@ impl Widget for ChooseTreeState {
     }
 }
 
+#[must_use]
 pub fn get_pane_process_name(master_fd: &OwnedFd) -> Option<String> {
     use rustix::termios::tcgetpgrp;
     if let Ok(pgrp) = tcgetpgrp(master_fd) {
         let pgrp_raw: i32 = pgrp.as_raw_pid();
-        if pgrp_raw > 0 {
-            if let Ok(comm) = std::fs::read_to_string(format!("/proc/{pgrp_raw}/comm")) {
+        if pgrp_raw > 0
+            && let Ok(comm) = std::fs::read_to_string(format!("/proc/{pgrp_raw}/comm")) {
                 let trimmed = comm.trim();
                 if !trimmed.is_empty() {
                     return Some(trimmed.to_string());
                 }
             }
-        }
     }
     None
 }

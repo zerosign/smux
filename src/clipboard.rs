@@ -6,9 +6,9 @@ fn encode_base64(bytes: &[u8]) -> String {
     const B64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
-        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(chunk.get(1).copied().unwrap_or(0));
+        let b2 = u32::from(chunk.get(2).copied().unwrap_or(0));
         let packed = (b0 << 16) | (b1 << 8) | b2;
         encoded.push(B64[((packed >> 18) & 0x3F) as usize] as char);
         encoded.push(B64[((packed >> 12) & 0x3F) as usize] as char);
@@ -27,7 +27,8 @@ fn encode_base64(bytes: &[u8]) -> String {
 }
 
 /// Generate Wayland OSC 52 escape sequence.
-/// foot directly listens to OSC 52 and sets the Wayland compositor clipboard (wl_data_device).
+/// foot directly listens to OSC 52 and sets the Wayland compositor clipboard (`wl_data_device`).
+#[must_use]
 pub fn make_osc_52_wayland(text: &str) -> String {
     format!("\x1b]52;c;{}\x1b\\", encode_base64(text.as_bytes()))
 }
@@ -39,11 +40,9 @@ pub fn copy_to_wayland_pipe_fallback(text: &str) {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-    {
-        if let Some(mut stdin) = child.stdin.take() {
+        && let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(text.as_bytes());
         }
-    }
 }
 
 #[cfg(test)]

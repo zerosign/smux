@@ -26,10 +26,12 @@ fn decode_hex_bytes(hex: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let mut out = Vec::with_capacity(hex.len() / 2);
-    for pair in hex.chunks_exact(2) {
+    for pair in hex.as_chunks::<2>().0 {
         let hi = (pair[0] as char).to_digit(16)?;
         let lo = (pair[1] as char).to_digit(16)?;
-        out.push(((hi << 4) | lo) as u8);
+        // `hi`/`lo` are 4-bit nibbles, so the composed byte cannot overflow;
+        // the mask makes that a property of the expression, not the caller.
+        out.push(crate::geom::param32((hi << 4) | lo));
     }
     Some(out)
 }
@@ -54,7 +56,7 @@ pub(super) struct DcsApcHandler<'a, R: ReplySink> {
     pub(super) screen: GridSize,
 }
 
-impl<'a, R: ReplySink> DcsApcHandler<'a, R> {
+impl<R: ReplySink> DcsApcHandler<'_, R> {
     pub(super) fn dispatch_apc(&mut self, payload: &[u8]) {
         if payload.first() == Some(&b'G') {
             if !self.kitty_graphics {
@@ -106,11 +108,11 @@ impl<'a, R: ReplySink> DcsApcHandler<'a, R> {
         if intermediates.is_empty() && action == b'q' {
             let mut seq = Vec::with_capacity(payload.len() + 24);
             seq.extend_from_slice(b"\x1bP");
-            for idx in 0..params.len() {
+            for (idx, &value) in params.used().iter().enumerate() {
                 if idx > 0 {
                     seq.push(b';');
                 }
-                seq.extend_from_slice(params.values[idx].to_string().as_bytes());
+                seq.extend_from_slice(value.to_string().as_bytes());
             }
             seq.push(b'q');
             seq.extend_from_slice(payload);
@@ -131,9 +133,8 @@ impl<'a, R: ReplySink> DcsApcHandler<'a, R> {
                 if hex_cap.is_empty() {
                     continue;
                 }
-                let cap_bytes = match decode_hex_bytes(hex_cap) {
-                    Some(b) => b,
-                    None => continue,
+                let Some(cap_bytes) = decode_hex_bytes(hex_cap) else {
+                    continue;
                 };
                 let hex_key = std::str::from_utf8(hex_cap).unwrap_or("");
                 let val: Option<&[u8]> = match cap_bytes.as_slice() {
@@ -143,9 +144,11 @@ impl<'a, R: ReplySink> DcsApcHandler<'a, R> {
                     _ => None,
                 };
                 let resp = match val {
-                    Some(v) if v.is_empty() => format!("\x1bP1+r{}\x1b\\", hex_key),
+                    // Supported, no value (Tc/Smulx): a bare success reply. The
+                    // slice pattern says "empty" where a guard could only imply it.
+                    Some([]) => format!("\x1bP1+r{hex_key}\x1b\\"),
                     Some(v) => format!("\x1bP1+r{}={}\x1b\\", hex_key, encode_hex_bytes(v)),
-                    None => format!("\x1bP0+r{}\x1b\\", hex_key),
+                    None => format!("\x1bP0+r{hex_key}\x1b\\"),
                 };
                 self.reply.write_reply(resp.as_bytes());
             }

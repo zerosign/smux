@@ -129,12 +129,12 @@ impl Default for TerminalModes {
 }
 
 impl TerminalModes {
-    #[inline(always)]
+    #[inline]
     pub(super) fn has(&self, bit: u32) -> bool {
         (self.flags & bit) != 0
     }
 
-    #[inline(always)]
+    #[inline]
     pub(super) fn set_bit(&mut self, bit: u32, enable: bool) {
         if enable {
             self.flags |= bit;
@@ -143,53 +143,59 @@ impl TerminalModes {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(super) fn blocks_fast_ascii(&self) -> bool {
         (self.flags & mode_bits::FAST_PATH_BLOCKERS) != 0
     }
 
-    #[inline(always)]
+    #[inline]
     pub(super) fn dec_mode_bit(mode: u16) -> Option<u32> {
         MODE_SPECS.iter().find(|s| s.dec_num == mode).map(|s| s.bit)
     }
 
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn mouse_reporting(&self) -> bool {
         self.has(mode_bits::MOUSE_REPORTING)
     }
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn cursor_key_mode(&self) -> bool {
         self.has(mode_bits::CURSOR_KEY_MODE)
     }
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn bracketed_paste(&self) -> bool {
         self.has(mode_bits::BRACKETED_PASTE)
     }
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn focus_reporting(&self) -> bool {
         self.has(mode_bits::FOCUS_REPORTING)
     }
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn sync_output(&self) -> bool {
         self.has(mode_bits::SYNC_OUTPUT)
     }
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn color_scheme_reporting(&self) -> bool {
         self.has(mode_bits::COLOR_SCHEME_REPORTING)
     }
-    #[inline(always)]
+    #[inline]
     pub(super) fn auto_wrap(&self) -> bool {
         self.has(mode_bits::AUTO_WRAP)
     }
-    #[inline(always)]
+    #[inline]
     pub(super) fn origin_mode(&self) -> bool {
         self.has(mode_bits::ORIGIN_MODE)
     }
-    #[inline(always)]
+    #[inline]
     pub(super) fn in_band_resize(&self) -> bool {
         self.has(mode_bits::IN_BAND_RESIZE)
     }
-    #[inline(always)]
+    #[inline]
     pub(super) fn grapheme_clustering(&self) -> bool {
         self.has(mode_bits::GRAPHEME_CLUSTERING)
     }
@@ -209,7 +215,7 @@ impl TerminalModes {
         self.modify_other_keys
     }
 
-    #[inline(always)]
+    #[inline]
     pub(super) fn set_modify_other_keys(&mut self, level: u8) {
         self.modify_other_keys = level;
     }
@@ -229,7 +235,7 @@ impl TerminalModes {
             .map(|&(_, v)| v)
     }
 
-    #[inline(always)]
+    #[inline]
     pub(super) fn kitty_query_flags(&self) -> u8 {
         self.kitty_kbd_stack.last().copied().unwrap_or(0)
     }
@@ -285,7 +291,7 @@ pub(super) struct ModeHandler<'a, R: ReplySink> {
     pub(super) reply: R,
 }
 
-impl<'a, R: ReplySink> ModeHandler<'a, R> {
+impl<R: ReplySink> ModeHandler<'_, R> {
     fn clear_active_screen(&mut self) {
         self.screen.cells.fill(TerminalCell::default());
         self.cursor.pos.col = 0;

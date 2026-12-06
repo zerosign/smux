@@ -22,6 +22,7 @@ pub enum BlockedKind {
 }
 
 impl BlockedKind {
+    #[must_use]
     pub fn as_str(&self) -> &'static str {
         match self {
             BlockedKind::Permission => "permission",
@@ -67,6 +68,7 @@ pub enum Attention {
 }
 
 impl Attention {
+    #[must_use]
     pub fn from_state(state: ProgramState) -> Option<Self> {
         match state {
             ProgramState::Blocked { .. } => Some(Self::Blocked),
@@ -77,6 +79,7 @@ impl Attention {
         }
     }
 
+    #[must_use]
     pub fn glyph(self) -> char {
         match self {
             Self::Bell => '●',
@@ -87,6 +90,7 @@ impl Attention {
         }
     }
 
+    #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Bell => "bell",
@@ -99,6 +103,7 @@ impl Attention {
 }
 
 impl PaneRecordStore {
+    #[must_use]
     pub fn new() -> Self {
         Self {
             root: None,
@@ -126,17 +131,17 @@ impl PaneRecordStore {
                 if record.id.is_empty() {
                     self.root = Some(record);
                 } else {
-                    if self.sub_records.len() >= 64 {
-                        if let Some(first_key) = self.sub_records.keys().next().cloned() {
+                    if self.sub_records.len() >= 64
+                        && let Some(first_key) = self.sub_records.keys().next().cloned() {
                             self.sub_records.remove(&first_key);
                         }
-                    }
                     self.sub_records.insert(record.id.clone(), record);
                 }
             }
         }
     }
 
+    #[must_use]
     pub fn urgency_score(state: ProgramState) -> u8 {
         match state {
             ProgramState::Blocked { .. } => 5,
@@ -147,6 +152,7 @@ impl PaneRecordStore {
         }
     }
 
+    #[must_use]
     pub fn most_urgent_state(&self) -> Option<ProgramState> {
         let mut best: Option<ProgramState> = self.root.as_ref().map(|r| r.state);
         for rec in self.sub_records.values() {
@@ -170,9 +176,8 @@ impl PaneRecordStore {
                 _ => {}
             }
         }
-        self.sub_records.retain(|_, r| match r.state {
-            ProgramState::Done | ProgramState::Error => true,
-            _ => false,
+        self.sub_records.retain(|_, r| {
+            matches!(r.state, ProgramState::Done | ProgramState::Error)
         });
     }
 
@@ -181,12 +186,13 @@ impl PaneRecordStore {
         self.sub_records.clear();
     }
 
+    #[must_use]
     pub fn format_status_badge(&self) -> Option<String> {
         let state = self.most_urgent_state()?;
         let s = match state {
             ProgramState::Working { progress } => {
                 if let Some(p) = progress {
-                    format!("working {}%", p)
+                    format!("working {p}%")
                 } else {
                     "working".to_string()
                 }
@@ -203,6 +209,12 @@ impl PaneRecordStore {
             ProgramState::Idle => return None,
         };
         Some(s)
+    }
+}
+
+impl Default for PaneRecordStore {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -249,11 +261,10 @@ pub fn parse_osc_7501(payload: &[u8]) -> Option<Osc7501Command> {
             }
             "kind" => kind_str = Some(val),
             "progress" => {
-                if let Ok(p) = val.parse::<u8>() {
-                    if p <= 100 {
+                if let Ok(p) = val.parse::<u8>()
+                    && p <= 100 {
                         progress_val = Some(p);
                     }
-                }
             }
             "app" => {
                 if val.len() <= 32
@@ -346,7 +357,7 @@ fn decode_base64_bytes(input: &[u8]) -> Option<Vec<u8>> {
         if b == b'=' {
             break;
         }
-        let val = match b {
+        let val = u32::from(match b {
             b'A'..=b'Z' => b - b'A',
             b'a'..=b'z' => b - b'a' + 26,
             b'0'..=b'9' => b - b'0' + 52,
@@ -354,13 +365,16 @@ fn decode_base64_bytes(input: &[u8]) -> Option<Vec<u8>> {
             b'/' => 63,
             b' ' | b'\r' | b'\n' | b'\t' => continue,
             _ => return None,
-        } as u32;
+        });
 
         buf = (buf << 6) | val;
         bits += 6;
         if bits >= 8 {
             bits -= 8;
-            out.push((buf >> bits) as u8);
+            // `bits` was just decremented by 8, so `buf >> bits` holds at
+            // most the 8 bits that leave; the mask states that instead of an
+            // `as u8` silently dropping anything above.
+            out.push(((buf >> bits) & 0xFF) as u8);
             buf &= (1 << bits) - 1;
         }
     }

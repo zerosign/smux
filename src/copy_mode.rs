@@ -13,6 +13,7 @@ pub struct CopyModeState {
 }
 
 impl CopyModeState {
+    #[must_use]
     pub fn new(cursor_col: usize, cursor_row: usize) -> Self {
         Self {
             cursor_col,
@@ -60,6 +61,7 @@ impl CopyModeState {
         self.selection_anchor = None;
     }
 
+    #[must_use]
     pub fn find_match_backward(
         buffer: &crate::ring::Buffer,
         query: &str,
@@ -81,6 +83,7 @@ impl CopyModeState {
         None
     }
 
+    #[must_use]
     pub fn find_match_forward(
         buffer: &crate::ring::Buffer,
         query: &str,
@@ -102,6 +105,7 @@ impl CopyModeState {
     }
 }
 
+#[must_use]
 pub fn extract_text_from_cells(cells: &[TerminalCell]) -> String {
     let mut s = String::new();
     for cell in cells {
@@ -121,6 +125,7 @@ pub fn extract_text_from_cells(cells: &[TerminalCell]) -> String {
     s.trim_end().to_string()
 }
 
+#[must_use]
 pub fn copy_selection_to_wayland(cells: &[TerminalCell]) -> String {
     let text = extract_text_from_cells(cells);
     make_osc_52_wayland(&text)
@@ -194,11 +199,10 @@ impl Pane {
                     return CopyInput::Render;
                 }
                 b"\x08" | b"\x7f" => {
-                    if let Some(cm) = &mut self.copy_mode {
-                        if let Some(ref mut input) = cm.search_input {
+                    if let Some(cm) = &mut self.copy_mode
+                        && let Some(ref mut input) = cm.search_input {
                             input.pop();
                         }
-                    }
                     return CopyInput::Render;
                 }
                 _ => {
@@ -206,11 +210,10 @@ impl Pane {
                         return CopyInput::Render;
                     }
                     if let Ok(s) = std::str::from_utf8(bytes) {
-                        if let Some(cm) = &mut self.copy_mode {
-                            if let Some(ref mut input) = cm.search_input {
+                        if let Some(cm) = &mut self.copy_mode
+                            && let Some(ref mut input) = cm.search_input {
                                 input.push_str(s);
                             }
-                        }
                         return CopyInput::Render;
                     }
                     // Invalid UTF-8 fragment: fall through to navigation
@@ -232,7 +235,9 @@ impl Pane {
         let mut rendered = false;
         for &byte in bytes {
             match byte {
-                b'q' | 0x1b => {
+                // `q`/Esc end the review; `G` (to the live bottom) has no
+                // other view to reach, so all three leave copy-mode.
+                b'q' | 0x1b | b'G' => {
                     self.exit_scrollback();
                     return CopyInput::Exit;
                 }
@@ -240,11 +245,8 @@ impl Pane {
                 b'j' => { self.scroll_down(1); rendered = true; }
                 0x15 | b'u' => { self.scroll_up((self.viewport.height as usize / 2).max(1)); rendered = true; }
                 0x04 | b'd' => { self.scroll_down((self.viewport.height as usize / 2).max(1)); rendered = true; }
-                b'g' => { self.scroll_up(100000); rendered = true; }
-                b'G' => {
-                    self.exit_scrollback();
-                    return CopyInput::Exit;
-                }
+                b'g' => { self.scroll_up(100_000); rendered = true; }
+
                 b'v' | b' ' => {
                     let mut start_sel = None;
                     if let Some(cm) = &mut self.copy_mode {
@@ -271,11 +273,10 @@ impl Pane {
                 b'n' | b'N' => {
                     let backward = byte == b'n';
                     let query = self.copy_mode.as_ref().and_then(|cm| cm.search_query.clone());
-                    if let Some(q) = query {
-                        if self.seek_match(&q, backward) {
+                    if let Some(q) = query
+                        && self.seek_match(&q, backward) {
                             rendered = true;
                         }
-                    }
                 }
                 b'y' | b'\r' | b'\n' => {
                     let cur_abs_line = self.viewport_row_to_abs_line(

@@ -1,9 +1,49 @@
 use crate::bsp::{GridSize, Rect};
 use crate::cell::{TerminalCell, text_cells};
-use crate::geom::{ColSpan, Edge, RowFlow, ScreenLayout};
+use crate::geom::{ColSpan, Edge, RowFlow, ScreenLayout, cells};
 use crate::osc_7501::Attention;
 use crate::compositor::{Compositor, RowCursor, Widget};
 use crate::theme::Theme;
+
+/// Who owns the chrome row's text this frame.
+///
+/// An enum, not two `Option<&str>` parameters: only one prompt can hold the
+/// keyboard at a time, and the old signature let a caller pass both — the
+/// later write silently overwrote the earlier one, which is an invisible
+/// artifact unless you know the row is single-tenant. Formatting stays with
+/// the feature that owns the input (search renders `/needle`, rename renders
+/// its prompt); the bar owns the surface, the clip, and the colors.
+#[derive(Debug, Clone, Copy)]
+pub enum ChromeOverlay<'a> {
+    Search(&'a str),
+    Rename(&'a str),
+}
+
+impl ChromeOverlay<'_> {
+    /// Writes the overlay into a chrome row, clipped by the cursor's span.
+    pub fn write(&self, cursor: &mut RowCursor<'_>, theme: &Theme) {
+        match self {
+            ChromeOverlay::Search(text) => {
+                cursor.write_str(text, theme.prompt_search_fg, theme.tab_bar_bg, false);
+            }
+            ChromeOverlay::Rename(input) => {
+                let prompt = format!("(rename-tab) {input}_");
+                cursor.write_str(&prompt, theme.prompt_rename_fg, theme.tab_bar_bg, false);
+            }
+        }
+    }
+}
+
+/// One frame's inputs to the bar: the tab list plus whichever overlay owns
+/// the row. Grouped because the row is a single surface — the arguments are
+/// only meaningful together, and passing them separately made the bar's API
+/// eight parameters wide.
+pub struct BarPass<'a> {
+    pub tabs: &'a [(u32, &'a str, Option<char>)],
+    pub active_idx: usize,
+    pub screen_cols: u16,
+    pub overlay: Option<ChromeOverlay<'a>>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TabBarPosition {
@@ -12,7 +52,8 @@ pub enum TabBarPosition {
 }
 
 impl TabBarPosition {
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub const fn edge(self) -> Edge {
         match self {
             TabBarPosition::Top => Edge::Top,
@@ -24,8 +65,9 @@ impl TabBarPosition {
     /// area. The bar's own view and every pane layout derive from the same
     /// `ScreenLayout`, so "which row is the bar's" has exactly one answer.
     #[inline]
+    #[must_use]
     pub fn layout(self, screen: GridSize) -> ScreenLayout {
-        let screen = Rect::new(0, 0, screen.width as u16, screen.height as u16);
+        let screen = Rect::new(0, 0, cells(screen.width), cells(screen.height));
         ScreenLayout::with_chrome(screen, self.edge(), 1)
     }
 }
@@ -62,6 +104,7 @@ pub struct TabBar {
 }
 
 impl TabBar {
+    #[must_use]
     pub fn new(position: TabBarPosition) -> Self {
         Self {
             position,
@@ -82,6 +125,7 @@ impl TabBar {
 
     /// Current dirty state (observable by tests and Session logging).
     #[inline]
+    #[must_use]
     pub fn is_dirty(&self) -> bool {
         self.dirty
     }
@@ -97,43 +141,37 @@ impl TabBar {
     }
 
     /// Full bar pass gated by the latches: relayout+draw when dirty, when an
-    /// overlay is present (drawn every frame to stay live), or when an
-    /// overlay just vanished (one final pass to erase it). Overlays paint
-    /// over the bar row; their TEXT is caller-formatted, this is the surface.
+    /// overlay owns the row (drawn every frame to stay live), or when an
+    /// overlay just vanished (one final pass to erase it). The overlay's TEXT
+    /// is caller-formatted; the bar owns the surface, the clip and the colors.
     pub fn draw_if_needed(
         &mut self,
-        tabs_meta: &[(u32, &str, Option<char>)],
-        active_idx: usize,
-        screen_cols: u16,
-        search_prompt: Option<&str>,
-        rename_prompt: Option<&str>,
+        frame: &BarPass<'_>,
         compositor: &mut Compositor,
         theme: &Theme,
     ) {
-        let has_overlay = search_prompt.is_some() || rename_prompt.is_some();
+        let has_overlay = frame.overlay.is_some();
         if !(self.dirty || has_overlay || self.had_overlay) {
             return;
         }
-        self.layout_tabs(tabs_meta, active_idx, screen_cols);
+        self.layout_tabs(frame.tabs, frame.active_idx, frame.screen_cols);
         self.draw(compositor, theme);
-        if has_overlay {
+        // The overlay is a *layer on the chrome row*, and it paints on the
+        // chrome's own background: a raw `DEFAULT_BG` there would leave a
+        // differently-colored band wherever a theme tints the bar.
+        if let Some(overlay) = frame.overlay {
             let tab_row = self.bounds().y as usize;
-            let cols = screen_cols as usize;
             let front_bar = compositor.front_row_mut(tab_row);
-            if let Some(prompt) = search_prompt {
-                RowCursor::new(front_bar, ColSpan::across(cols))
-                    .write_str(prompt, 0xFFFF00FF, 0x00000000, false);
-            }
-            if let Some(input) = rename_prompt {
-                let prompt = format!("(rename-tab) {}_", input);
-                RowCursor::new(front_bar, ColSpan::across(cols)).write_str(&prompt, 0x50FA7BFF, 0x00000000, false);
-            }
+            let mut cursor =
+                RowCursor::new(front_bar, ColSpan::across(frame.screen_cols as usize));
+            overlay.write(&mut cursor, theme);
         }
         self.dirty = false;
         self.had_overlay = has_overlay;
     }
 
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn row(&self, screen_rows: u16) -> u16 {
         self.position
             .layout(GridSize::new(1, screen_rows as usize))
@@ -143,11 +181,11 @@ impl TabBar {
 
     fn format_tab_label(id: u32, title: &str) -> String {
         if title.is_empty() || title == id.to_string() {
-            format!("#{}", id)
+            format!("#{id}")
         } else if title.starts_with('#') {
             title.to_string()
         } else {
-            format!("#{}:{}", id, title)
+            format!("#{id}:{title}")
         }
     }
 
@@ -185,11 +223,10 @@ impl TabBar {
                 // " " + the actual glyph width (⚠ and ⏳ are not the same).
                 let badge = tabs[idx]
                     .2
-                    .map(|g| 1 + crate::cell::char_cells(g))
-                    .unwrap_or(0);
+                    .map_or(0, |g| 1 + crate::cell::char_cells(g));
                 text_cells(label) + extra + badge
             })
-            .map(|w| w as u16)
+            .map(cells)
             .collect();
 
         // Shared row algebra (docs/65 Rule 6): total/center/place with
@@ -212,12 +249,13 @@ impl TabBar {
                 // Session derivation; a hidden split in the ACTIVE tab still
                 // earns its tab a badge (docs/62).
                 badge: tabs.get(idx).and_then(|t| t.2),
-                start_col: span.start as u16,
-                end_col: span.end as u16,
+                start_col: cells(span.start),
+                end_col: cells(span.end),
             });
         }
     }
 
+    #[must_use]
     pub fn handle_click(&self, col: u16) -> Option<TabBarAction> {
         for item in &self.items {
             if col >= item.start_col && col < item.end_col {
@@ -227,10 +265,10 @@ impl TabBar {
         None
     }
 
-    #[inline(always)]
+    #[inline]
     fn paint_badge(cursor: &mut RowCursor<'_>, item: &TabItem, theme: &Theme) {
         if let Some(glyph) = item.badge {
-            cursor.write_str(" ", 0xFFFFFFFF, theme.tab_bar_bg, false);
+            cursor.write_str(" ", crate::pen::color::DEFAULT_FG_UI, theme.tab_bar_bg, false);
             cursor.write_str(
                 glyph.encode_utf8(&mut [0u8; 4]),
                 theme.attention_badge,
@@ -242,7 +280,7 @@ impl TabBar {
 }
 
 impl Widget for TabBar {
-    #[inline(always)]
+    #[inline]
     fn bounds(&self) -> Rect {
         self.bounds
     }
@@ -258,7 +296,7 @@ impl Widget for TabBar {
 
         let front_bar = compositor.front_row_mut(tab_row);
         for cell in front_bar.iter_mut() {
-            *cell = TerminalCell::new(' ', 0xFFFFFFFF, theme.tab_bar_bg);
+            *cell = TerminalCell::new(' ', crate::pen::color::DEFAULT_FG_UI, theme.tab_bar_bg);
         }
 
         for item in &self.items {
@@ -271,7 +309,7 @@ impl Widget for TabBar {
             };
             if active {
                 cursor.write_str("●", theme.tab_bullet, theme.tab_bar_bg, true);
-                cursor.write_str(" ", 0xFFFFFFFF, theme.tab_bar_bg, false);
+                cursor.write_str(" ", crate::pen::color::DEFAULT_FG_UI, theme.tab_bar_bg, false);
             }
             cursor.write_str(&item.title, fg, theme.tab_bar_bg, bold);
             Self::paint_badge(&mut cursor, item, theme);

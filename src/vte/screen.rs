@@ -10,7 +10,8 @@ pub const VS16: char = '\u{FE0F}';
 /// Characters that carry no advance of their own but modify the preceding
 /// grapheme (VS, ZWJ, emoji skin-tone modifiers). Sibling policy of
 /// `fast_char_width`; callers combine this with `char_w == 0`.
-#[inline(always)]
+#[inline]
+#[must_use]
 pub fn is_grapheme_extender(c: char) -> bool {
     c == '\u{200D}'
         || matches!(
@@ -22,7 +23,8 @@ pub fn is_grapheme_extender(c: char) -> bool {
 /// Single seam for the VS16 promotion rule (docs/60 §C2, matching `tmux`
 /// `variation-selector-always-wide`): a width-1 graphic cell (or an existing
 /// grapheme-cluster pool cell) absorbs VS16 and becomes a wide pair.
-#[inline(always)]
+#[inline]
+#[must_use]
 pub fn vs16_promotes(base: &TerminalCell) -> bool {
     base.width == 1
         && (base.flags & FLAG_WIDE_SPACER) == 0
@@ -31,7 +33,7 @@ pub fn vs16_promotes(base: &TerminalCell) -> bool {
 
 /// Builds the right-half continuation cell of a 2-column wide pair (see
 /// `TerminalCell::spacer_for` — the shared invariant lives in `cell.rs`).
-#[inline(always)]
+#[inline]
 pub(super) fn wide_spacer_for(primary: &TerminalCell) -> TerminalCell {
     TerminalCell::spacer_for(primary)
 }
@@ -46,7 +48,8 @@ pub enum Charset {
     DecSpecialGraphics,
 }
 
-#[inline(always)]
+#[inline]
+#[must_use]
 pub fn map_dec_special_graphics(c: char) -> char {
     match c {
         '`' => '◆',
@@ -104,6 +107,7 @@ pub struct ScreenBuffer {
 }
 
 impl ScreenBuffer {
+    #[must_use]
     pub fn new(size: GridSize) -> Self {
         Self {
             cells: vec![TerminalCell::default(); size.width * size.height],
@@ -117,36 +121,39 @@ impl ScreenBuffer {
         }
     }
 
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn row_start(&self, r: usize) -> usize {
         self.row_map[r] * self.width
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn reset_row_map(&mut self) {
         self.row_map.clear();
         self.row_map.extend(0..self.height);
     }
 
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn row_cells(&self, r: usize) -> &[TerminalCell] {
         let start = self.row_start(r);
         &self.cells[start..start + self.width]
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn row_cells_mut(&mut self, r: usize) -> &mut [TerminalCell] {
         let start = self.row_start(r);
         &mut self.cells[start..start + self.width]
     }
 
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn cell(&self, r: usize, c: usize) -> &TerminalCell {
         let start = self.row_start(r);
         &self.cells[start + c]
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn mark_row_wide(&mut self, row: usize) {
         self.has_wide_chars = true;
         if row < 256 {
@@ -154,20 +161,21 @@ impl ScreenBuffer {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn clear_all_wide(&mut self) {
         self.has_wide_chars = false;
         self.wide_row_mask = [0; 4];
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn clear_row_wide(&mut self, row: usize) {
         if row < 256 {
             self.wide_row_mask[row / 64] &= !(1 << (row % 64));
         }
     }
 
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn is_row_wide(&self, row: usize) -> bool {
         if !self.has_wide_chars {
             return false;
@@ -188,7 +196,7 @@ impl ScreenBuffer {
         };
         if (cell.flags & FLAG_WIDE_SPACER) != 0 {
             self.cells[idx] = TerminalCell::default();
-            if idx % self.width > 0 {
+            if !idx.is_multiple_of(self.width) {
                 self.cells[idx - 1] = TerminalCell::default();
                 return true;
             }
@@ -230,21 +238,21 @@ impl ScreenBuffer {
         start..end
     }
 
-    #[inline(always)]
+    #[inline]
     pub(super) fn is_spacer_at(&self, row: usize, col: usize) -> bool {
         col < self.width && (self.cells[self.row_start(row) + col].flags & FLAG_WIDE_SPACER) != 0
     }
 
     /// Cell by PHYSICAL row (bypasses `row_map`); anchors that survive scroll
     /// rotation (grapheme pool) address cells this way.
-    #[inline(always)]
+    #[inline]
     pub(super) fn cell_phys(&self, phys_r: usize, col: usize) -> Option<TerminalCell> {
         self.cells.get(phys_r * self.width + col).copied()
     }
 
     /// If `col` is a wide spacer, snap left to the owning primary; ICH/DCH
     /// boundaries start pair-atomically (docs/60: WPI by construction).
-    #[inline(always)]
+    #[inline]
     pub(super) fn snap_col_to_pair_start(&self, row: usize, col: usize) -> usize {
         if col > 0 && self.is_spacer_at(row, col) {
             col - 1
@@ -256,7 +264,7 @@ impl ScreenBuffer {
     /// Blank a wide primary left clipped at the row's last column (no spacer
     /// space). Same rule as `resize_matrix`'s sliced-edge clip, applied to the
     /// trailing edge of a rightward cell shift (ICH).
-    #[inline(always)]
+    #[inline]
     pub(super) fn truncate_row_edge(&mut self, row: usize) {
         if self.width == 0 {
             return;
@@ -339,7 +347,8 @@ impl ScreenBuffer {
         scroll_off
     }
 
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub const fn size(&self) -> GridSize {
         GridSize::new(self.width, self.height)
     }
@@ -390,13 +399,13 @@ impl CursorState {
         *self = Self::default();
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn save(&mut self) {
         self.saved_pos = self.pos;
         self.saved_pen = self.pen;
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn restore(&mut self, size: GridSize) {
         self.pos = size.clamp_pos(self.saved_pos);
         self.pen = self.saved_pen;
@@ -421,7 +430,8 @@ impl Default for CharsetState {
 }
 
 impl CharsetState {
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn is_ascii(&self) -> bool {
         if self.active == 0 {
             self.g0 == Charset::Ascii
@@ -446,7 +456,8 @@ pub enum ScreenMode {
 }
 
 impl ScreenMode {
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn is_alternate(&self) -> bool {
         matches!(self, Self::Alternate(_))
     }

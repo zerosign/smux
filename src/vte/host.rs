@@ -51,7 +51,7 @@ pub struct KittyNoteState {
 impl HostBridge {
     /// Screen-clear path: both host-pixel sources drop their envelopes and
     /// raise the compositor full-invalidation latch.
-    #[inline(always)]
+    #[inline]
     pub fn clear_sixel_if_emitted(&mut self) {
         self.sixel.note_screen_clear();
         self.graphics.note_screen_clear();
@@ -59,7 +59,7 @@ impl HostBridge {
 
     /// DCS capture arm: measures the payload and re-arms the lifecycle with
     /// the cell rect it covers (see `vte::sixel`).
-    #[inline(always)]
+    #[inline]
     pub(super) fn arm_sixel(
         &mut self,
         payload: &[u8],
@@ -72,7 +72,7 @@ impl HostBridge {
 
     /// APC capture arm: parses the KV header (never the payload) and
     /// upserts the placement envelope (see `vte::graphics`).
-    #[inline(always)]
+    #[inline]
     pub(super) fn arm_graphics(
         &mut self,
         header: &[u8],
@@ -84,48 +84,51 @@ impl HostBridge {
             .note_place(header, pos, screen, cell_px);
     }
 
-    #[inline(always)]
+    #[inline]
     pub(super) fn graphics_delete(&mut self, id: Option<u32>) {
         self.graphics.note_delete(id);
     }
 
-    #[inline(always)]
+    #[inline]
     pub(super) fn graphics_delete_all(&mut self) {
         self.graphics.note_delete_all();
     }
 
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn graphics_is_empty(&self) -> bool {
         self.graphics.is_empty()
     }
 
     /// Copy of live placement rects for the render force-pass (docs/63-style,
     /// z-aware exactness deferred; over-counting unions are safe by design).
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn graphics_rects(&self) -> crate::vte::graphics::RectList {
         self.graphics.snapshot_rects()
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn take_graphics_touched_rows(&mut self) -> crate::damage::DamageTracker {
         self.graphics.take_touched_rows()
     }
 
     /// Pane-local rect currently carrying forwarded Sixel pixels (docs/63).
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn sixel_overlay(&self) -> Option<crate::bsp::Rect> {
         self.sixel.overlay()
     }
 
     /// Cell span writes gate forcing for BOTH pixel sources (docs/65:
     /// "sixel" in the name is historical — this is the overlay hook).
-    #[inline(always)]
+    #[inline]
     pub(super) fn note_sixel_span_write(&mut self, row: usize, start_col: usize, end_col: usize) {
         self.sixel.note_span_write(row, start_col, end_col);
         self.graphics.note_span_write(row, start_col, end_col);
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn take_sixel_touched_rows(&mut self) -> crate::damage::DamageTracker {
         self.sixel.take_touched_rows()
     }
@@ -148,7 +151,7 @@ impl HostBridge {
 
     /// Scroll-region content shift: pane-local coordinates go stale, and the
     /// scroll's wholesale row damage overwrites host pixels.
-    #[inline(always)]
+    #[inline]
     pub(super) fn disarm_sixel_overlay(&mut self) {
         self.sixel.disarm();
         self.graphics.disarm();
@@ -157,7 +160,7 @@ impl HostBridge {
     /// Drains the overlay-clear latch of BOTH pixel sources (docs/65: the
     /// compositor's sixel invalidation is the generic "host may hold stale
     /// pixels" mechanism).
-    #[inline(always)]
+    #[inline]
     pub fn take_sixel_cleared(&mut self) -> bool {
         let a = self.sixel.take_cleared();
         let b = self.graphics.take_cleared();
@@ -167,52 +170,57 @@ impl HostBridge {
     /// Deliver a pane-tree lifecycle event to BOTH pixel owners (docs/65 §6).
     /// Exhaustive inside each owner, so a third pixel source must state what
     /// detach/resize/focus mean for it.
-    #[inline(always)]
+    #[inline]
     pub fn note_tree_event(&mut self, ev: crate::tree_event::TreeEvent) {
         self.sixel.note_tree_event(ev);
         self.graphics.note_tree_event(ev);
     }
 
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn bell_latched(&self) -> bool {
         self.bell_latched
     }
 
     /// Set by the VTE execute path when the child rings BEL (docs/62).
-    #[inline(always)]
+    #[inline]
     pub(super) fn note_bell(&mut self) {
         self.bell_latched = true;
     }
 
     /// Consume the bell latch (returns whether a bell arrived since last take).
-    #[inline(always)]
+    #[inline]
     pub fn take_bell_latch(&mut self) -> bool {
         std::mem::take(&mut self.bell_latched)
     }
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn cwd(&self) -> Option<&PathBuf> {
         self.cwd.as_ref()
     }
 
     /// OSC 0/2 pane title (already tracked); used by Session for attention
     /// attribution since the host cannot know which pane spoke (docs/62).
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn title(&self) -> &str {
         &self.title
     }
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn osc9_progress(&self) -> Option<(u8, u8)> {
         self.osc9_progress
     }
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn is_light_theme(&self) -> bool {
         self.is_light_theme
     }
-    #[inline(always)]
+    #[inline]
     pub fn set_light_theme(&mut self, is_light: bool) {
         self.is_light_theme = is_light;
     }
-    #[inline(always)]
+    #[inline]
     pub fn drain_events(&mut self) -> std::vec::Drain<'_, HostEvent> {
         self.pending_events.drain(..)
     }
@@ -257,7 +265,7 @@ pub(super) struct OscHandler<'a, R: ReplySink> {
     pub(super) reply: R,
 }
 
-impl<'a, R: ReplySink> OscHandler<'a, R> {
+impl<R: ReplySink> OscHandler<'_, R> {
     fn sync_pen_flags(&mut self) {
         self.cursor.pen.update_template();
         self.cursor.pen.ascii_template.flags = self.extras.pen_flags();
@@ -272,11 +280,10 @@ impl<'a, R: ReplySink> OscHandler<'a, R> {
             }
             7 => {
                 // OSC 7: Current Working Directory (\x1b]7;file://hostname/path\x1b\)
-                if let Ok(uri) = std::str::from_utf8(payload) {
-                    if let Some(path) = parse_osc_7_path(uri) {
+                if let Ok(uri) = std::str::from_utf8(payload)
+                    && let Some(path) = parse_osc_7_path(uri) {
                         self.host.cwd = Some(path);
                     }
-                }
             }
             8 => {
                 // OSC 8: Hyperlinks (\x1b]8;<params>;<uri>\x1b\)
@@ -422,7 +429,7 @@ impl<'a, R: ReplySink> OscHandler<'a, R> {
                     return;
                 };
                 if data == "?" {
-                    let response = format!("\x1b]52;{};\x1b\\", target);
+                    let response = format!("\x1b]52;{target};\x1b\\");
                     self.reply.write_reply(response.as_bytes());
                 }
             }
@@ -448,22 +455,21 @@ impl<'a, R: ReplySink> OscHandler<'a, R> {
                     self.reply.write_reply(b"\x1b]10;rgb:ffff/ffff/ffff\x1b\\");
                 }
             }
-            11 => {
-                if payload == b"?" {
+            11
+                if payload == b"?" => {
                     let (r, g, b) =
                         crate::pen::color::unpack_rgb(self.cursor.pen.bg).unwrap_or((0, 0, 0));
                     let response = format!(
-                        "\x1b]11;rgb:{:02x}{:02x}/{:02x}{:02x}/{:02x}{:02x}\x1b\\",
-                        r, r, g, g, b, b
+                        "\x1b]11;rgb:{r:02x}{r:02x}/{g:02x}{g:02x}/{b:02x}{b:02x}\x1b\\"
                     );
                     self.reply.write_reply(response.as_bytes());
                 }
-            }
             _ => {}
         }
     }
 }
 
+#[must_use]
 pub fn parse_osc_7_path(uri: &str) -> Option<PathBuf> {
     let stripped = uri.strip_prefix("file://")?;
     let path_str = if let Some(idx) = stripped.find('/') {
@@ -485,16 +491,15 @@ fn url_decode(s: &str) -> String {
             let h1 = chars.next();
             let h2 = chars.next();
             if let (Some(c1), Some(c2)) = (h1, h2) {
-                let hex = format!("{}{}", c1, c2);
+                let hex = format!("{c1}{c2}");
                 if let Ok(byte) = u8::from_str_radix(&hex, 16) {
                     result.push(byte as char);
                     continue;
-                } else {
-                    result.push('%');
-                    result.push(c1);
-                    result.push(c2);
-                    continue;
                 }
+                result.push('%');
+                result.push(c1);
+                result.push(c2);
+                continue;
             }
         }
         result.push(ch);

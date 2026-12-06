@@ -10,6 +10,95 @@
 
 use crate::bsp::{CellPx, GridPos, GridSize, Rect};
 
+// ---------------------------------------------------------------------------
+// Unit boundary conversions (docs/65 Rule 3)
+//
+// The layout/render domain is `usize` (arithmetic that must not overflow in
+// debug), while the storage types are narrow on purpose: a screen position
+// fits `u16`, a wire index fits `u8`. A raw `as` between them is the bug the
+// rule exists to catch — `70_000 as u16` is 4464, not an error. So every
+// crossing goes through ONE named, saturating function per unit, and a call
+// site that gets a too-big value clamps instead of silently wrapping.
+// ---------------------------------------------------------------------------
+
+/// Cell coordinate/count (`usize`) → the `u16` a geometry field stores.
+/// Saturates: no screen is 65536 cells wide, so a bigger number means a
+/// caller lost a bound, and pinning it to the edge is recoverable — a
+/// wrap-around is not.
+#[inline]
+#[must_use]
+pub fn cells(v: usize) -> u16 {
+    u16::try_from(v).unwrap_or(u16::MAX)
+}
+
+/// Byte/string length (`usize`) → the `u32` a record or wire field stores.
+#[inline]
+#[must_use]
+pub fn count(v: usize) -> u32 {
+    u32::try_from(v).unwrap_or(u32::MAX)
+}
+
+/// A `u32` extent (pixel math, image sizes) → the `u16` a cell-space rect
+/// field stores.
+#[inline]
+#[must_use]
+pub fn cells32(v: u32) -> u16 {
+    u16::try_from(v).unwrap_or(u16::MAX)
+}
+
+/// `u16` CSI/SGR parameter → the `u8` the protocol encodes. An out-of-range
+/// parameter saturates rather than aliasing to a different color/attribute
+/// (xterm tolerance: `38;2;999;0;0` is bright red, not black).
+#[inline]
+#[must_use]
+pub fn param(v: u16) -> u8 {
+    u8::try_from(v).unwrap_or(u8::MAX)
+}
+
+/// Same as [`param`] for a value that already widened to `u32` (color packs,
+/// stored ids).
+#[inline]
+#[must_use]
+pub fn param32(v: u32) -> u8 {
+    u8::try_from(v).unwrap_or(u8::MAX)
+}
+
+/// Item count (`usize`) → the `u8` a compact record header stores (e.g. how
+/// many slots of a fixed pool are live). Saturates at the pool's capacity.
+#[inline]
+#[must_use]
+pub fn param_count(v: usize) -> u8 {
+    u8::try_from(v).unwrap_or(u8::MAX)
+}
+
+/// A value that is a count by contract but arrives signed (parsed kitty
+/// frame parameters, IPC deltas, `libc` returns) → `u32`. Negative is "no
+/// extent" (0), oversized is the largest representable extent: both readings
+/// keep the consumer inside the grid instead of acting on a wrapped value.
+#[inline]
+#[must_use]
+pub fn nonneg_u32(v: i64) -> u32 {
+    if v < 0 {
+        return 0;
+    }
+    u32::try_from(v).unwrap_or(u32::MAX)
+}
+
+/// Signed value → the `u8` a small wire field holds; negative and oversized
+/// both read as "unset" (0), which is the domain these flags use.
+#[inline]
+#[must_use]
+pub fn nonneg_u8(v: i64) -> u8 {
+    u8::try_from(v).unwrap_or(0)
+}
+
+/// Signed cell delta → the `i8` a signed wire field holds.
+#[inline]
+#[must_use]
+pub fn signed_u8(v: i64) -> i8 {
+    i8::try_from(v).unwrap_or(i8::MAX)
+}
+
 /// Width and height in DEVICE PIXELS (raster headers, image extents).
 /// The ONLY sanctioned crossing to cell counts is through
 /// [`CellPx::cover_rect`], which clamps and rounds up conservatively
@@ -21,18 +110,21 @@ pub struct PxExtent {
 }
 
 impl PxExtent {
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub const fn new(w: u32, h: u32) -> Self {
         Self { w, h }
     }
 
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub const fn zero() -> Self {
         Self { w: 0, h: 0 }
     }
 
     /// True when either dimension is zero: nothing to cover.
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.w == 0 || self.h == 0
     }
@@ -48,34 +140,35 @@ pub struct ColSpan {
 }
 
 impl ColSpan {
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub const fn new(start: usize, end: usize) -> Self {
         Self { start, end }
     }
 
     /// The full width of a row: `[0, cols)`.
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub const fn across(cols: usize) -> Self {
         Self { start: 0, end: cols }
     }
 
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub const fn len(&self) -> usize {
-        if self.end > self.start {
-            self.end - self.start
-        } else {
-            0
-        }
+        self.end.saturating_sub(self.start)
     }
 
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.end <= self.start
     }
 
     /// Clamp into `[0, len)` with inversion repair (start <= end).
     /// Total and panic-free: every call site may pass computed bounds.
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub const fn clamp_to(self, len: usize) -> Self {
         let end = if self.end > len { len } else { self.end };
         let start = if self.start > end { end } else { self.start };
@@ -84,7 +177,8 @@ impl ColSpan {
 
     /// Shift right by `off`, saturating (for pane-local -> screen mapping of
     /// one-column strips).
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn shifted(self, off: usize) -> Self {
         Self {
             start: self.start.saturating_add(off),
@@ -99,24 +193,27 @@ impl CellPx {
     /// axes: the over-count bias of docs/63, codified at the one place px
     /// becomes cells.
     #[inline]
+    #[must_use]
     pub fn cover_rect(self, pos: GridPos, extent: PxExtent, screen: GridSize) -> Option<Rect> {
         if extent.is_empty() || pos.col >= screen.width || pos.row >= screen.height {
             return None;
         }
-        let cell_w = self.width.max(1) as u32;
-        let cell_h = self.height.max(1) as u32;
-        let cols = (extent.w + cell_w - 1) / cell_w;
-        let rows = (extent.h + cell_h - 1) / cell_h;
-        let cols = cols.min(screen.width as u32 - pos.col as u32);
-        let rows = rows.min(screen.height as u32 - pos.row as u32);
+        let cell_w = u32::from(self.width.max(1));
+        let cell_h = u32::from(self.height.max(1));
+        let cols = extent.w.div_ceil(cell_w);
+        let rows = extent.h.div_ceil(cell_h);
+        // The guard above proves `pos.col < screen.width`, so the remaining
+        // extent is a plain (never wrapping) `usize` count.
+        let cols = cols.min(count(screen.width - pos.col));
+        let rows = rows.min(count(screen.height - pos.row));
         if cols == 0 || rows == 0 {
             return None;
         }
         Some(Rect::new(
-            pos.col as u16,
-            pos.row as u16,
-            cols as u16,
-            rows as u16,
+            cells(pos.col),
+            cells(pos.row),
+            cells32(cols),
+            cells32(rows),
         ))
     }
 }
@@ -139,18 +236,29 @@ pub struct CellSize {
 }
 
 impl CellSize {
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub const fn new(cols: usize, rows: usize) -> Self {
         Self { cols, rows }
     }
 
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.cols == 0 || self.rows == 0
     }
 
+    /// The measured size as a box at the origin; callers move it with
+    /// `Rect::translated` or `Rect::centered_in`.
+    #[inline]
+    #[must_use]
+    pub fn as_rect(self) -> Rect {
+        Rect::from_cells(0, 0, self.cols, self.rows)
+    }
+
     /// Componentwise max — the fold for "widest/tallest content wins".
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub const fn max(self, other: Self) -> Self {
         Self {
             cols: if self.cols > other.cols { self.cols } else { other.cols },
@@ -159,7 +267,8 @@ impl CellSize {
     }
 
     /// Add chrome around content: horizontal pad grows cols, vertical rows.
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub const fn padded(self, h_pad: usize, v_pad: usize) -> Self {
         Self {
             cols: self.cols.saturating_add(h_pad),
@@ -168,7 +277,8 @@ impl CellSize {
     }
 
     /// Componentwise min against available space.
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub const fn fit_within(self, avail: Self) -> Self {
         Self {
             cols: if self.cols < avail.cols { self.cols } else { avail.cols },
@@ -178,21 +288,29 @@ impl CellSize {
 }
 
 impl Rect {
+    /// The named crossing for a rect built from `usize` cell arithmetic:
+    /// `Rect::new(0, 0, screen.width as u16, screen.height as u16)` and its
+    /// four silent truncations become one saturating constructor.
+    #[inline]
+    #[must_use]
+    pub fn from_cells(x: usize, y: usize, width: usize, height: usize) -> Rect {
+        Rect::new(cells(x), cells(y), cells(width), cells(height))
+    }
+
     /// The classic popup/overlay placement: `size` centered in `outer`,
     /// saturating to the top-left when it does not fit (which `fit_within`
     /// callers are expected to have run first).
-    #[inline(always)]
-    pub const fn centered_in(outer: GridSize, size: CellSize) -> Rect {
-        Rect::new(
-            (outer.width.saturating_sub(size.cols)) as u16 / 2,
-            (outer.height.saturating_sub(size.rows)) as u16 / 2,
-            size.cols as u16,
-            size.rows as u16,
-        )
+    #[inline]
+    #[must_use]
+    pub fn centered_in(outer: GridSize, size: CellSize) -> Rect {
+        let x = (outer.width.saturating_sub(size.cols)) / 2;
+        let y = (outer.height.saturating_sub(size.rows)) / 2;
+        Rect::new(cells(x), cells(y), cells(size.cols), cells(size.rows))
     }
 
     /// Uniform border inset: the content area of a bordered box.
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub const fn inset_all(self, n: u16) -> Rect {
         Rect {
             x: self.x.saturating_add(n),
@@ -232,7 +350,7 @@ impl Insets {
         left: 0,
     };
 
-    #[inline(always)]
+    #[inline]
     #[must_use]
     pub const fn all(n: u16) -> Self {
         Self {
@@ -243,7 +361,7 @@ impl Insets {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     #[must_use]
     pub const fn symmetric(vertical: u16, horizontal: u16) -> Self {
         Self {
@@ -255,14 +373,14 @@ impl Insets {
     }
 
     /// Total columns consumed by left + right.
-    #[inline(always)]
+    #[inline]
     #[must_use]
     pub const fn cols(self) -> u16 {
         self.left.saturating_add(self.right)
     }
 
     /// Total rows consumed by top + bottom.
-    #[inline(always)]
+    #[inline]
     #[must_use]
     pub const fn rows(self) -> u16 {
         self.top.saturating_add(self.bottom)
@@ -272,7 +390,7 @@ impl Insets {
 impl Rect {
     /// The content box of `self`: shrink by padding, saturating to empty
     /// (an over-padded box yields a zero-area rect, never a wrapped negative).
-    #[inline(always)]
+    #[inline]
     #[must_use]
     pub const fn inset(self, padding: Insets) -> Rect {
         Rect::new(
@@ -285,7 +403,7 @@ impl Rect {
 
     /// The margin box of `self`: grow by the outer gutter. `inset` is the
     /// exact inverse whenever the box has room.
-    #[inline(always)]
+    #[inline]
     #[must_use]
     pub const fn margin(self, gutter: Insets) -> Rect {
         Rect::new(
@@ -298,7 +416,7 @@ impl Rect {
 
     /// One-row compositing span, derived from the box instead of each
     /// caller passing `x .. right`.
-    #[inline(always)]
+    #[inline]
     #[must_use]
     pub const fn content_span(self) -> ColSpan {
         ColSpan::new(self.x as usize, self.right() as usize)
@@ -353,7 +471,7 @@ impl ScreenLayout {
     }
 
     /// Rows a feature may paint pane content into.
-    #[inline(always)]
+    #[inline]
     #[must_use]
     pub const fn content_rows(self) -> std::ops::Range<usize> {
         let start = self.content.y as usize;
@@ -373,7 +491,8 @@ pub struct RowFlow {
 }
 
 impl RowFlow {
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub const fn new(avail: usize, gap: usize) -> Self {
         Self {
             cursor: 0,
@@ -383,7 +502,8 @@ impl RowFlow {
     }
 
     /// Start the flow at an offset (e.g. a centering computation).
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub const fn with_start(cursor: usize, avail: usize, gap: usize) -> Self {
         Self { cursor, gap, avail }
     }
@@ -391,6 +511,7 @@ impl RowFlow {
     /// Total width of `widths` laid out with `gap` between items
     /// (saturating: an over-wide row is handled by `place` overflow).
     #[inline]
+    #[must_use]
     pub const fn total(widths: &[usize], gap: usize) -> usize {
         let mut sum: usize = 0;
         let mut i: usize = 0;
@@ -406,7 +527,8 @@ impl RowFlow {
 
     /// Centered start offset for `total` within `avail` (fallback used when
     /// the row does not fit — callers own the fallback policy).
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub const fn centered_start(total: usize, avail: usize, fallback: usize) -> usize {
         if avail > total {
             (avail - total) / 2
@@ -427,7 +549,8 @@ impl RowFlow {
         Some(span)
     }
 
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub const fn cursor(&self) -> usize {
         self.cursor
     }

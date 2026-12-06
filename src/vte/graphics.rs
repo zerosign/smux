@@ -1,4 +1,4 @@
-//! Per-pane Kitty/iTerm2 graphics lifecycle — the docs/63 SixelState pattern
+//! Per-pane Kitty/iTerm2 graphics lifecycle — the docs/63 `SixelState` pattern
 //! applied to the APC `G` protocol (docs/65: one owner file per feature).
 //!
 //! The grid never models image cells: placements are forwarded to the host,
@@ -24,7 +24,7 @@
 //! today the union semantics make exact z unnecessary for forcing safety.
 
 use crate::bsp::{CellPx, GridPos, GridSize, Rect};
-use crate::geom::PxExtent;
+use crate::geom::{PxExtent, cells, nonneg_u32, nonneg_u8, param_count};
 use crate::damage::DamageTracker;
 
 /// Max simultaneously-tracked image placements per pane. Kitty clients
@@ -70,12 +70,14 @@ pub struct GraphicsState {
 }
 
 impl GraphicsState {
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.count == 0
     }
 
     /// Copy of live rects for the render force-pass (stack-bound, zero alloc).
+    #[must_use]
     pub fn snapshot_rects(&self) -> RectList {
         let mut list = RectList::default();
         for s in &self.slots {
@@ -123,7 +125,7 @@ impl GraphicsState {
         };
         // count = live ids; "live without rect" still gates is_empty() so the
         // clear-latch safety applies, while forcing simply never sees a hit.
-        self.count = self.slots.iter().filter(|s| s.id != 0).count() as u8;
+        self.count = param_count(self.slots.iter().filter(|s| s.id != 0).count());
     }
 
     /// Delete (`a=d`): `id = Some(i)` removes that placement; `None` removes
@@ -157,13 +159,13 @@ impl GraphicsState {
     }
 
     fn recount(&mut self) {
-        self.count = self.slots.iter().filter(|s| s.id != 0).count() as u8;
+        self.count = param_count(self.slots.iter().filter(|s| s.id != 0).count());
         // Rows may still be touched by the surviving rects; keep tracker,
         // render re-checks against the (smaller) snapshot — over-force only.
     }
 
     /// The pane's screen was cleared while graphics were live.
-    #[inline(always)]
+    #[inline]
     pub fn note_screen_clear(&mut self) {
         if self.count > 0 {
             self.remove_all();
@@ -176,7 +178,7 @@ impl GraphicsState {
     /// and raises the compositor full-invalidation latch (`note_screen_clear`);
     /// this is the silent-loss path, unlike client-explicit deletes. Focus is
     /// pixel-irrelevant.
-    #[inline(always)]
+    #[inline]
     pub fn note_tree_event(&mut self, ev: crate::tree_event::TreeEvent) {
         use crate::tree_event::TreeEvent;
         match ev {
@@ -187,7 +189,7 @@ impl GraphicsState {
 
     /// Scroll-region content shift: pane-local rects go stale; the scroll's
     /// wholesale row damage repaints over host pixels.
-    #[inline(always)]
+    #[inline]
     pub fn disarm(&mut self) {
         self.slots = [EMPTY_SLOT; MAX_IMAGES];
         self.count = 0;
@@ -196,12 +198,12 @@ impl GraphicsState {
         // problem exactly like sixel's stale-scroll limitation (docs/63 §4).
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn take_cleared(&mut self) -> bool {
         std::mem::take(&mut self.cleared_latch)
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn take_touched_rows(&mut self) -> DamageTracker {
         std::mem::take(&mut self.touched_rows)
     }
@@ -218,7 +220,7 @@ impl GraphicsState {
             }
             let ov = s.rect;
             if row >= ov.y as usize
-                && (row as u16) < ov.bottom()
+                && (cells(row)) < ov.bottom()
                 && start_col < ov.right() as usize
                 && end_col > ov.x as usize
             {
@@ -244,9 +246,19 @@ impl RectList {
             self.len += 1;
         }
     }
-    #[inline(always)]
+    /// The live rects, in insertion order.
+    #[inline]
     pub fn iter(&self) -> std::slice::Iter<'_, Rect> {
         self.items[..self.len as usize].iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a RectList {
+    type Item = &'a Rect;
+    type IntoIter = std::slice::Iter<'a, Rect>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
     }
 }
 
@@ -267,6 +279,7 @@ pub struct KvHeader {
 
 impl KvHeader {
     /// O(header) scan — stops at the `;` that begins payload data.
+    #[must_use]
     pub fn parse(header: &[u8]) -> Self {
         let mut kv = Self {
             action: None,
@@ -294,18 +307,17 @@ impl KvHeader {
             let n = v.parse::<i64>().ok();
             match k {
                 "a" => kv.action = v.as_bytes().first().copied(),
-                "i" => kv.id = n.map(|n| n.max(0) as u32),
-                "q" => kv.quiet = n.map(|n| n.clamp(0, 2) as u8).unwrap_or(0),
-                "x" => kv.x = n.map(|n| n.max(0) as u32).unwrap_or(0),
-                "y" => kv.y = n.map(|n| n.max(0) as u32).unwrap_or(0),
-                "w" => kv.w = n.map(|n| n.max(0) as u32).unwrap_or(0),
-                "h" => kv.h = n.map(|n| n.max(0) as u32).unwrap_or(0),
-                "c" => kv.cols = n.map(|n| n.max(0) as u32),
-                "r" => kv.rows = n.map(|n| n.max(0) as u32),
+                "i" => kv.id = n.map(|n| nonneg_u32(n.max(0))),
+                "q" => kv.quiet = n.map_or(0, |n| nonneg_u8(n.clamp(0, 2))),
+                "x" => kv.x = n.map_or(0, |n| nonneg_u32(n.max(0))),
+                "y" => kv.y = n.map_or(0, |n| nonneg_u32(n.max(0))),
+                "w" => kv.w = n.map_or(0, |n| nonneg_u32(n.max(0))),
+                "h" => kv.h = n.map_or(0, |n| nonneg_u32(n.max(0))),
+                "c" => kv.cols = n.map(|n| nonneg_u32(n.max(0))),
+                "r" => kv.rows = n.map(|n| nonneg_u32(n.max(0))),
                 "z" => {
                     kv.z = n
-                        .map(|n| n.clamp(i16::MIN as i64, i16::MAX as i64) as i16)
-                        .unwrap_or(0)
+                        .map_or(0, |n| i16::try_from(n).unwrap_or(0));
                 }
                 _ => {}
             }
@@ -317,16 +329,15 @@ impl KvHeader {
     /// otherwise pixel fields fold the cursor offsets in. The ceil/clamp bias
     /// itself lives in `CellPx::cover_rect` (docs/63), now the ONLY
     /// px->cells crossing in the codebase (docs/65: unit-typed primitives).
+    #[must_use]
     pub fn cover_rect(&self, pos: GridPos, screen: GridSize, cell: CellPx) -> Option<Rect> {
-        let cw = cell.width.max(1) as u32;
-        let ch = cell.height.max(1) as u32;
+        let cw = u32::from(cell.width.max(1));
+        let ch = u32::from(cell.height.max(1));
         let extent = PxExtent::new(
             self.cols
-                .map(|c| c.saturating_mul(cw))
-                .unwrap_or(self.w + self.x),
+                .map_or(self.w + self.x, |c| c.saturating_mul(cw)),
             self.rows
-                .map(|r| r.saturating_mul(ch))
-                .unwrap_or(self.h + self.y),
+                .map_or(self.h + self.y, |r| r.saturating_mul(ch)),
         );
         cell.cover_rect(pos, extent, screen)
     }
@@ -400,8 +411,8 @@ mod tests {
         g.note_span_write(2, 10, 13); // inside i=2
         g.note_span_write(5, 0, 79); // outside all rects' rows
         let touched = g.take_touched_rows();
-        assert!(touched.iter_rows().collect::<Vec<_>>().contains(&2));
-        assert!(!touched.iter_rows().collect::<Vec<_>>().contains(&5));
+        assert!(touched.iter().collect::<Vec<_>>().contains(&2));
+        assert!(!touched.iter().collect::<Vec<_>>().contains(&5));
 
         // Targeted delete.
         g.note_delete(Some(2));

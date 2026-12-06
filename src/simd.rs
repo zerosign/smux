@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::simd::cmp::SimdPartialEq;
 use std::simd::{Simd, u8x16, u8x32};
 
+use crate::geom::{cells};
 use crate::cell::{FLAG_GRAPHEME, FLAG_HYPERLINK, FLAG_UL_COLOR, FLAG_WIDE_SPACER, TerminalCell};
 use crate::damage::DamageTracker;
 use crate::sink::FrameScope;
@@ -53,7 +54,7 @@ unsafe fn find_next_diff_col_avx2(
     col
 }
 
-#[inline(always)]
+#[inline]
 fn find_next_diff_col_sse2(
     front_bytes: &[u8],
     back_bytes: &[u8],
@@ -72,7 +73,7 @@ fn find_next_diff_col_sse2(
     cols
 }
 
-#[inline(always)]
+#[inline]
 fn find_next_diff_col(
     front_row: &[TerminalCell],
     back_row: &[TerminalCell],
@@ -95,7 +96,7 @@ fn find_next_diff_col(
 
 /// Checks if another differing cell exists within `JUMP_COST_THRESHOLD` cells
 /// without crossing any wide-character spacer (`flags == 1`).
-#[inline(always)]
+#[inline]
 fn should_bridge_unchanged_gap(
     front_row: &[TerminalCell],
     back_row: &[TerminalCell],
@@ -114,7 +115,7 @@ fn should_bridge_unchanged_gap(
 }
 
 /// Pure function for differential screen scanning with `std::simd` and Jump Cost Threshold.
-/// Scans front vs back row cells and emits minimal escape sequences into FrameScope.
+/// Scans front vs back row cells and emits minimal escape sequences into `FrameScope`.
 pub fn diff_and_render_rows(
     front: &[TerminalCell],
     back: &mut [TerminalCell],
@@ -125,7 +126,7 @@ pub fn diff_and_render_rows(
     diff_and_render_rows_with_extras(front, back, damage, cols, frame, None);
 }
 
-#[inline(always)]
+#[inline]
 fn emit_ul_color(ul: u32, buf: &mut crate::sink::FrameBuffer) {
     // Byte-direct emission (no `format!` heap allocation on the render path).
     if let Some((r, g, b)) = crate::pen::color::unpack_rgb(ul) {
@@ -149,7 +150,7 @@ pub fn diff_and_render_rows_with_extras(
     let mut active_ul_color: u32 = 0;
     let mut active_link: Option<&str> = None;
 
-    for row in damage.iter_rows() {
+    for row in damage {
         let row_start = row * cols;
         let row_end = row_start + cols;
         if row_end > front.len() || row_end > back.len() {
@@ -176,7 +177,7 @@ pub fn diff_and_render_rows_with_extras(
             frame.ensure_sync_started();
             frame
                 .cursor
-                .move_to(crate::bsp::Pos::new(col as u16, row as u16), frame.buf);
+                .move_to(crate::bsp::Pos::new(cells(col), cells(row)), frame.buf);
 
             let run_start = col;
             while col < cols {
@@ -192,11 +193,11 @@ pub fn diff_and_render_rows_with_extras(
                     col += 1;
                     continue;
                 }
-                let cell_fg = front_row[col].fg_color;
-                let cell_bg = front_row[col].bg_color;
-                let cell_attr = front_row[col].attr;
-                if !frame.pen.matches(cell_fg, cell_bg, cell_attr) {
-                    frame.pen.sync(cell_fg, cell_bg, cell_attr, frame.buf);
+                let fg = front_row[col].fg_color;
+                let bg = front_row[col].bg_color;
+                let attr = front_row[col].attr;
+                if !frame.pen.matches(fg, bg, attr) {
+                    frame.pen.sync(fg, bg, attr, frame.buf);
                     if active_ul_color != 0 {
                         // SGR 0 inside Pen::sync resets underline color too
                         active_ul_color = 0;
@@ -256,8 +257,8 @@ pub fn diff_and_render_rows_with_extras(
                         let c = &front_row[blank_end];
                         if (c.codepoint != 0 && c.codepoint != 32)
                             || c.flags != 0
-                            || c.bg_color != cell_bg
-                            || c.attr != cell_attr
+                            || c.bg_color != bg
+                            || c.attr != attr
                             || *c == back_row[blank_end]
                         {
                             break;
@@ -266,25 +267,25 @@ pub fn diff_and_render_rows_with_extras(
                     }
                     let blank_len = blank_end - col;
                     if blank_len >= 10 {
-                        frame.buf.write_ech_cuf(blank_len as u16);
+                        frame.buf.write_ech_cuf(cells(blank_len));
                         back_row[col..blank_end].copy_from_slice(&front_row[col..blank_end]);
                         col = blank_end;
                         continue;
                     }
                 }
                 back_row[col] = front_row[col];
-                if (cell_flags & FLAG_GRAPHEME) != 0 {
-                    if let Some(ex) = extras {
-                        if let Some(cluster) = ex.graphemes.get(cp as usize) {
+                if (cell_flags & FLAG_GRAPHEME) != 0
+                    && let Some(ex) = extras
+                        && let Some(cluster) = ex.graphemes.get(cp as usize) {
                             frame.buf.write_str(cluster);
                             col += 1;
                             continue;
                         }
-                    }
-                }
                 // Direct ASCII fast-path: bypass char validation and utf8 encoding for standard 7-bit characters
                 if cp.wrapping_sub(32) <= (126 - 32) {
-                    frame.buf.push(cp as u8);
+                    // Guarded range is 32..=126; the mask keeps the byte
+                    // conversion total rather than relying on that range.
+                    frame.buf.push((cp & 0xFF) as u8);
                 } else if cp != 0 && cp != 32 {
                     if let Some(ch) = char::from_u32(cp) {
                         let mut utf8_buf = [0u8; 4];
@@ -299,7 +300,7 @@ pub fn diff_and_render_rows_with_extras(
                 col += 1;
             }
             let run_len = col - run_start;
-            frame.cursor.advance(run_len as u16);
+            frame.cursor.advance(cells(run_len));
         }
     }
 

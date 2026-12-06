@@ -11,7 +11,20 @@ pub struct PtyPair {
     pub slave: OwnedFd,
 }
 
-pub fn open_nonblocking_pty(cols: u16, rows: u16) -> io::Result<PtyPair> {
+/// Opens a pty pair sized to `size` (cells). The kernel's `winsize` is
+/// `u16` per axis, so the one saturating cell crossing lives here instead of
+/// at every allocation site.
+///
+/// # Errors
+///
+/// Returns the `io::Error` of the first failing step: `openpt` (no ptmx,
+/// process limit), `fcntl` on the master, `unlockpt`, or `TIOCGPTPEER`.
+///
+/// # Panics
+///
+/// Never; `Winsize` conversion saturates rather than panicking on a huge
+/// requested grid.
+pub fn open_nonblocking_pty(size: crate::bsp::GridSize) -> io::Result<PtyPair> {
     // 1. Open master (/dev/ptmx) with O_CLOEXEC directly in kernel
     let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)?;
 
@@ -27,8 +40,8 @@ pub fn open_nonblocking_pty(cols: u16, rows: u16) -> io::Result<PtyPair> {
 
     // 4. Set initial window size
     let ws = Winsize {
-        ws_row: rows,
-        ws_col: cols,
+        ws_row: crate::geom::cells(size.height),
+        ws_col: crate::geom::cells(size.width),
         ws_xpixel: 0,
         ws_ypixel: 0,
     };
@@ -47,11 +60,10 @@ pub fn spawn_login_shell(
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
     let mut cmd = std::process::Command::new(&shell);
 
-    if let Some(dir) = cwd {
-        if dir.is_dir() {
+    if let Some(dir) = cwd
+        && dir.is_dir() {
             cmd.current_dir(dir);
         }
-    }
 
     // Pass slave FD to child stdio (automatically dup'd & non-stdio FDs closed)
     cmd.stdin(slave.try_clone()?);

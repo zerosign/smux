@@ -5,7 +5,7 @@ pub const FLAG_UL_COLOR: u8 = 2;
 pub const FLAG_HYPERLINK: u8 = 4;
 pub const FLAG_GRAPHEME: u8 = 8;
 
-/// 16-byte cache-aligned TerminalCell.
+/// 16-byte cache-aligned `TerminalCell`.
 /// Exactly 4 cells fit into a single 64-byte L1 CPU cache line.
 #[repr(C, align(16))]
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug, Zeroable, Pod)]
@@ -36,10 +36,11 @@ impl TerminalCell {
         attr: 0,
         width: 1,
         flags: 0,
-        fg_color: 0xFFFFFFFF,
-        bg_color: 0x00000000,
+        fg_color: crate::pen::color::DEFAULT_FG_UI,
+        bg_color: crate::pen::color::DEFAULT_BG,
     };
 
+    #[must_use]
     pub fn new(codepoint: char, fg_color: u32, bg_color: u32) -> Self {
         Self {
             codepoint: codepoint as u32,
@@ -55,7 +56,7 @@ impl TerminalCell {
     /// wide-pair invariant: the VTE grid and every UI row writer (tab bar,
     /// popups) must produce the same spacer or the compositor's column model
     /// drifts from the host terminal's and stale cells survive redraws.
-    #[inline(always)]
+    #[inline]
     #[must_use]
     pub fn spacer_for(primary: &Self) -> Self {
         let mut spacer = Self::new(' ', primary.fg_color, primary.bg_color);
@@ -70,7 +71,7 @@ impl TerminalCell {
 /// The single width oracle: the VTE parser, the row writers, and the layout
 /// measurement all call it, so "how many columns is this string?" has one
 /// answer instead of a byte-length approximation.
-#[inline(always)]
+#[inline]
 #[must_use]
 pub fn char_cells(c: char) -> usize {
     let cp = c as u32;
@@ -102,7 +103,8 @@ pub fn text_cells(text: &str) -> usize {
 
 
 /// Leftmost cell of the wide pair covering `col` (or `col` when standalone).
-#[inline(always)]
+#[inline]
+#[must_use]
 pub fn pair_start_at(cells: &[TerminalCell], col: usize) -> usize {
     if col > 0
         && cells
@@ -118,7 +120,8 @@ pub fn pair_start_at(cells: &[TerminalCell], col: usize) -> usize {
 /// Expands `[start, end)` so it never begins on a wide spacer nor ends on a
 /// wide primary — selections and yank ranges must cover whole pairs. Slice
 /// twin of `ScreenBuffer::pair_closed_range` (works on scrollback lines too).
-#[inline(always)]
+#[inline]
+#[must_use]
 pub fn pair_closed_cols(cells: &[TerminalCell], start: usize, end: usize) -> (usize, usize) {
     let s = pair_start_at(cells, start);
     let mut e = end.min(cells.len());

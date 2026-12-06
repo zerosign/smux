@@ -33,6 +33,10 @@ pub struct Theme {
     pub attention_badge: u32,
     pub overlay_more_indicator: u32,
 
+    // Chrome-row prompts (search, rename) — text over `tab_bar_bg`
+    pub prompt_search_fg: u32,
+    pub prompt_rename_fg: u32,
+
     // Copy-Mode Selection
     pub selection_bg: u32,
     pub selection_fg: u32,
@@ -45,7 +49,7 @@ impl Default for Theme {
 }
 
 impl Theme {
-    /// Loads theme from $SMUX_THEME env var or ~/.config/smux/smux.toml, falling back to tokyo-night.
+    /// Loads theme from $`SMUX_THEME` env var or ~/.config/smux/smux.toml, falling back to tokyo-night.
     pub fn from_env_or_default() -> Self {
         let mut theme = if let Ok(env_theme) = std::env::var("SMUX_THEME") {
             Self::from_name(&env_theme).unwrap_or_else(Self::tokyo_night)
@@ -68,9 +72,8 @@ impl Theme {
     }
 
     fn read_config_oled_menu() -> bool {
-        let home = match std::env::var("HOME") {
-            Ok(h) => h,
-            Err(_) => return false,
+        let Ok(home) = std::env::var("HOME") else {
+            return false;
         };
         let candidates = [
             PathBuf::from(&home).join(".config/smux/smux.toml"),
@@ -81,22 +84,20 @@ impl Theme {
             if let Ok(content) = std::fs::read_to_string(path) {
                 for line in content.lines() {
                     let trimmed = line.trim();
-                    if trimmed.starts_with("oled_menu") || trimmed.starts_with("oled") {
-                        if let Some((_, val)) = trimmed.split_once('=') {
+                    if (trimmed.starts_with("oled_menu") || trimmed.starts_with("oled"))
+                        && let Some((_, val)) = trimmed.split_once('=') {
                             let v = val.trim().trim_matches('"').trim_matches('\'').trim();
                             if v == "true" || v == "1" || v == "oled" || v == "black" {
                                 return true;
                             }
                         }
-                    }
-                    if trimmed.starts_with("menu_bg") || trimmed.starts_with("menu_color") {
-                        if let Some((_, val)) = trimmed.split_once('=') {
+                    if (trimmed.starts_with("menu_bg") || trimmed.starts_with("menu_color"))
+                        && let Some((_, val)) = trimmed.split_once('=') {
                             let v = val.trim().trim_matches('"').trim_matches('\'').trim();
                             if v == "oled" || v == "black" || v == "#000000" {
                                 return true;
                             }
                         }
-                    }
                 }
             }
         }
@@ -104,21 +105,18 @@ impl Theme {
     }
 
     fn detect_foot_light_mode() -> bool {
-        let home = match std::env::var("HOME") {
-            Ok(h) => h,
-            Err(_) => return false,
+        let Ok(home) = std::env::var("HOME") else {
+            return false;
         };
         let path = PathBuf::from(home).join(".config/foot/foot.ini");
         if let Ok(content) = std::fs::read_to_string(path) {
             for line in content.lines() {
                 let trimmed = line.trim();
-                if trimmed.starts_with("initial-color-theme") {
-                    if let Some((_, val)) = trimmed.split_once('=') {
-                        if val.trim().eq_ignore_ascii_case("light") {
+                if trimmed.starts_with("initial-color-theme")
+                    && let Some((_, val)) = trimmed.split_once('=')
+                        && val.trim().eq_ignore_ascii_case("light") {
                             return true;
                         }
-                    }
-                }
             }
         }
         false
@@ -135,21 +133,21 @@ impl Theme {
             if let Ok(content) = std::fs::read_to_string(path) {
                 for line in content.lines() {
                     let trimmed = line.trim();
-                    if trimmed.starts_with("theme") {
-                        if let Some((_, val)) = trimmed.split_once('=') {
+                    if trimmed.starts_with("theme")
+                        && let Some((_, val)) = trimmed.split_once('=') {
                             let name = val.trim().trim_matches('"').trim_matches('\'').trim();
                             if !name.is_empty() {
                                 return Some(name.to_string());
                             }
                         }
-                    }
                 }
             }
         }
         None
     }
 
-    /// TokyoNight Dark Palette (Default smux aesthetic)
+    /// `TokyoNight` Dark Palette (Default smux aesthetic)
+    #[must_use]
     pub fn tokyo_night() -> Self {
         Self {
             name: "tokyo-night",
@@ -172,12 +170,15 @@ impl Theme {
             overlay_stashed_badge: color::rgb(0xe0, 0xaf, 0x68), // Warm orange/yellow (#e0af68)
             attention_badge: color::rgb(0xdb, 0x4b, 0x4b),     // Tokyo Night red (#db4b4b)
             overlay_more_indicator: color::rgb(0xe0, 0xaf, 0x68),
+            prompt_search_fg: color::rgb(0xe0, 0xaf, 0x68), // warm yellow
+            prompt_rename_fg: color::rgb(0x9e, 0xce, 0x6a),  // green
             selection_bg: color::rgb(0x28, 0x34, 0x57),
             selection_fg: color::rgb(255, 255, 255),
         }
     }
 
     /// Catppuccin Mocha Palette
+    #[must_use]
     pub fn catppuccin_mocha() -> Self {
         Self {
             name: "catppuccin-mocha",
@@ -200,12 +201,15 @@ impl Theme {
             overlay_stashed_badge: color::rgb(0xf9, 0xe2, 0xaf), // Yellow (#f9e2af)
             attention_badge: color::rgb(0xf3, 0x8b, 0xa8),     // Catppuccin red (#f38ba8)
             overlay_more_indicator: color::rgb(0xf9, 0xe2, 0xaf),
+            prompt_search_fg: color::rgb(0xf9, 0xe2, 0xaf), // Yellow
+            prompt_rename_fg: color::rgb(0xa6, 0xe3, 0xa1), // Green
             selection_bg: color::rgb(0x45, 0x47, 0x5a),
             selection_fg: color::rgb(0xf5, 0xe0, 0xdc),
         }
     }
 
     /// Gruvbox Dark Palette
+    #[must_use]
     pub fn gruvbox() -> Self {
         Self {
             name: "gruvbox-dark",
@@ -228,12 +232,15 @@ impl Theme {
             overlay_stashed_badge: color::rgb(0xfa, 0xbd, 0x2f), // Bright Yellow (#fabd2f)
             attention_badge: color::rgb(0xfb, 0x49, 0x34),     // Gruvbox red (#fb4934)
             overlay_more_indicator: color::rgb(0xfa, 0xbd, 0x2f),
+            prompt_search_fg: color::rgb(0xfa, 0xbd, 0x2f), // Bright Yellow
+            prompt_rename_fg: color::rgb(0xb8, 0xbb, 0x26), // Bright Green
             selection_bg: color::rgb(0x50, 0x49, 0x45),
             selection_fg: color::rgb(0xfb, 0xf1, 0xc7),
         }
     }
 
     /// Nord Palette
+    #[must_use]
     pub fn nord() -> Self {
         Self {
             name: "nord",
@@ -256,12 +263,15 @@ impl Theme {
             overlay_stashed_badge: color::rgb(0xeb, 0xcb, 0x8b),   // Aurora Yellow (#ebcb8b)
             attention_badge: color::rgb(0xbf, 0x61, 0x6a),         // Aurora red (#bf616a)
             overlay_more_indicator: color::rgb(0xeb, 0xcb, 0x8b),
+            prompt_search_fg: color::rgb(0xeb, 0xcb, 0x8b), // Aurora Yellow
+            prompt_rename_fg: color::rgb(0xa3, 0xbe, 0x8c), // Aurora Green
             selection_bg: color::rgb(0x4c, 0x56, 0x6a),
             selection_fg: color::rgb(0xec, 0xef, 0xf4),
         }
     }
 
     /// Terminal / ANSI Default (Transparent Background, Native Terminal Palette)
+    #[must_use]
     pub fn ansi_default() -> Self {
         Self {
             name: "ansi-default",
@@ -284,12 +294,15 @@ impl Theme {
             overlay_stashed_badge: color::ansi(3), // ANSI Yellow
             attention_badge: color::ansi(1), // ANSI Red
             overlay_more_indicator: color::ansi(3),
+            prompt_search_fg: color::ansi(3), // ANSI Yellow
+            prompt_rename_fg: color::ansi(2), // ANSI Green
             selection_bg: color::ansi(4),
             selection_fg: color::rgb(255, 255, 255),
         }
     }
 
     /// Light Theme Palette (Matches light terminal themes, e.g. Foot colors-light / GitHub Light)
+    #[must_use]
     pub fn light() -> Self {
         Self {
             name: "light",
@@ -312,12 +325,15 @@ impl Theme {
             overlay_stashed_badge: color::rgb(0xb2, 0x7a, 0x00),   // Dark gold/yellow (#b27a00)
             attention_badge: color::rgb(0xc9, 0x1a, 0x22),         // Dark red (#c91a22)
             overlay_more_indicator: color::rgb(0xb2, 0x7a, 0x00),
+            prompt_search_fg: color::rgb(0xb2, 0x7a, 0x00), // Dark gold
+            prompt_rename_fg: color::rgb(0x22, 0x86, 0x3a), // Green
             selection_bg: color::rgb(0xe0, 0xe0, 0xe0),
             selection_fg: color::rgb(0x1a, 0x1a, 0x1a),
         }
     }
 
     /// True OLED Black Palette (#000000 background for choose-tree modal, tab bar, and borders)
+    #[must_use]
     pub fn oled_black() -> Self {
         Self {
             name: "oled-black",
@@ -340,11 +356,14 @@ impl Theme {
             overlay_stashed_badge: color::rgb(0xe0, 0xaf, 0x68),
             attention_badge: color::rgb(0xdb, 0x4b, 0x4b),
             overlay_more_indicator: color::rgb(0xe0, 0xaf, 0x68),
+            prompt_search_fg: color::rgb(0xe0, 0xaf, 0x68), // warm yellow
+            prompt_rename_fg: color::rgb(0x9e, 0xce, 0x6a),  // green
             selection_bg: color::rgb(0x28, 0x34, 0x57),
             selection_fg: color::rgb(255, 255, 255),
         }
     }
 
+    #[must_use]
     pub fn from_name(name: &str) -> Option<Self> {
         match name.to_lowercase().as_str() {
             "oled" | "oled-black" | "black-oled" | "black" => Some(Self::oled_black()),

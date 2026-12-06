@@ -23,6 +23,7 @@
 //!   sources) — unreachable through foot, kept as a guard.
 
 /// CSI 200 ~ — start of a bracketed paste.
+use crate::geom::{count};
 pub const PASTE_START: &[u8; 6] = b"\x1b[200~";
 /// CSI 201 ~ — end of a bracketed paste.
 pub const PASTE_END: &[u8; 6] = b"\x1b[201~";
@@ -36,14 +37,25 @@ pub struct PasteSpan {
 }
 
 impl PasteSpan {
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub const fn new(start: u32, end: u32) -> Self {
         Self { start, end }
     }
 
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub const fn len(&self) -> u32 {
         self.end - self.start
+    }
+
+    /// A zero-width span annotates nothing; `is_empty` exists because `len`
+    /// does, and callers asking "was there a paste here?" should not have to
+    /// know the representation.
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.end == self.start
     }
 }
 
@@ -59,7 +71,8 @@ pub struct Framed {
 
 impl Framed {
     /// View of a span's payload.
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn paste(&self, span: PasteSpan) -> &[u8] {
         &self.bytes[span.start as usize..span.end as usize]
     }
@@ -80,18 +93,20 @@ pub struct PasteFramer {
     pending: Vec<u8>,
     /// Watermark into `pending`: first offset that may contain a (split) end marker.
     scan_from: usize,
-    /// 0 or 2..=5 trailing bytes that are a strict prefix of PASTE_START.
+    /// 0 or 2..=5 trailing bytes that are a strict prefix of `PASTE_START`.
     carry: Vec<u8>,
 }
 
 impl PasteFramer {
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn in_paste(&self) -> bool {
         self.in_paste
     }
 
     /// Test-visible carry state (split-marker diagnostics).
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn carry(&self) -> &[u8] {
         &self.carry
     }
@@ -157,53 +172,146 @@ impl PasteFramer {
         loop {
             if self.in_paste {
                 self.pending.extend_from_slice(&buf); // keep ALL bytes: no per-read loss
-                match Self::find_subslice_from(&self.pending, self.scan_from, PASTE_END) {
-                    Some(i) => {
-                        // CONFIRMED: content joins the linear buffer as one
-                        // annotated span; everything after the marker keeps
-                        // scanning in stream order.
-                        let start = framed.bytes.len() as u32;
-                        Self::strip_paste_end_into(&self.pending[..i], &mut framed.bytes);
-                        framed
-                            .spans
-                            .push(PasteSpan::new(start, framed.bytes.len() as u32));
-                        buf = self.pending.split_off(i + PASTE_END.len());
-                        self.pending.clear();
-                        self.in_paste = false;
-                        self.scan_from = 0;
-                    }
-                    None => {
-                        // The end marker may be split across reads: rescan the
-                        // last 5 bytes (max marker prefix) on the next chunk.
-                        self.scan_from = self
-                            .pending
-                            .len()
-                            .saturating_sub(PASTE_END.len() - 1);
-                        return Some(framed);
-                    }
+                if let Some(i) = Self::find_subslice_from(&self.pending, self.scan_from, PASTE_END) {
+                    // CONFIRMED: content joins the linear buffer as one
+                    // annotated span; everything after the marker keeps
+                    // scanning in stream order.
+                    let start = count(framed.bytes.len());
+                    Self::strip_paste_end_into(&self.pending[..i], &mut framed.bytes);
+                    framed
+                        .spans
+                        .push(PasteSpan::new(start, count(framed.bytes.len())));
+                    buf = self.pending.split_off(i + PASTE_END.len());
+                    self.pending.clear();
+                    self.in_paste = false;
+                    self.scan_from = 0;
+                } else {
+                    // The end marker may be split across reads: rescan the
+                    // last 5 bytes (max marker prefix) on the next chunk.
+                    self.scan_from = self
+                        .pending
+                        .len()
+                        .saturating_sub(PASTE_END.len() - 1);
+                    return Some(framed);
                 }
+            } else if let Some(i) = Self::find_subslice_from(&buf, 0, PASTE_START) {
+                framed.bytes.extend_from_slice(&buf[..i]); // keystrokes, in order
+                self.in_paste = true;
+                self.scan_from = 0;
+                buf.drain(..i + PASTE_START.len());
             } else {
-                match Self::find_subslice_from(&buf, 0, PASTE_START) {
-                    Some(i) => {
-                        framed.bytes.extend_from_slice(&buf[..i]); // keystrokes, in order
-                        self.in_paste = true;
-                        self.scan_from = 0;
-                        buf.drain(..i + PASTE_START.len());
-                    }
-                    None => {
-                        let keep = Self::partial_marker_suffix(&buf);
-                        let split = buf.len() - keep;
-                        framed.bytes.extend_from_slice(&buf[..split]);
-                        buf.drain(..split);
-                        self.carry = buf; // 2..=5 bytes, or empty
-                        return Some(framed);
-                    }
-                }
+                let keep = Self::partial_marker_suffix(&buf);
+                let split = buf.len() - keep;
+                framed.bytes.extend_from_slice(&buf[..split]);
+                buf.drain(..split);
+                self.carry = buf; // 2..=5 bytes, or empty
+                return Some(framed);
             }
             if buf.is_empty() {
                 return Some(framed);
             }
         }
+    }
+}
+
+/// The paste retry timer: a `timerfd` plus the latch that says whether it is
+/// armed. They are one concept — an fd whose state you cannot read is why
+/// `flush_armed` used to sit beside `flush_tfd` as two loose `Session` fields.
+/// Zero idle cost: disarmed means a zero interval, so `epoll` never wakes.
+pub struct PasteFlush {
+    fd: std::os::fd::OwnedFd,
+    armed: bool,
+}
+
+impl Default for PasteFlush {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Repeat interval for pending-output retries: long enough that a blocked
+/// non-blocking PTY gets a real chance to drain, short enough to stay under
+/// one frame at 60 Hz.
+const FLUSH_INTERVAL_NS: i64 = 25_000_000;
+
+impl PasteFlush {
+    /// Creates the non-blocking, CLOEXEC monotonic timer (disarmed).
+    ///
+    /// # Panics
+    ///
+    /// If `timerfd_create` fails. Without it, paste output that hit `EAGAIN`
+    /// would never be retried, so there is no recoverable path.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            fd: rustix::time::timerfd_create(
+                rustix::time::TimerfdClockId::Monotonic,
+                rustix::time::TimerfdFlags::NONBLOCK | rustix::time::TimerfdFlags::CLOEXEC,
+            )
+            .expect("timerfd_create failed"),
+            armed: false,
+        }
+    }
+
+    /// A clone of the fd for event-loop registration (the owner keeps its own).
+    ///
+    /// # Errors
+    ///
+    /// Propagates the `EBADF`/`EMFILE` failure of the underlying `dup`.
+    pub fn try_clone_fd(&self) -> std::io::Result<std::os::fd::OwnedFd> {
+        self.fd.try_clone()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_armed(&self) -> bool {
+        self.armed
+    }
+
+    /// Starts the repeat tick. A no-op when already armed, so callers may set
+    /// it on every write instead of tracking the transition.
+    pub fn arm(&mut self) {
+        if self.armed {
+            return;
+        }
+        self.set_interval(FLUSH_INTERVAL_NS);
+        self.armed = true;
+    }
+
+    /// Stops the tick (zero interval: the loop never wakes for it).
+    pub fn disarm(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.set_interval(0);
+        self.armed = false;
+    }
+
+    /// Reads the expiration counter so `Mode::Level` readiness clears. Must be
+    /// called even when disarmed: an elapsed tick stays readable otherwise and
+    /// would spin the event loop.
+    pub fn take_expirations(&self) {
+        let mut expirations = 0u64;
+        let _ = rustix::io::read(
+            &self.fd,
+            bytemuck::bytes_of_mut(&mut expirations),
+        );
+    }
+
+    fn set_interval(&mut self, interval_ns: i64) {
+        let ts = rustix::time::Timespec {
+            tv_sec: 0,
+            tv_nsec: interval_ns,
+        };
+        let spec = rustix::time::Itimerspec {
+            it_interval: ts,
+            it_value: ts,
+        };
+        let _ = rustix::time::timerfd_settime(
+            &self.fd,
+            rustix::time::TimerfdTimerFlags::empty(),
+            &spec,
+        );
     }
 }
 

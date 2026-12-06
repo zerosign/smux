@@ -20,7 +20,7 @@
 //! still hold", this struct models "what this pane caused and covers".
 
 use crate::bsp::{CellPx, GridPos, GridSize, Rect};
-use crate::geom::PxExtent;
+use crate::geom::{PxExtent, cells, count};
 use crate::damage::DamageTracker;
 
 /// Pane-local Sixel lifecycle: emitted/needs-repaint latches and the
@@ -30,7 +30,7 @@ pub struct SixelState {
     /// A live image was forwarded and the host may still show it.
     emitted: bool,
     /// Edge latch: the screen was wiped while an image was live, so the
-    /// compositor must force-overwrite its region (take_cleared consumer).
+    /// compositor must force-overwrite its region (`take_cleared` consumer).
     cleared_latch: bool,
     /// Cell rect (pane-local virtual grid) currently carrying host pixels.
     overlay: Option<Rect>,
@@ -41,7 +41,7 @@ pub struct SixelState {
 impl SixelState {
     /// A sixel DCS was just forwarded: re-arm the overlay for the covered
     /// rect (None when the extent is unknowable → only full-clear safety).
-    #[inline(always)]
+    #[inline]
     pub fn note_image(&mut self, covered: Option<Rect>) {
         self.emitted = true;
         self.overlay = covered;
@@ -49,8 +49,8 @@ impl SixelState {
     }
 
     /// The pane's screen was cleared while graphics may be live: drop the
-    /// overlay, latch for compositor-wide invalidation (take_cleared).
-    #[inline(always)]
+    /// overlay, latch for compositor-wide invalidation (`take_cleared`).
+    #[inline]
     pub fn note_screen_clear(&mut self) {
         if self.emitted {
             self.emitted = false;
@@ -61,27 +61,28 @@ impl SixelState {
     }
 
     /// Render-side consumption of the screen-clear latch.
-    #[inline(always)]
+    #[inline]
     pub fn take_cleared(&mut self) -> bool {
         std::mem::take(&mut self.cleared_latch)
     }
 
     /// Cells the host may currently paint pixels over (docs/63 forcing rule:
     /// render re-emits rows whose cells were actually written inside this rect).
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn overlay(&self) -> Option<Rect> {
         self.overlay
     }
 
     /// Records a cell span write `[start_col, end_col)` on `row` so render
     /// only forces re-emission when the write overlaps the active overlay.
-    #[inline(always)]
+    #[inline]
     pub fn note_span_write(&mut self, row: usize, start_col: usize, end_col: usize) {
         let Some(ov) = self.overlay else {
             return;
         };
         if row >= ov.y as usize
-            && (row as u16) < ov.bottom()
+            && (cells(row)) < ov.bottom()
             && start_col < ov.right() as usize
             && end_col > ov.x as usize
         {
@@ -89,7 +90,7 @@ impl SixelState {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn take_touched_rows(&mut self) -> DamageTracker {
         std::mem::take(&mut self.touched_rows)
     }
@@ -99,7 +100,7 @@ impl SixelState {
     /// to host cells, while the host may still be showing the pixels. That is
     /// exactly `note_screen_clear` — drop tracking AND raise the
     /// full-invalidation latch. A focus change is pixel-irrelevant.
-    #[inline(always)]
+    #[inline]
     pub fn note_tree_event(&mut self, ev: crate::tree_event::TreeEvent) {
         use crate::tree_event::TreeEvent;
         match ev {
@@ -110,7 +111,7 @@ impl SixelState {
 
     /// Content shifted (scroll region ops): coordinates go stale; rows are
     /// re-emitted wholesale by the scroll's damage anyway.
-    #[inline(always)]
+    #[inline]
     pub fn disarm(&mut self) {
         self.overlay = None;
         self.touched_rows.clear();
@@ -118,7 +119,7 @@ impl SixelState {
 
     /// A new image was forwarded, emitted at `pos`: size it from the stream,
     /// convert to covered cells, and re-arm (the single entry point).
-    #[inline(always)]
+    #[inline]
     pub fn arm_from_payload(
         &mut self,
         payload: &[u8],
@@ -145,13 +146,14 @@ pub(super) fn image_pixels(payload: &[u8]) -> Option<PxExtent> {
     for op in (SixelLexer { rest: payload }) {
         envelope.apply(op);
     }
-    envelope.extent_px().map(|(w, h)| PxExtent::new(w as u32, h as u32))
+    envelope.extent_px().map(|(w, h)| PxExtent::new(count(w), count(h)))
 }
 
 /// DEC data-stream grammar position. Every byte resolves to exactly one op;
 /// parameter bytes (`!N<char>`, `#reg[;comp…]`, `"a;b;c;d`) are consumed by
 /// the lexer, so `PaintCursor` never sees raw digits it could misread.
 #[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 enum SixelOp {
     Paint(usize),
     CarriageReturn,
@@ -178,9 +180,9 @@ fn numeric_field_span(bytes: &[u8]) -> &[u8] {
 }
 
 /// Sixel graphic chars are the range 0x3F–0x7A (`?`, `@`, `A`–`Z`,
-/// `[ \ ] ^ _ \``, `a`–`z`); the bitmap bits ride their ASCII value.
+/// ``[ \ ] ^ _ ` ``, `a`–`z`); the bitmap bits ride their ASCII value.
 /// Digits are *parameter-only* — never standalone graphics.
-#[inline(always)]
+#[inline]
 fn is_graphic(b: u8) -> bool {
     matches!(b, 0x3F..=0x7A)
 }
@@ -191,7 +193,7 @@ struct SixelLexer<'a> {
     rest: &'a [u8],
 }
 
-impl<'a> Iterator for SixelLexer<'a> {
+impl Iterator for SixelLexer<'_> {
     type Item = SixelOp;
 
     fn next(&mut self) -> Option<SixelOp> {
@@ -284,24 +286,24 @@ struct PaintCursor {
 impl PaintCursor {
     /// Paint `n` graphic columns; tracks the max immediately so `+`
     /// (stack-without-rewind) cannot lose a wide band.
-    #[inline(always)]
+    #[inline]
     fn paint(&mut self, n: usize) {
         self.col += n;
         self.widest = self.widest.max(self.col);
     }
 
-    #[inline(always)]
+    #[inline]
     fn carriage_return(&mut self) {
         self.col = 0;
     }
 
-    #[inline(always)]
+    #[inline]
     fn next_band(&mut self) {
         self.col = 0;
         self.stacked_bands += 1;
     }
 
-    #[inline(always)]
+    #[inline]
     fn stack_band(&mut self) {
         self.stacked_bands += 1;
     }

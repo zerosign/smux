@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use crate::bsp::GridPos;
+use crate::geom::{cells, count};
 use crate::cell::{FLAG_GRAPHEME, FLAG_HYPERLINK, FLAG_UL_COLOR, TerminalCell};
 
 /// Lazy state for `Mode 2027` grapheme clustering (only allocated when Mode 2027 is active).
@@ -25,19 +26,21 @@ pub struct CellExtras {
 }
 
 impl CellExtras {
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.ul_colors.is_empty()
             && self.hyperlink_cells.is_empty()
-            && self.graphemes.as_ref().map_or(true, |g| g.pool.is_empty())
+            && self.graphemes.as_ref().is_none_or(|g| g.pool.is_empty())
     }
 
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn grapheme_pool(&self) -> &[String] {
         self.graphemes.as_deref().map_or(&[], |g| g.pool.as_slice())
     }
 
-    #[inline(always)]
+    #[inline]
     pub(super) fn pen_flags(&self) -> u8 {
         let mut flags = 0u8;
         if self.ul_color != 0 {
@@ -49,12 +52,12 @@ impl CellExtras {
         flags
     }
 
-    #[inline(always)]
+    #[inline]
     pub(super) fn set_ul_color(&mut self, color: u32) {
         self.ul_color = color;
     }
 
-    #[inline(always)]
+    #[inline]
     pub(super) fn has_cell_maps(&self) -> bool {
         !self.ul_colors.is_empty() || !self.hyperlink_cells.is_empty()
     }
@@ -63,15 +66,15 @@ impl CellExtras {
         if uri.is_empty() {
             self.active_hyperlink = None;
         } else if let Some(idx) = self.hyperlinks.iter().position(|u| u == uri) {
-            self.active_hyperlink = Some(idx as u16);
+            self.active_hyperlink = Some(cells(idx));
         } else if self.hyperlinks.len() < u16::MAX as usize {
-            let idx = self.hyperlinks.len() as u16;
+            let idx = cells(self.hyperlinks.len());
             self.hyperlinks.push(uri.to_string());
             self.active_hyperlink = Some(idx);
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(super) fn note_grapheme_anchor(&mut self, phys_r: usize, col: usize) {
         let g = self.graphemes.get_or_insert_with(Default::default);
         g.last_cell_pos = Some(GridPos::new(col, phys_r));
@@ -80,19 +83,19 @@ impl CellExtras {
 
     /// Physical-row anchor of the clusterable cell, if any (owned state lookup;
     /// adjacency interpretation against the live cursor is `PaneGrid`'s job).
-    #[inline(always)]
+    #[inline]
     pub(super) fn anchor_pos(&self) -> Option<GridPos> {
         self.graphemes.as_ref().and_then(|g| g.last_cell_pos)
     }
 
-    #[inline(always)]
+    #[inline]
     pub(super) fn clear_pending_zwj(&mut self) {
         if let Some(ref mut g) = self.graphemes {
             g.pending_zwj = false;
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub(super) fn has_pending_zwj(&self) -> bool {
         self.graphemes.as_ref().is_some_and(|g| g.pending_zwj)
     }
@@ -119,7 +122,7 @@ impl CellExtras {
             let mut cluster = String::with_capacity(8);
             cluster.push(base_ch);
             cluster.push(c);
-            let pool_id = g.pool.len() as u32;
+            let pool_id = count(g.pool.len());
             g.pool.push(cluster);
             existing.codepoint = pool_id;
             existing.flags |= FLAG_GRAPHEME;
@@ -179,7 +182,7 @@ impl CellExtras {
         &self.hyperlinks
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn clear_row(&mut self, phys_r: usize) {
         if !self.ul_colors.is_empty() {
             self.ul_colors.retain(|&(r, _), _| r != phys_r);
@@ -189,7 +192,7 @@ impl CellExtras {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn record_cell(&mut self, phys_r: usize, col: usize) {
         if self.ul_color != 0 {
             self.ul_colors.insert((phys_r, col), self.ul_color);

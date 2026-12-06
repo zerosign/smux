@@ -1,4 +1,3 @@
-use std::ffi::CStr;
 use std::io;
 use std::ptr::NonNull;
 
@@ -30,12 +29,12 @@ impl Buffer {
         let raw_total = capacity_lines * line_bytes;
         let total_bytes = (raw_total + page_size - 1) & !(page_size - 1);
 
-        let name = CStr::from_bytes_with_nul(b"smux_history\0").unwrap();
+        let name = c"smux_history";
         let mfd = memfd_create(name, MemfdFlags::CLOEXEC)
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+            .map_err(|e| io::Error::other(e.to_string()))?;
 
         ftruncate(&mfd, total_bytes as u64)
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+            .map_err(|e| io::Error::other(e.to_string()))?;
 
         let reserve_ptr = unsafe {
             mmap_anonymous(
@@ -44,7 +43,7 @@ impl Buffer {
                 ProtFlags::empty(),
                 MapFlags::PRIVATE,
             )
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?
+            .map_err(|e| io::Error::other(e.to_string()))?
         };
 
         let _m1 = unsafe {
@@ -56,7 +55,7 @@ impl Buffer {
                 &mfd,
                 0,
             )
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?
+            .map_err(|e| io::Error::other(e.to_string()))?
         };
 
         let second_addr = (reserve_ptr as usize + total_bytes) as *mut std::ffi::c_void;
@@ -69,7 +68,7 @@ impl Buffer {
                 &mfd,
                 0,
             )
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?
+            .map_err(|e| io::Error::other(e.to_string()))?
         };
 
         Ok(Self {
@@ -82,12 +81,12 @@ impl Buffer {
         })
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn clear(&mut self) {
         self.head = 0;
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn append_line(&mut self, cells: &[TerminalCell]) {
         let line_idx = self.head % self.capacity_lines;
         let offset = line_idx * (self.line_bytes / std::mem::size_of::<TerminalCell>());
@@ -105,7 +104,8 @@ impl Buffer {
         self.head += 1;
     }
 
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn get_line(&self, line_idx: usize) -> &[TerminalCell] {
         let norm_idx = line_idx % self.capacity_lines;
         let offset = norm_idx * (self.line_bytes / std::mem::size_of::<TerminalCell>());
@@ -115,7 +115,7 @@ impl Buffer {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn get_line_mut(&mut self, line_idx: usize) -> &mut [TerminalCell] {
         let norm_idx = line_idx % self.capacity_lines;
         let offset = norm_idx * (self.line_bytes / std::mem::size_of::<TerminalCell>());
@@ -133,19 +133,22 @@ impl Buffer {
         let bytes = pages_to_reclaim * 4096;
         unsafe {
             madvise(self.ptr.as_ptr().cast(), bytes, Advice::LinuxDontNeed)
-                .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+                .map_err(|e| io::Error::other(e.to_string()))?;
         }
         Ok(())
     }
 
+    #[must_use]
     pub fn head(&self) -> usize {
         self.head
     }
 
+    #[must_use]
     pub fn capacity_lines(&self) -> usize {
         self.capacity_lines
     }
 
+    #[must_use]
     pub fn cols(&self) -> usize {
         self.cols
     }

@@ -95,6 +95,7 @@ impl Default for SmuxParser {
 }
 
 impl SmuxParser {
+    #[must_use]
     pub const fn new() -> Self {
         Self {
             state: ParserState::Ground,
@@ -111,7 +112,7 @@ impl SmuxParser {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     fn clear_string_buf(&mut self) {
         self.string_buf.clear();
         if self.string_buf.capacity() > 65536 {
@@ -119,7 +120,7 @@ impl SmuxParser {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     fn push_string_slice(&mut self, slice: &[u8]) {
         let avail = MAX_STRING_BUF.saturating_sub(self.string_buf.len());
         let take = slice.len().min(avail);
@@ -128,7 +129,7 @@ impl SmuxParser {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn reset(&mut self) {
         self.state = ParserState::Ground;
         self.params.reset();
@@ -283,24 +284,8 @@ impl SmuxParser {
                     i += 1;
 
                     match b {
-                        b'?' => {
-                            self.params.has_prefix_question = true;
-                            self.state = ParserState::CsiParam;
-                        }
-                        b'>' => {
-                            self.params.has_prefix_greater = true;
-                            self.state = ParserState::CsiParam;
-                        }
-                        b'<' => {
-                            self.params.has_prefix_less = true;
-                            self.state = ParserState::CsiParam;
-                        }
-                        b'=' => {
-                            self.params.has_prefix_equals = true;
-                            self.state = ParserState::CsiParam;
-                        }
-                        b'!' => {
-                            self.params.has_prefix_bang = true;
+                        b'!' | b'<' | b'=' | b'?' | b'>' => {
+                            self.params.prefix = Some(b);
                             self.state = ParserState::CsiParam;
                         }
                         b'0'..=b'9' => {
@@ -453,10 +438,8 @@ impl SmuxParser {
                         let s = std::str::from_utf8(&self.string_buf).unwrap_or("");
                         self.osc_num = s.parse::<u32>().unwrap_or(0);
                         self.string_buf.clear();
-                    } else {
-                        if self.string_buf.len() < MAX_STRING_BUF {
-                            self.string_buf.push(b);
-                        }
+                    } else if self.string_buf.len() < MAX_STRING_BUF {
+                        self.string_buf.push(b);
                     }
                 }
 
@@ -610,7 +593,7 @@ impl SmuxParser {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     fn handle_utf8_byte<H: TerminalHandler>(&mut self, b: u8, handler: &mut H) {
         if self.utf8_len == 0 {
             // Lead byte

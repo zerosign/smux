@@ -11,7 +11,7 @@
 //!   single truth shared by tab-bar badges and IPC `attention` fields.
 //! - **Egress (this file)**: `drain_hidden` — attributed notifications for
 //!   hidden and stashed panes, focus-aware bell policy for the visible one.
-//!   The visible pane's raw HostEvent pump (presentation: APC/pointer) stays
+//!   The visible pane's raw `HostEvent` pump (presentation: APC/pointer) stays
 //!   in Session because presentation is not attention.
 
 use std::collections::HashMap;
@@ -23,8 +23,9 @@ use crate::sink::FrameBuffer;
 use crate::vte::host::HostEvent;
 
 /// Pane attribution for host-side attention events: "tab N · <title|proc>".
-/// Titles come from the pane's own OSC 0/2 (HostBridge), falling back to
+/// Titles come from the pane's own OSC 0/2 (`HostBridge`), falling back to
 /// the child process name, mirroring the choose-tree naming source.
+#[must_use]
 pub fn attention_label(tab_id: u32, pane: &Pane) -> String {
     let raw = pane.grid.host().title();
     let base = if raw.is_empty() {
@@ -32,23 +33,24 @@ pub fn attention_label(tab_id: u32, pane: &Pane) -> String {
     } else {
         raw.to_string()
     };
-    format!("tab {} · {}", tab_id, base)
+    format!("tab {tab_id} · {base}")
 }
 
 /// OSC 777 emission with control/terminator sanitization so application
 /// text can never break out of the notification sequence on the host.
+#[must_use]
 pub fn attention_seq(label: &str, title: &str, msg: &str) -> String {
     let final_title = if title.is_empty() {
         label.to_string()
     } else {
-        format!("{} — {}", label, title)
+        format!("{label} — {title}")
     };
     let safe_title: String = final_title
         .chars()
         .filter(|c| !c.is_control() && *c != ';')
         .collect();
     let safe_msg: String = msg.chars().filter(|c| !c.is_control()).collect();
-    format!("\x1b]777;notify;{};{}\x07", safe_title, safe_msg)
+    format!("\x1b]777;notify;{safe_title};{safe_msg}\x07")
 }
 
 /// Highest attention source for one pane: a latched bell outranks program
@@ -69,6 +71,7 @@ pub fn pane_attention(pane: &Pane) -> Option<Attention> {
 /// UNWATCHED panes. Returns the source (not a glyph) so tab-bar badges and
 /// IPC `attention` fields share one truth. Never stored; clears the frame
 /// the signal is acknowledged.
+#[must_use]
 pub fn tab_attention(tabs: &[Tab], active_tab_idx: usize) -> Vec<Option<Attention>> {
     tabs.iter()
         .enumerate()
@@ -97,10 +100,16 @@ pub fn tab_attention(tabs: &[Tab], active_tab_idx: usize) -> Vec<Option<Attentio
 /// `was_same_active` = the visible pane was also visible last frame
 /// (Session's `prev_active_key` edge detector); no first-frame special case
 /// lives here (Session decides it).
-pub fn drain(tabs: &mut [Tab], stashed: &mut HashMap<u32, StashedPane>, active_visible: (usize, u32), was_same_active: bool, fb: &mut FrameBuffer) {
+pub fn drain<S: std::hash::BuildHasher>(
+    tabs: &mut [Tab],
+    stashed: &mut HashMap<u32, StashedPane, S>,
+    active_visible: (usize, u32),
+    was_same_active: bool,
+    fb: &mut FrameBuffer,
+) {
     for (tab_idx, tab) in tabs.iter_mut().enumerate() {
         let tab_id = tab.id;
-        for (pane_id, pane) in tab.panes.iter_mut() {
+        for (pane_id, pane) in &mut tab.panes {
             if (tab_idx, *pane_id) == active_visible {
                 if pane.grid.host().bell_latched() {
                     if was_same_active {
@@ -129,7 +138,7 @@ pub fn drain(tabs: &mut [Tab], stashed: &mut HashMap<u32, StashedPane>, active_v
                 raw.to_string()
             }
         };
-        let label = format!("stashed #{} · {}", s_id, base);
+        let label = format!("stashed #{s_id} · {base}");
         for event in stashed_pane.pane.grid.host_mut().drain_events() {
             if let HostEvent::Notification { title, msg } = event {
                 fb.write_str(&attention_seq(&label, &title, &msg));

@@ -8,7 +8,7 @@
 use std::simd::cmp::SimdPartialOrd;
 use std::simd::{Simd, u8x16, u8x32};
 
-#[inline(always)]
+#[inline]
 fn scan_ascii_run_16(bytes: &[u8], mut i: usize) -> usize {
     let len = bytes.len();
     let min_ascii = u8x16::splat(0x20);
@@ -26,7 +26,7 @@ fn scan_ascii_run_16(bytes: &[u8], mut i: usize) -> usize {
 
     while i < len {
         let b = bytes[i];
-        if b < 0x20 || b > 0x7E {
+        if !(0x20..=0x7E).contains(&b) {
             break;
         }
         i += 1;
@@ -58,7 +58,8 @@ unsafe fn scan_ascii_run_avx2(bytes: &[u8]) -> usize {
 
 /// Scans a byte slice and returns the length of the leading contiguous run
 /// of printable ASCII characters (`0x20..=0x7E`).
-#[inline(always)]
+#[inline]
+#[must_use]
 pub fn scan_ascii_run(bytes: &[u8]) -> usize {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {

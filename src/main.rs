@@ -66,10 +66,11 @@ fn contains_cursor_mode_flip(bytes: &[u8]) -> bool {
 }
 
 #[inline]
-pub fn adjust_input_for_cursor_mode<'a>(
-    bytes: &'a [u8],
+#[must_use]
+pub fn adjust_input_for_cursor_mode(
+    bytes: &[u8],
     cursor_key_mode: bool,
-) -> std::borrow::Cow<'a, [u8]> {
+) -> std::borrow::Cow<'_, [u8]> {
     if !cursor_key_mode || bytes.is_empty() || !contains_cursor_mode_flip(bytes) {
         return std::borrow::Cow::Borrowed(bytes);
     }
@@ -194,7 +195,7 @@ fn main() -> io::Result<()> {
         }
 
         if let Err(e) = run_client_command(&args) {
-            eprintln!("smux client error: {}", e);
+            eprintln!("smux client error: {e}");
             std::process::exit(1);
         }
         return Ok(());
@@ -218,7 +219,7 @@ fn main() -> io::Result<()> {
 
     // Setup EventLoop
     let mut event_loop: EventLoop<Session> =
-        EventLoop::try_new().map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+        EventLoop::try_new().map_err(|e| io::Error::other(e.to_string()))?;
     let loop_handle = event_loop.handle();
 
     // Bind Unix Domain Socket for Control Plane API
@@ -245,7 +246,7 @@ fn main() -> io::Result<()> {
     // Initial Login Shell — pane geometry comes from the same screen split
     // the renderer and the tab bar use (no local `rows - 1` / `base_y`).
     let workspace = session.workspace_rect();
-    let pty_pair = open_nonblocking_pty(workspace.width, workspace.height)?;
+    let pty_pair = open_nonblocking_pty(workspace.grid_size())?;
     let child_pid = spawn_login_shell(pty_pair.slave, &sock_path.to_string_lossy(), 1, 1, None)?;
     let viewport = Viewport::new(
         workspace.x,
@@ -369,7 +370,7 @@ fn main() -> io::Result<()> {
                 active_tab
                     .panes
                     .get(&active_tab.active_pane_id)
-                    .map_or(false, |p| p.viewport.scroll_offset > 0)
+                    .is_some_and(|p| p.viewport.scroll_offset > 0)
             };
 
             // Fast path (tmux/zellij style):
@@ -455,7 +456,7 @@ fn main() -> io::Result<()> {
                         ));
                         let cwd = session.active_pane_cwd();
                         if let Ok(pair) =
-                            open_nonblocking_pty(size.width as u16, size.height as u16)
+                            open_nonblocking_pty(size)
                         {
                             let active_tab = &session.tabs[session.active_tab_idx];
                             let new_id = session.next_pane_id;
@@ -475,7 +476,7 @@ fn main() -> io::Result<()> {
                             .second_pane_size(GridSize::new(active_w as usize, active_h as usize));
                         let cwd = session.active_pane_cwd();
                         if let Ok(pair) =
-                            open_nonblocking_pty(size.width as u16, size.height as u16)
+                            open_nonblocking_pty(size)
                         {
                             let active_tab = &session.tabs[session.active_tab_idx];
                             let new_id = session.next_pane_id;
@@ -528,7 +529,7 @@ fn main() -> io::Result<()> {
                             let active_tab = &mut session.tabs[session.active_tab_idx];
                             if active_tab.panes.len() > 1 {
                                 let mut pane_ids: Vec<u32> = active_tab.panes.keys().copied().collect();
-                                pane_ids.sort();
+                                pane_ids.sort_unstable();
                                 if let Some(pos) = pane_ids.iter().position(|&id| id == active_tab.active_pane_id) {
                                     let prev_id = active_tab.active_pane_id;
                                     let next_pos = (pos + 1) % pane_ids.len();
@@ -545,7 +546,7 @@ fn main() -> io::Result<()> {
                         if let Some((prev_id, next_id)) = focus_change {
                             session.update_pane_focus(prev_id, next_id);
                             session.needs_render = true;
-                            log::debug!("Switched active pane focus to {}", next_id);
+                            log::debug!("Switched active pane focus to {next_id}");
                         }
                     }
                     Action::FocusPaneLeft => {
@@ -617,13 +618,13 @@ fn main() -> io::Result<()> {
             }
             Ok(PostAction::Continue)
         })
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+        .map_err(|e| io::Error::other(e.to_string()))?;
 
     // Paste-output flusher: a timerfd ticked at 25 ms, armed only while a pane
     // has pending paste output (non-blocking PTY writes that hit EAGAIN).
     // Disarmed (zero interval) whenever drained, so the loop never wakes for it.
     let flush_source = Generic::new(
-        session.flush_tfd.try_clone().unwrap(),
+        session.flush.try_clone_fd().expect("clone flush timerfd"),
         Interest::READ,
         Mode::Level,
     );
@@ -632,7 +633,7 @@ fn main() -> io::Result<()> {
             session.flush_pending_outputs();
             Ok(PostAction::Continue)
         })
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+        .map_err(|e| io::Error::other(e.to_string()))?;
 
     // Register Unix Domain Socket Listener with calloop
     let ipc_source = Generic::new(
@@ -653,7 +654,7 @@ fn main() -> io::Result<()> {
             }
             Ok(PostAction::Continue)
         })
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+        .map_err(|e| io::Error::other(e.to_string()))?;
 
     // Register SignalFd for SIGWINCH (window resize), SIGCHLD (child exit), SIGINT, SIGTERM
     let signals = Signals::new(&[
@@ -733,7 +734,7 @@ fn main() -> io::Result<()> {
                         let prev_bytes = session.bytes_ingested;
                         event_loop
                             .dispatch(Some(std::time::Duration::ZERO), &mut session)
-                            .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+                            .map_err(|e| io::Error::other(e.to_string()))?;
                         if session.bytes_ingested == prev_bytes || session.should_exit {
                             break;
                         }

@@ -2,6 +2,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 
+#[must_use]
 pub fn get_socket_path() -> PathBuf {
     if let Ok(sock) = std::env::var("SMUX_SOCK") {
         return PathBuf::from(sock);
@@ -15,9 +16,9 @@ pub fn get_socket_path() -> PathBuf {
         let mut socks: Vec<PathBuf> = entries
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|p| {
-                p.extension().map_or(false, |ext| ext == "sock")
+                p.extension().is_some_and(|ext| ext == "sock")
                     && p.file_name()
-                        .map_or(false, |name| name.to_string_lossy().starts_with("smux-"))
+                        .is_some_and(|name| name.to_string_lossy().starts_with("smux-"))
             })
             .collect();
         socks.sort();
@@ -55,17 +56,17 @@ pub enum ControlParseError {
 }
 
 impl ControlParseError {
+    #[must_use]
     pub fn to_json(&self) -> String {
         match self {
             ControlParseError::Empty => {
                 r#"{"status":"error","message":"empty command"}"#.to_string()
             }
             ControlParseError::Missing(msg) => {
-                format!(r#"{{"status":"error","message":"{}"}}"#, msg)
+                format!(r#"{{"status":"error","message":"{msg}"}}"#)
             }
             ControlParseError::Unknown(name) => format!(
-                r#"{{"status":"error","message":"unknown command: {}"}}"#,
-                name
+                r#"{{"status":"error","message":"unknown command: {name}"}}"#
             ),
         }
     }
@@ -107,7 +108,7 @@ impl ControlCommand {
     /// Parse a trimmed control line. This is the ONLY place that splits the
     /// wire format; `dispatch_control_command` consumes the result.
     pub fn parse(cmd_line: &str) -> Result<Self, ControlParseError> {
-        let parts: Vec<&str> = cmd_line.trim().split_whitespace().collect();
+        let parts: Vec<&str> = cmd_line.split_whitespace().collect();
         let Some(&name) = parts.first() else {
             return Err(ControlParseError::Empty);
         };
@@ -180,7 +181,7 @@ impl ControlCommand {
             "swap-pane" => ControlCommand::SwapPane,
             "list-stashed" => ControlCommand::ListStashed,
             "set-theme" => ControlCommand::SetTheme {
-                name: parts.get(1).map(|s| (*s).to_string()).unwrap_or_default(),
+                name: parts.get(1).map_or_default(|s| (*s).to_string()),
             },
             "send-keys" => ControlCommand::SendKeys {
                 keys: match parts.get(1) {
@@ -199,7 +200,7 @@ pub fn run_client_command(cmd_args: &[String]) -> std::io::Result<()> {
     let mut stream = UnixStream::connect(&sock_path).map_err(|e| {
         std::io::Error::new(
             std::io::ErrorKind::NotConnected,
-            format!("Cannot connect to smux socket at {:?}: {}", sock_path, e),
+            format!("Cannot connect to smux socket at {}: {e}", sock_path.display()),
         )
     })?;
 
@@ -211,7 +212,7 @@ pub fn run_client_command(cmd_args: &[String]) -> std::io::Result<()> {
     let mut response = String::new();
     reader.read_line(&mut response)?;
 
-    print!("{}", response);
+    print!("{response}");
     Ok(())
 }
 

@@ -5,37 +5,51 @@ pub mod color {
     pub const DEFAULT_FG: u32 = 0x00_00_00_00;
     pub const DEFAULT_BG: u32 = 0x00_00_00_00;
 
+    /// "Foreground = whatever the terminal's default is", spelled as the
+    /// all-ones packer the compositor and every UI row writer use. `decode`
+    /// maps it to `ColorKind::Default` exactly like `DEFAULT_FG`, so there is
+    /// one meaning (no color emitted) and one spelling per producer — a raw
+    /// `0xFFFFFFFF` at a call site is indistinguishable from "white", which is
+    /// what the `RowCursor::fill` foreground is.
+    pub const DEFAULT_FG_UI: u32 = u32::MAX;
+
     pub const TAG_MASK: u32 = 0xFF_00_00_00;
     pub const TAG_ANSI: u32 = 0x01_00_00_00;
     pub const TAG_256: u32 = 0x02_00_00_00;
     pub const TAG_RGB: u32 = 0x03_00_00_00;
 
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub const fn ansi(idx: u8) -> u32 {
         TAG_ANSI | (idx as u32)
     }
 
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub const fn indexed256(idx: u8) -> u32 {
         TAG_256 | (idx as u32)
     }
 
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub const fn rgb(r: u8, g: u8, b: u8) -> u32 {
         TAG_RGB | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
     }
 
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub const fn tag(c: u32) -> u32 {
         c & TAG_MASK
     }
 
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub const fn index(c: u32) -> u8 {
         (c & 0xFF) as u8
     }
 
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub const fn unpack_rgb(c: u32) -> Option<(u8, u8, u8)> {
         if (c & TAG_MASK) == TAG_RGB {
             Some((
@@ -56,9 +70,10 @@ pub mod color {
         Rgb(u8, u8, u8),
     }
 
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub const fn decode(c: u32) -> ColorKind {
-        if c == DEFAULT_FG || c == 0xFFFFFFFF {
+        if c == DEFAULT_FG || c == DEFAULT_FG_UI {
             return ColorKind::Default;
         }
         match c & TAG_MASK {
@@ -90,12 +105,14 @@ pub mod attr {
     pub const UNDERLINE_STYLE_MASK: u16 = 0x07 << UNDERLINE_STYLE_SHIFT;
     pub const UNDERLINE_ALL: u16 = UNDERLINE | UNDERLINE_STYLE_MASK;
 
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub const fn underline_with_style(style: u16) -> u16 {
         UNDERLINE | ((style & 0x7) << UNDERLINE_STYLE_SHIFT)
     }
 
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub const fn underline_style(attr: u16) -> u16 {
         (attr & UNDERLINE_STYLE_MASK) >> UNDERLINE_STYLE_SHIFT
     }
@@ -124,7 +141,7 @@ impl Pen {
         },
     };
 
-    #[inline(always)]
+    #[inline]
     pub fn set_bold(&mut self, enable: bool) {
         if enable {
             self.attr |= attr::BOLD;
@@ -133,7 +150,7 @@ impl Pen {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn set_reverse(&mut self, enable: bool) {
         if enable {
             self.attr |= attr::REVERSE;
@@ -142,12 +159,12 @@ impl Pen {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn clear_underline(&mut self) {
         self.attr &= !attr::UNDERLINE_ALL;
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn set_underline_style(&mut self, style: u16) {
         self.attr &= !attr::UNDERLINE_STYLE_MASK;
         match style {
@@ -157,7 +174,7 @@ impl Pen {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn update_template(&mut self) {
         self.ascii_template = TerminalCell {
             codepoint: 0,
@@ -169,17 +186,18 @@ impl Pen {
         };
     }
 
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn matches(&self, fg: u32, bg: u32, attr: u16) -> bool {
         self.fg == fg && self.bg == bg && self.attr == attr
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn update_attributes(&mut self, cell: &TerminalCell, out: &mut FrameBuffer) {
         self.sync(cell.fg_color, cell.bg_color, cell.attr, out);
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn sync(&mut self, fg: u32, bg: u32, attr: u16, out: &mut FrameBuffer) {
         if self.attr != attr {
             out.write_str("\x1b[0m");
@@ -221,7 +239,7 @@ impl Pen {
                 }
                 color::ColorKind::Ansi(_) => {}
                 color::ColorKind::Indexed256(idx) => out.write_256_fg(idx),
-                color::ColorKind::Rgb(r, g, b) => out.write_rgb_fg(r as u32, g as u32, b as u32),
+                color::ColorKind::Rgb(r, g, b) => out.write_rgb_fg(u32::from(r), u32::from(g), u32::from(b)),
             }
             self.fg = fg;
         }
@@ -241,7 +259,7 @@ impl Pen {
                 }
                 color::ColorKind::Ansi(_) => {}
                 color::ColorKind::Indexed256(idx) => out.write_256_bg(idx),
-                color::ColorKind::Rgb(r, g, b) => out.write_rgb_bg(r as u32, g as u32, b as u32),
+                color::ColorKind::Rgb(r, g, b) => out.write_rgb_bg(u32::from(r), u32::from(g), u32::from(b)),
             }
             self.bg = bg;
         }

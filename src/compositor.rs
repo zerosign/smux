@@ -1,4 +1,5 @@
 use crate::bsp::{BspArena, BspNode, GridSize, NULL_NODE, NodeId, Rect, SplitAxis};
+use crate::geom::{cells, param_count};
 use crate::cell::TerminalCell;
 use crate::damage::DamageTracker;
 
@@ -15,6 +16,7 @@ pub struct Viewport {
 }
 
 impl Viewport {
+    #[must_use]
     pub fn new(x: u16, y: u16, width: u16, height: u16) -> Self {
         let mut damage = DamageTracker::new();
         damage.mark_all(height as usize);
@@ -30,12 +32,13 @@ impl Viewport {
         }
     }
 
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn rect(&self) -> Rect {
         Rect::new(self.x, self.y, self.width.max(1), self.height.max(1))
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn set_rect(&mut self, rect: Rect) {
         self.x = rect.x;
         self.y = rect.y;
@@ -44,10 +47,10 @@ impl Viewport {
         self.damage.mark_all(rect.height as usize);
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn sync_cursor(&mut self, pos: crate::bsp::GridPos) {
-        self.cursor_col = pos.col as u16;
-        self.cursor_row = pos.row as u16;
+        self.cursor_col = cells(pos.col);
+        self.cursor_row = cells(pos.row);
     }
 }
 
@@ -61,6 +64,7 @@ pub struct Compositor {
 }
 
 impl Compositor {
+    #[must_use]
     pub fn new(cols: usize, rows: usize) -> Self {
         let size = cols * rows;
         let mut damage = DamageTracker::new();
@@ -76,21 +80,22 @@ impl Compositor {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn mark_sixel_active(&mut self) {
         self.sixel_active = true;
     }
 
     /// Whether the host may still show pixels forwarded since the last
     /// invalidation (docs/63 host mirror).
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn sixel_active(&self) -> bool {
         self.sixel_active
     }
 
     /// Invalidates the outer-terminal backing buffer if Sixel pixels are active,
     /// forcing blank cells to overwrite leftover Sixel graphics on the next diff.
-    #[inline(always)]
+    #[inline]
     pub fn invalidate_sixel(&mut self) {
         if self.sixel_active {
             self.back.fill(TerminalCell::SENTINEL);
@@ -104,7 +109,7 @@ impl Compositor {
     /// deleted when an app overwrites the area with the same blanks it had
     /// before the image was drawn.
     pub fn force_reemit(&mut self, rect: Rect) {
-        let last_row = rect.bottom().min(self.rows as u16);
+        let last_row = rect.bottom().min(cells(self.rows));
         for r in (rect.y as usize).min(self.rows)..last_row as usize {
             let row = &mut self.back[r * self.cols..(r + 1) * self.cols];
             let c0 = (rect.x as usize).min(self.cols);
@@ -115,30 +120,33 @@ impl Compositor {
         }
     }
 
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub const fn size(&self) -> GridSize {
         GridSize::new(self.cols, self.rows)
     }
 
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn front_row(&self, row: usize) -> &[TerminalCell] {
         let start = row * self.cols;
         &self.front[start..start + self.cols]
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn front_row_mut(&mut self, row: usize) -> &mut [TerminalCell] {
         let start = row * self.cols;
         &mut self.front[start..start + self.cols]
     }
 
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn back_row(&self, row: usize) -> &[TerminalCell] {
         let start = row * self.cols;
         &self.back[start..start + self.cols]
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn back_row_mut(&mut self, row: usize) -> &mut [TerminalCell] {
         let start = row * self.cols;
         &mut self.back[start..start + self.cols]
@@ -194,11 +202,6 @@ impl Compositor {
                 // Flat divider (docs/65 UI pass): a themed background line,
                 // never a box glyph. The divider CELL remains layout-allocated,
                 // so drag hit-testing and auto-scroll zones are untouched.
-                #[inline(always)]
-                fn put_divider_cell(row: &mut [TerminalCell], col: usize, line: u32) {
-                    row[col] = TerminalCell::new(' ', line, line);
-                }
-
                 match split_axis {
                     SplitAxis::Vertical => {
                         let col = left_rect.right() as usize;
@@ -238,6 +241,13 @@ pub trait Widget {
     fn draw(&mut self, compositor: &mut Compositor, theme: &crate::theme::Theme);
 }
 
+/// Paints one divider cell: background only, no glyph (`Widget`-free, because
+/// the divider is a property of the layout, not of a pane).
+#[inline]
+fn put_divider_cell(row: &mut [TerminalCell], col: usize, line: u32) {
+    row[col] = TerminalCell::new(' ', line, line);
+}
+
 /// Clipped horizontal cell cursor for writing styled spans inside a single compositor row.
 pub struct RowCursor<'a> {
     row: &'a mut [TerminalCell],
@@ -246,7 +256,7 @@ pub struct RowCursor<'a> {
 }
 
 impl<'a> RowCursor<'a> {
-    #[inline(always)]
+    #[inline]
     pub fn new(row: &'a mut [TerminalCell], span: crate::geom::ColSpan) -> Self {
         let span = span.clamp_to(row.len());
         Self {
@@ -271,7 +281,7 @@ impl<'a> RowCursor<'a> {
             if bold {
                 cell.attr = crate::pen::attr::BOLD;
             }
-            cell.width = cells as u8;
+            cell.width = param_count(cells);
             self.row[self.col] = cell;
             if cells == 2 {
                 self.row[self.col + 1] = TerminalCell::spacer_for(&cell);

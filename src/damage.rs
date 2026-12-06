@@ -1,4 +1,4 @@
-/// 256-bit hardware-accelerated DamageTracker.
+/// 256-bit hardware-accelerated `DamageTracker`.
 /// Tracks damaged terminal rows using four 64-bit bitmasks with single-cycle `ctz` iteration.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DamageTracker {
@@ -6,11 +6,12 @@ pub struct DamageTracker {
 }
 
 impl DamageTracker {
+    #[must_use]
     pub const fn new() -> Self {
         Self { mask: [0; 4] }
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn mark_row(&mut self, row: usize) {
         if row < 256 {
             let idx = row / 64;
@@ -26,16 +27,19 @@ impl DamageTracker {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn clear(&mut self) {
         self.mask = [0; 4];
     }
 
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         (self.mask[0] | self.mask[1] | self.mask[2] | self.mask[3]) == 0
     }
 
+    /// Rows marked dirty, in ascending order.
+    #[must_use]
     pub fn iter(&self) -> DamageRowIter {
         DamageRowIter {
             mask: self.mask,
@@ -43,7 +47,15 @@ impl DamageTracker {
         }
     }
 
-    pub fn iter_rows(&self) -> DamageRowIter {
+}
+
+/// A damaged row is a `usize` index; iterating a `&DamageTracker` is the same
+/// traversal `iter` performs (and the reason `iter` has that name).
+impl IntoIterator for &DamageTracker {
+    type Item = usize;
+    type IntoIter = DamageRowIter;
+
+    fn into_iter(self) -> Self::IntoIter {
         self.iter()
     }
 }
@@ -56,7 +68,7 @@ pub struct DamageRowIter {
 impl Iterator for DamageRowIter {
     type Item = usize;
 
-    #[inline(always)]
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         while self.chunk_idx < 4 {
             let val = self.mask[self.chunk_idx];

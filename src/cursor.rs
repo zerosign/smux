@@ -24,10 +24,12 @@ impl CursorStyle {
         visible: true,
     };
 
+    #[must_use]
     pub fn is_blinking(&self) -> bool {
         self.deccsusr_blink || self.mode12_blink
     }
 
+    #[must_use]
     pub fn decscusr_code(&self) -> u8 {
         match (self.shape, self.is_blinking()) {
             (CursorShape::Block, true) => 1,
@@ -67,13 +69,13 @@ impl PhysicalCursor {
         visible: true,
     };
 
-    #[inline(always)]
+    #[inline]
     pub fn invalidate(&mut self) {
         self.col = u16::MAX;
         self.row = u16::MAX;
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn move_to(&mut self, pos: crate::bsp::Pos, out: &mut FrameBuffer) {
         if self.col != pos.col || self.row != pos.row {
             self.col = pos.col;
@@ -82,14 +84,14 @@ impl PhysicalCursor {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn advance(&mut self, cols: u16) {
         if self.col != u16::MAX {
             self.col += cols;
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn sync_style(&mut self, target: CursorStyle, out: &mut FrameBuffer) {
         if self.visible != target.visible {
             self.visible = target.visible;
@@ -102,7 +104,7 @@ impl PhysicalCursor {
 
         if self.style.shape != target.shape || self.style.is_blinking() != target.is_blinking() {
             let code = target.decscusr_code();
-            out.write_fmt(format_args!("\x1b[{} q", code));
+            out.write_fmt(format_args!("\x1b[{code} q"));
             self.style = target;
         }
     }

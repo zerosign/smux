@@ -6,7 +6,7 @@ use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
 use calloop::generic::Generic;
 use calloop::{Interest, LoopHandle, Mode, PostAction, RegistrationToken};
 
-use crate::bsp::{BspArena, CellPx, GridSize, Pos, Rect, ResizeDirection, SplitAxis};
+use crate::bsp::{BspArena, CellPx, GridSize, Pos, Rect, ResizeDirection, SplitAxis, SplitRatio};
 use crate::cell::TerminalCell;
 use crate::choose_tree::{
     ChooseTreeEntry, ChooseTreeState, ChooseTreeTarget, get_pane_process_name,
@@ -14,7 +14,7 @@ use crate::choose_tree::{
 use crate::compositor::{Compositor, Viewport, Widget};
 use crate::copy_mode::CopyModeState;
 use crate::cursor::{CursorShape, CursorStyle, PhysicalCursor};
-use crate::geom::ScreenLayout;
+use crate::geom::{ScreenLayout, cells};
 use crate::mouse::{MouseButton, MouseEvent, MouseEventKind, virtualize_mouse_for_pane};
 use crate::attention;
 use crate::osc_7501::{Attention, PaneRecordStore};
@@ -25,7 +25,7 @@ use crate::render_policy::RenderGovernor;
 use crate::ring::Buffer;
 use crate::simd::{RenderExtras, diff_and_render_rows_with_extras};
 use crate::sink::{FrameBuffer, FrameScope, HostStdout};
-use crate::tabbar::{TabBar, TabBarAction, TabBarPosition};
+use crate::tabbar::{BarPass, ChromeOverlay, TabBar, TabBarAction, TabBarPosition};
 use crate::theme::Theme;
 use crate::tree_event::TreeEvent;
 use crate::vte::{HostEvent, PaneGrid, VteDispatcher};
@@ -77,7 +77,7 @@ impl Pane {
         })
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn notify_focus(&self, focused: bool) {
         if self.grid.modes().focus_reporting() {
             let seq: &[u8] = if focused { b"\x1b[I" } else { b"\x1b[O" };
@@ -85,18 +85,19 @@ impl Pane {
         }
     }
 
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn content_rect(&self) -> Rect {
         self.viewport.rect()
     }
 
     pub fn sync_pty_winsize(&self, rect: Rect) {
-        let (ws_xpixel, ws_ypixel) = self.cell_px.pane_pixels(rect);
+        let (xpixel, ypixel) = self.cell_px.pane_pixels(rect);
         let child_ws = rustix::termios::Winsize {
             ws_row: rect.height,
             ws_col: rect.width,
-            ws_xpixel,
-            ws_ypixel,
+            ws_xpixel: xpixel,
+            ws_ypixel: ypixel,
         };
         let _ = rustix::termios::tcsetwinsize(&self.pty_master, child_ws);
     }
@@ -140,7 +141,7 @@ impl Pane {
             && self
                 .copy_mode
                 .as_ref()
-                .map_or(true, |cm| cm.selection_anchor.is_none())
+                .is_none_or(|cm| cm.selection_anchor.is_none())
         {
             self.copy_mode = None;
         }
@@ -153,7 +154,8 @@ impl Pane {
         self.viewport.damage.mark_all(self.viewport.height as usize);
     }
 
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn viewport_row_to_abs_line(&self, r: usize) -> usize {
         let head = self.buffer.head();
         let scroll_offset = self.viewport.scroll_offset;
@@ -163,7 +165,8 @@ impl Pane {
         start_line + r
     }
 
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn get_abs_line_cells(&self, abs_line: usize) -> &[TerminalCell] {
         let head = self.buffer.head();
         if abs_line < head {
@@ -178,6 +181,7 @@ impl Pane {
         }
     }
 
+    #[must_use]
     pub fn extract_selected_text(&self, start: (usize, usize), end: (usize, usize)) -> String {
         let (p1, p2) = if start.1 < end.1 || (start.1 == end.1 && start.0 <= end.0) {
             (start, end)
@@ -208,6 +212,7 @@ impl Pane {
         lines.join("\n")
     }
 
+    #[must_use]
     pub fn extract_selected_cells(
         &self,
         start: (usize, usize),
@@ -254,6 +259,7 @@ pub struct Tab {
 }
 
 impl Tab {
+    #[must_use]
     pub fn new(id: u32, title: String) -> Self {
         Self {
             id,
@@ -332,9 +338,8 @@ pub struct Session {
     /// (docs/65): linear stream bytes + span annotations, in-flight state
     /// internal to the framer.
     pub paste: crate::paste::PasteFramer,
-    /// timerfd used to retry pending paste output every 25 ms; disarmed (zero interval) when idle.
-    pub flush_tfd: OwnedFd,
-    pub flush_armed: bool,
+    /// The 25 ms paste-retry timer and its arm latch (`crate::paste`).
+    pub flush: crate::paste::PasteFlush,
     /// Adaptive rendering governor for sub-millisecond typing latency and flood throttling.
     pub governor: RenderGovernor,
     /// Session-wide pool of stashed / parked background panes.
@@ -351,7 +356,7 @@ pub struct Session {
     pub pty_read_buf: Vec<u8>,
     /// Set when `handle_pty_read` yields after hitting `MAX_PTY_READS_PER_TICK`.
     pub pty_yielded: bool,
-    /// (tab_idx, pane_id) visible at the end of the previous rendered frame;
+    /// (`tab_idx`, `pane_id`) visible at the end of the previous rendered frame;
     /// lets the attention drain distinguish "bell while watched" from
     /// "bell arrived before focus arrived" (docs/62 §2.1).
     prev_active_key: Option<(usize, u32)>,
@@ -365,6 +370,37 @@ pub struct Session {
     pub last_input_at: Option<std::time::Instant>,
     pub cell_px: CellPx,
 }
+
+/// Copies one pane-grid row into the compositor at `row_offset` inside `clipped`,
+/// padding the remainder with blanks. Module-level (not a nested item) so the
+/// blit rule has one home and the render function reads as a sequence of steps.
+#[inline]
+fn blit_pane_row(
+        compositor: &mut Compositor,
+        clipped: Rect,
+        row_offset: usize,
+        src_cells: &[TerminalCell],
+    ) {
+        let screen_r = clipped.y as usize + row_offset;
+        if screen_r >= clipped.bottom() as usize {
+            return;
+        }
+        let x0 = clipped.x as usize;
+        let avail = clipped.width as usize;
+        let n = src_cells.len().min(avail);
+        let front_row = compositor.front_row_mut(screen_r);
+        front_row[x0..x0 + n].copy_from_slice(&src_cells[..n]);
+        // Wide-Pair Invariant at pane edges (docs/60 Phase E): a primary
+        // clipped by the pane's last column would bleed its glyph into the
+        // divider/border on the host; blank it (same rule as resize_matrix).
+        if n > 0 && front_row[x0 + n - 1].width == 2 {
+            front_row[x0 + n - 1] = TerminalCell::default();
+        }
+        if n < avail {
+            front_row[x0 + n..x0 + avail].fill(TerminalCell::default());
+        }
+        compositor.damage.mark_row(screen_r);
+    }
 
 impl Session {
     /// Consume bracketed-paste framing from a host-stdin chunk (owner:
@@ -388,6 +424,7 @@ impl Session {
         keys.extend_from_slice(&framed.bytes[pos..]);
         Some(keys)
     }
+    #[must_use]
     pub fn new(
         loop_handle: LoopHandle<'static, Session>,
         stdout_fd: OwnedFd,
@@ -398,11 +435,8 @@ impl Session {
         let compositor = Compositor::new(cols as usize, rows as usize);
         let pid = std::process::id();
         let terminal_pid = rustix::process::getppid()
-            .map(|p| p.as_raw_pid() as u32)
-            .unwrap_or(0);
-        let tty = std::fs::read_link("/proc/self/fd/0")
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_else(|_| "unknown".to_string());
+            .map_or(0, |p| u32::try_from(p.as_raw_pid()).unwrap_or(0));
+        let tty = std::fs::read_link("/proc/self/fd/0").map_or_else(|_| "unknown".to_string(), |p| p.to_string_lossy().to_string());
         Self {
             tabs: vec![Tab::new(1, "#1".to_string())],
             active_tab_idx: 0,
@@ -427,12 +461,7 @@ impl Session {
             split_drag: None,
             pid_to_pane: HashMap::new(),
             paste: crate::paste::PasteFramer::default(),
-            flush_tfd: rustix::time::timerfd_create(
-                rustix::time::TimerfdClockId::Monotonic,
-                rustix::time::TimerfdFlags::NONBLOCK | rustix::time::TimerfdFlags::CLOEXEC,
-            )
-            .expect("timerfd_create failed"),
-            flush_armed: false,
+            flush: crate::paste::PasteFlush::new(),
             governor: RenderGovernor::default(),
             stashed_panes: HashMap::new(),
             theme: Theme::default(),
@@ -458,7 +487,8 @@ impl Session {
         }
     }
 
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn screen_rect(&self) -> Rect {
         Rect::new(0, 0, self.screen_cols, self.screen_rows)
     }
@@ -467,6 +497,7 @@ impl Session {
     /// rect, PTY size, and render clip derives from `content`; the bar's own
     /// row derives from `chrome`. Call sites must not re-derive `rows - 1`.
     #[inline]
+    #[must_use]
     pub fn layout(&self) -> ScreenLayout {
         self.tab_bar.position.layout(GridSize::new(
             self.screen_cols as usize,
@@ -475,13 +506,15 @@ impl Session {
     }
 
     /// Rows/columns pane content may occupy.
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn workspace_rect(&self) -> Rect {
         self.layout().content
     }
 
     /// The row(s) owned by the tab bar chrome.
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn tab_bar_rect(&self) -> Rect {
         self.layout().chrome
     }
@@ -492,14 +525,14 @@ impl Session {
         // that another tab (or a stale IPC target) still refers to.
         let new_tab_id = self.next_tab_id;
         self.next_tab_id += 1;
-        let default_title = format!("#{}", new_tab_id);
+        let default_title = format!("#{new_tab_id}");
         let tab_title = title.unwrap_or(&default_title).to_string();
         let mut tab = Tab::new(new_tab_id, tab_title);
 
         let workspace = self.workspace_rect();
 
         if !self.sock_path.is_empty() {
-            let pty_pair = crate::pty::open_nonblocking_pty(workspace.width, workspace.height)?;
+            let pty_pair = crate::pty::open_nonblocking_pty(workspace.grid_size())?;
             let pane_id = self.next_pane_id;
             self.next_pane_id += 1;
 
@@ -527,7 +560,7 @@ impl Session {
         self.tabs.push(tab);
         self.switch_to_tab(tab_idx);
 
-        log::debug!("Created new tab id {} (idx {})", new_tab_id, tab_idx);
+        log::debug!("Created new tab id {new_tab_id} (idx {tab_idx})");
         Ok(new_tab_id)
     }
 
@@ -544,9 +577,7 @@ impl Session {
     }
 
     pub fn force_redraw_screen(&mut self) {
-        for cell in &mut self.compositor.back {
-            *cell = TerminalCell::SENTINEL;
-        }
+        self.compositor.back.fill(TerminalCell::SENTINEL);
         self.invalidate_all_panes();
     }
 
@@ -604,7 +635,7 @@ impl Session {
     fn note_tree_resized_tab(&mut self, tab_idx: usize) {
         let mut stale = false;
         if let Some(tab) = self.tabs.get_mut(tab_idx) {
-            for (&pane_id, pane) in tab.panes.iter_mut() {
+            for (&pane_id, pane) in &mut tab.panes {
                 let host = pane.grid.host_mut();
                 host.note_tree_event(TreeEvent::Resized { pane_id });
                 stale |= host.take_sixel_cleared();
@@ -620,14 +651,12 @@ impl Session {
             let prev_pane = self
                 .tabs
                 .get(self.active_tab_idx)
-                .map(|t| t.active_pane_id)
-                .unwrap_or(0);
+                .map_or(0, |t| t.active_pane_id);
             self.active_tab_idx = idx;
             let next_pane = self
                 .tabs
                 .get(self.active_tab_idx)
-                .map(|t| t.active_pane_id)
-                .unwrap_or(0);
+                .map_or(0, |t| t.active_pane_id);
             self.update_pane_focus(prev_pane, next_pane);
             self.invalidate_all_panes();
             self.update_host_window_title();
@@ -637,7 +666,7 @@ impl Session {
 
     /// Sets the outer terminal emulator window title via OSC 2.
     /// Emits `\x1b]2;smux: <title> (<tty>)\x07`, which Wayland and X11 compositors
-    /// (Niri, Sway, Hyprland, River, KWin) display in window switchers (srun).
+    /// (Niri, Sway, Hyprland, River, `KWin`) display in window switchers (srun).
     pub fn update_host_window_title(&mut self) {
         if self.tty == "unknown" || self.tty.is_empty() {
             return;
@@ -660,7 +689,7 @@ impl Session {
         // Every pane in the tab leaves the visible tree with it; latch host
         // invalidation before the state is dropped (docs/65 §6).
         let mut stale_pixels = false;
-        for (&pane_id, pane) in self.tabs[idx].panes.iter_mut() {
+        for (&pane_id, pane) in &mut self.tabs[idx].panes {
             let host = pane.grid.host_mut();
             host.note_tree_event(TreeEvent::Detached { pane_id });
             stale_pixels |= host.take_sixel_cleared();
@@ -671,7 +700,7 @@ impl Session {
         let tab = self.tabs.remove(idx);
         for (_, pane) in tab.panes {
             if let Some(token) = pane.token {
-                let _ = self.loop_handle.remove(token);
+                let () = self.loop_handle.remove(token);
             }
         }
         let new_idx = if self.active_tab_idx > idx {
@@ -682,7 +711,7 @@ impl Session {
             self.active_tab_idx
         };
         self.switch_to_tab(new_idx);
-        log::debug!("Closed tab idx {}, new active tab idx {}", idx, new_idx);
+        log::debug!("Closed tab idx {idx}, new active tab idx {new_idx}");
         true
     }
 
@@ -730,6 +759,7 @@ impl Session {
         self.invalidate_all_panes();
     }
 
+    #[must_use]
     pub fn active_pane_size(&self) -> (u16, u16) {
         let active_tab = &self.tabs[self.active_tab_idx];
         if let Some(pane) = active_tab.panes.get(&active_tab.active_pane_id) {
@@ -742,6 +772,7 @@ impl Session {
 
     /// Resolve the current working directory of the active pane.
     /// Prioritizes OSC 7 reported path, falling back to Linux procfs (/proc/<pid>/cwd).
+    #[must_use]
     pub fn active_pane_cwd(&self) -> Option<std::path::PathBuf> {
         let active_tab = self.tabs.get(self.active_tab_idx)?;
         let pane = active_tab.panes.get(&active_tab.active_pane_id)?;
@@ -764,7 +795,7 @@ impl Session {
         None
     }
 
-    #[inline(always)]
+    #[inline]
     fn pane(&self, pane_id: u32) -> Option<&Pane> {
         if pane_id == 0 {
             return None;
@@ -803,7 +834,7 @@ impl Session {
         pane.token = Some(token);
 
         if child_pid > 0
-            && let Some(pid) = Pid::from_raw(child_pid as i32)
+            && let Some(pid) = Pid::from_raw(i32::try_from(child_pid).unwrap_or(-1))
             && let Ok(pfd) = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::NONBLOCK)
         {
             let pidfd_source = Generic::new(pfd, Interest::READ, Mode::Level);
@@ -811,9 +842,7 @@ impl Session {
                 .loop_handle
                 .insert_source(pidfd_source, move |_readiness, _fd, session| {
                     log::info!(
-                        "pidfd signaled exit for child_pid {} in pane_id {}",
-                        child_pid,
-                        pane_id
+                        "pidfd signaled exit for child_pid {child_pid} in pane_id {pane_id}"
                     );
                     session.handle_child_exit(pane_id);
                     Ok(PostAction::Remove)
@@ -823,7 +852,7 @@ impl Session {
         Ok(())
     }
 
-    /// Emits FocusOut (\x1b[O) to previous pane and FocusIn (\x1b[I) to newly focused pane
+    /// Emits `FocusOut` (\x1b[O) to previous pane and `FocusIn` (\x1b[I) to newly focused pane
     /// if DEC Mode 1004 (Focus Reporting) was requested by child applications (e.g. Neovim, fish).
     pub fn update_pane_focus(&mut self, prev_pane_id: u32, next_pane_id: u32) {
         if prev_pane_id == next_pane_id {
@@ -885,10 +914,10 @@ impl Session {
         let active_tab = &mut self.tabs[self.active_tab_idx];
         if let Some(pane) = active_tab.panes.remove(&pane_id) {
             if let Some(token) = pane.token {
-                let _ = self.loop_handle.remove(token);
+                let () = self.loop_handle.remove(token);
             }
             if let Some(token) = pane.pidfd_token {
-                let _ = self.loop_handle.remove(token);
+                let () = self.loop_handle.remove(token);
             }
         }
         let next_active = active_tab.bsp_arena.remove_pane(pane_id);
@@ -920,7 +949,7 @@ impl Session {
 
         let (_r1, r2) = active_tab
             .bsp_arena
-            .split_pane(target_pane_id, new_pane_id, axis, 0.5)
+            .split_pane(target_pane_id, new_pane_id, axis, SplitRatio::HALF)
             .map_err(io::Error::other)?;
 
         let viewport = Viewport::new(r2.x, r2.y, r2.width, r2.height);
@@ -972,21 +1001,21 @@ impl Session {
             cand_cross: (u16, u16),
             forward: bool,
         ) -> Option<i64> {
-            let cur_center = cur_main.0 as i32 + cur_main.1 as i32 / 2;
-            let cand_center = cand_main.0 as i32 + cand_main.1 as i32 / 2;
+            let cur_center = i32::from(cur_main.0) + i32::from(cur_main.1) / 2;
+            let cand_center = i32::from(cand_main.0) + i32::from(cand_main.1) / 2;
             let in_dir = if forward {
-                cand_main.0 >= cur_main.0 + 1 && cand_center > cur_center
+                cand_main.0 > cur_main.0 && cand_center > cur_center
             } else {
                 cand_main.0 + cand_main.1 <= cur_main.0 + cur_main.1 && cand_center < cur_center
             };
             if !in_dir {
                 return None;
             }
-            let edge_dist = if forward {
+            let edge_dist = i64::from(if forward {
                 cand_main.0.saturating_sub(cur_main.0 + cur_main.1)
             } else {
                 cur_main.0.saturating_sub(cand_main.0 + cand_main.1)
-            } as i64;
+            });
 
             let cur_end = cur_cross.0 + cur_cross.1;
             let cand_end = cand_cross.0 + cand_cross.1;
@@ -994,13 +1023,13 @@ impl Session {
                 .min(cand_end)
                 .saturating_sub(cur_cross.0.max(cand_cross.0));
             if overlap > 0 {
-                Some(edge_dist * 10 - overlap as i64)
+                Some(edge_dist * 10 - i64::from(overlap))
             } else {
-                let gap = if cand_cross.0 >= cur_end {
+                let gap = i64::from(if cand_cross.0 >= cur_end {
                     cand_cross.0 - cur_end
                 } else {
                     cur_cross.0 - cand_end
-                } as i64;
+                });
                 Some(100_000 + edge_dist * 10 + gap * 100)
             }
         }
@@ -1023,14 +1052,14 @@ impl Session {
             }
             let p_vp = &pane.viewport;
             let cost = match (dir_x, dir_y) {
-                (-1, 0) | (1, 0) => axis_focus_cost(
+                (-1 | 1, 0) => axis_focus_cost(
                     (cur_vp.x, cur_vp.width),
                     (cur_vp.y, cur_vp.height),
                     (p_vp.x, p_vp.width),
                     (p_vp.y, p_vp.height),
                     dir_x > 0,
                 ),
-                (0, -1) | (0, 1) => axis_focus_cost(
+                (0, -1 | 1) => axis_focus_cost(
                     (cur_vp.y, cur_vp.height),
                     (cur_vp.x, cur_vp.width),
                     (p_vp.y, p_vp.height),
@@ -1083,10 +1112,10 @@ impl Session {
         // Remove pane and its calloop event source tokens
         if let Some(pane) = tab.panes.remove(&pane_id) {
             if let Some(token) = pane.token {
-                let _ = self.loop_handle.remove(token);
+                let () = self.loop_handle.remove(token);
             }
             if let Some(token) = pane.pidfd_token {
-                let _ = self.loop_handle.remove(token);
+                let () = self.loop_handle.remove(token);
             }
         }
 
@@ -1144,13 +1173,12 @@ impl Session {
             .and_then(|t_idx| self.tabs[t_idx].panes.get(&pane_id).map(|p| p.child_pid))
             .or_else(|| self.stashed_panes.get(&pane_id).map(|s| s.pane.child_pid));
 
-        if let Some(pid_raw) = child_pid {
-            if let Some(pid) = Pid::from_raw(pid_raw as i32) {
+        if let Some(pid_raw) = child_pid
+            && let Some(pid) = Pid::from_raw(i32::try_from(pid_raw).unwrap_or(-1)) {
                 let _ = kill_process_group(pid, Signal::HUP);
                 let _ = kill_process_group(pid, Signal::CONT);
                 let _ = waitpid(Some(pid), WaitOptions::NOHANG);
             }
-        }
 
         self.close_pane_and_check_exit(pane_id);
     }
@@ -1167,11 +1195,10 @@ impl Session {
         };
         if let Some(child_pid) = self.tabs[tab_idx].panes.get(&pane_id).map(|p| p.child_pid) {
             // ESRCH just means the group already exited; ignore it.
-            if let Some(pid) = Pid::from_raw(child_pid as i32) {
-                if let Err(err) = kill_process_group(pid, Signal::KILL) {
+            if let Some(pid) = Pid::from_raw(i32::try_from(child_pid).unwrap_or(-1))
+                && let Err(err) = kill_process_group(pid, Signal::KILL) {
                     log::debug!("force_close_pane: killpg({child_pid}) failed: {err}");
                 }
-            }
         }
         self.close_pane_in_tab(tab_idx, pane_id);
     }
@@ -1237,9 +1264,7 @@ impl Session {
         self.invalidate_all_panes();
         self.needs_render = true;
         log::info!(
-            "Stashed pane #{} into session background pool (origin_axis: {:?})",
-            target_pane_id,
-            origin_axis
+            "Stashed pane #{target_pane_id} into session background pool (origin_axis: {origin_axis:?})"
         );
         Ok(target_pane_id)
     }
@@ -1291,37 +1316,32 @@ impl Session {
         });
 
         let active_tab = &mut self.tabs[self.active_tab_idx];
-        match active_tab
+        if active_tab
             .bsp_arena
-            .split_pane(active_tab.active_pane_id, pane_id, axis, 0.5)
+            .split_pane(active_tab.active_pane_id, pane_id, axis, SplitRatio::HALF)
+            .is_ok()
         {
-            Ok(_) => {
-                active_tab.active_pane_id = pane_id;
-                active_tab.panes.insert(pane_id, pane);
-                active_tab.apply_layout_and_notify_children();
-                self.invalidate_all_panes();
-                self.needs_render = true;
-                log::info!(
-                    "Restored stashed pane #{} (axis: {:?}) as split in active tab",
-                    pane_id,
-                    axis
-                );
-                Ok(pane_id)
-            }
-            Err(_) => {
-                log::info!(
-                    "Pane space too small to split; restoring stashed pane #{} to a new tab",
-                    pane_id
-                );
-                let new_tab_id = self.create_new_tab(None).map_err(|e| e.to_string())?;
-                let tab = self.tabs.iter_mut().find(|t| t.id == new_tab_id).unwrap();
-                pane.apply_rect(workspace);
-                tab.bsp_arena = BspArena::new(pane_id, workspace);
-                tab.active_pane_id = pane_id;
-                tab.panes.insert(pane_id, pane);
-                self.invalidate_all_panes();
-                Ok(pane_id)
-            }
+            active_tab.active_pane_id = pane_id;
+            active_tab.panes.insert(pane_id, pane);
+            active_tab.apply_layout_and_notify_children();
+            self.invalidate_all_panes();
+            self.needs_render = true;
+            log::info!(
+                "Restored stashed pane #{pane_id} (axis: {axis:?}) as split in active tab"
+            );
+            Ok(pane_id)
+        } else {
+            log::info!(
+                "Pane space too small to split; restoring stashed pane #{pane_id} to a new tab"
+            );
+            let new_tab_id = self.create_new_tab(None).map_err(|e| e.to_string())?;
+            let tab = self.tabs.iter_mut().find(|t| t.id == new_tab_id).unwrap();
+            pane.apply_rect(workspace);
+            tab.bsp_arena = BspArena::new(pane_id, workspace);
+            tab.active_pane_id = pane_id;
+            tab.panes.insert(pane_id, pane);
+            self.invalidate_all_panes();
+            Ok(pane_id)
         }
     }
 
@@ -1345,9 +1365,7 @@ impl Session {
         self.tab_bar.mark_dirty();
         self.needs_render = true;
         log::info!(
-            "Toggled split axis of pane #{} to {:?}",
-            target_pane_id,
-            new_axis
+            "Toggled split axis of pane #{target_pane_id} to {new_axis:?}"
         );
         Ok(new_axis)
     }
@@ -1371,7 +1389,7 @@ impl Session {
         self.compositor.damage.mark_all(self.screen_rows as usize);
         self.tab_bar.mark_dirty();
         self.needs_render = true;
-        log::info!("Swapped sibling panes for active pane #{}", target_pane_id);
+        log::info!("Swapped sibling panes for active pane #{target_pane_id}");
         Ok(())
     }
 
@@ -1380,7 +1398,7 @@ impl Session {
         let mut closed = false;
         let mut found_in_tab = false;
 
-        for tab in self.tabs.iter_mut() {
+        for tab in &mut self.tabs {
             if let Some(pane) = tab.panes.get_mut(&pane_id) {
                 found_in_tab = true;
                 let (any_read, pane_closed, yielded) = drain_pty_into_pane(
@@ -1407,8 +1425,8 @@ impl Session {
         }
 
         // If not found in active tabs, check if it's a stashed background pane!
-        if !found_in_tab {
-            if let Some(stashed) = self.stashed_panes.get_mut(&pane_id) {
+        if !found_in_tab
+            && let Some(stashed) = self.stashed_panes.get_mut(&pane_id) {
                 let (any_read, pane_closed, yielded) = drain_pty_into_pane(
                     &mut stashed.pane,
                     &mut self.pty_read_buf,
@@ -1426,13 +1444,13 @@ impl Session {
                     self.needs_render = true;
                 }
                 if closed {
-                    log::debug!("PTY closed for stashed pane_id {}", pane_id);
+                    log::debug!("PTY closed for stashed pane_id {pane_id}");
                     if let Some(removed) = self.stashed_panes.remove(&pane_id) {
                         if let Some(token) = removed.pane.token {
-                            let _ = self.loop_handle.remove(token);
+                            let () = self.loop_handle.remove(token);
                         }
                         if let Some(token) = removed.pane.pidfd_token {
-                            let _ = self.loop_handle.remove(token);
+                            let () = self.loop_handle.remove(token);
                         }
                         self.pid_to_pane.remove(&removed.pane.child_pid);
                     }
@@ -1442,10 +1460,9 @@ impl Session {
                     return;
                 }
             }
-        }
 
         if closed {
-            log::debug!("PTY closed for pane_id {}", pane_id);
+            log::debug!("PTY closed for pane_id {pane_id}");
             self.close_pane_and_check_exit(pane_id);
         }
 
@@ -1480,15 +1497,15 @@ impl Session {
 
             entries.push(ChooseTreeEntry {
                 target: ChooseTreeTarget::Tab { tab_idx },
-                title: format!("{}: \"{}\"", tab_idx, tab_title),
-                detail: format!("[{}]", pane_str),
+                title: format!("{tab_idx}: \"{tab_title}\""),
+                detail: format!("[{pane_str}]"),
                 is_active: is_active_tab,
                 is_stashed: false,
                 depth: 0,
             });
 
             let mut pane_ids: Vec<u32> = tab.panes.keys().copied().collect();
-            pane_ids.sort();
+            pane_ids.sort_unstable();
 
             for (p_idx, &p_id) in pane_ids.iter().enumerate() {
                 let pane = &tab.panes[&p_id];
@@ -1514,7 +1531,7 @@ impl Session {
                         tab_idx,
                         pane_id: p_id,
                     },
-                    title: format!("  {} Pane #{}: \"{}\"", tree_char, p_id, proc_name),
+                    title: format!("  {tree_char} Pane #{p_id}: \"{proc_name}\""),
                     detail: format!("[{}x{}]", pane.viewport.width, pane.viewport.height),
                     is_active: is_active_pane,
                     is_stashed: false,
@@ -1526,7 +1543,7 @@ impl Session {
         // Append stashed background panes if any are parked in session
         if !self.stashed_panes.is_empty() {
             let mut stashed_ids: Vec<u32> = self.stashed_panes.keys().copied().collect();
-            stashed_ids.sort();
+            stashed_ids.sort_unstable();
 
             for (s_idx, &s_id) in stashed_ids.iter().enumerate() {
                 let stashed = &self.stashed_panes[&s_id];
@@ -1543,7 +1560,7 @@ impl Session {
 
                 let elapsed_secs = stashed.stashed_at.elapsed().as_secs();
                 let time_str = if elapsed_secs < 60 {
-                    format!("{}s ago", elapsed_secs)
+                    format!("{elapsed_secs}s ago")
                 } else {
                     format!("{}m ago", elapsed_secs / 60)
                 };
@@ -1554,10 +1571,9 @@ impl Session {
                 entries.push(ChooseTreeEntry {
                     target: ChooseTreeTarget::StashedPane { pane_id: s_id },
                     title: format!(
-                        "  {} [Stashed] Pane #{}: \"{}\"",
-                        tree_char, s_id, proc_name
+                        "  {tree_char} [Stashed] Pane #{s_id}: \"{proc_name}\""
                     ),
-                    detail: format!("[stashed {}]", time_str),
+                    detail: format!("[stashed {time_str}]"),
                     is_active: false,
                     is_stashed: true,
                     depth: 1,
@@ -1590,8 +1606,7 @@ impl Session {
                     let prev_id = self
                         .tabs
                         .get(self.active_tab_idx)
-                        .map(|t| t.active_pane_id)
-                        .unwrap_or(0);
+                        .map_or(0, |t| t.active_pane_id);
                     self.active_tab_idx = tab_idx;
                     let tab = &mut self.tabs[self.active_tab_idx];
                     if tab.panes.contains_key(&pane_id) {
@@ -1664,11 +1679,10 @@ impl Session {
                         self.switch_to_tab(self.active_tab_idx - 1);
                     }
                 }
-                MouseEventKind::Press(MouseButton::WheelDown) => {
-                    if self.active_tab_idx + 1 < self.tabs.len() {
+                MouseEventKind::Press(MouseButton::WheelDown)
+                    if self.active_tab_idx + 1 < self.tabs.len() => {
                         self.switch_to_tab(self.active_tab_idx + 1);
                     }
-                }
                 _ => {}
             }
             return;
@@ -1680,43 +1694,36 @@ impl Session {
                 MouseEventKind::Drag(MouseButton::Left) => {
                     let col_0 = col.saturating_sub(1);
                     let row_0 = row.saturating_sub(1);
-                    match drag.axis {
+                    // The axes differ only in which extent is measured; the
+                    // guard (`min` per side) and the repaint below are shared,
+                    // so the ratio is computed as a value, not two copies of
+                    // the same mutation sequence. Cell counts throughout: a
+                    // float ratio here would round the divider differently
+                    // depending on drag history.
+                    let ratio = match drag.axis {
                         SplitAxis::Vertical => {
                             let available = drag.bounds.width.saturating_sub(1);
-                            if available >= 8 {
-                                let target_w = col_0.saturating_sub(drag.bounds.x);
-                                let min_w = 4.0;
-                                let max_w = (available as f32) - 4.0;
-                                let clamped_w = (target_w as f32).clamp(min_w, max_w);
-                                let new_ratio = clamped_w / (available as f32);
-                                let active_tab = &mut self.tabs[self.active_tab_idx];
-                                active_tab
-                                    .bsp_arena
-                                    .set_split_ratio(drag.split_node_id, new_ratio);
-                                active_tab.apply_layout_and_notify_children();
-                                self.note_tree_resized_tab(self.active_tab_idx);
-                                self.invalidate_all_panes();
-                                self.needs_render = true;
-                            }
+                            (available >= 8).then(|| {
+                                let target = col_0.saturating_sub(drag.bounds.x);
+                                SplitRatio::from_cells(target.clamp(4, available - 4), available)
+                            })
                         }
                         SplitAxis::Horizontal => {
                             let available = drag.bounds.height.saturating_sub(1);
-                            if available >= 4 {
-                                let target_h = row_0.saturating_sub(drag.bounds.y);
-                                let min_h = 2.0;
-                                let max_h = (available as f32) - 2.0;
-                                let clamped_h = (target_h as f32).clamp(min_h, max_h);
-                                let new_ratio = clamped_h / (available as f32);
-                                let active_tab = &mut self.tabs[self.active_tab_idx];
-                                active_tab
-                                    .bsp_arena
-                                    .set_split_ratio(drag.split_node_id, new_ratio);
-                                active_tab.apply_layout_and_notify_children();
-                                self.note_tree_resized_tab(self.active_tab_idx);
-                                self.invalidate_all_panes();
-                                self.needs_render = true;
-                            }
+                            (available >= 4).then(|| {
+                                let target = row_0.saturating_sub(drag.bounds.y);
+                                SplitRatio::from_cells(target.clamp(2, available - 2), available)
+                            })
                         }
+                    };
+                    if let Some(ratio) = ratio {
+                        let active_tab = &mut self.tabs[self.active_tab_idx];
+                        active_tab
+                            .bsp_arena
+                            .set_split_ratio(drag.split_node_id, ratio);
+                        active_tab.apply_layout_and_notify_children();
+                        self.note_tree_resized_tab(self.active_tab_idx);
+                        self.invalidate_all_panes();
                     }
                     return;
                 }
@@ -1787,9 +1794,8 @@ impl Session {
             self.needs_render = true;
         }
 
-        let pane = match active_tab.panes.get_mut(&pane_id) {
-            Some(p) => p,
-            None => return,
+        let Some(pane) = active_tab.panes.get_mut(&pane_id) else {
+            return;
         };
 
         // 3. Child application virtualization vs Buffer scrolling
@@ -1872,13 +1878,12 @@ impl Session {
                         if !text.is_empty() {
                             copied_text = Some(text);
                         }
-                    } else if !is_live {
-                        if let Some(cm) = &mut pane.copy_mode {
+                    } else if !is_live
+                        && let Some(cm) = &mut pane.copy_mode {
                             cm.selection_anchor = None;
                             pane.viewport.damage.mark_all(pane.viewport.height as usize);
                             self.needs_render = true;
                         }
-                    }
                 }
                 if is_live {
                     pane.copy_mode = None;
@@ -1902,11 +1907,16 @@ impl Session {
 
         // 1. Render Tab Bar — the bar owns its redraw economics now
         // (docs/65): dirty, overlay, and attention latches live in TabBar.
+        // Search and rename both want the chrome row and only one can have it:
+        // `ChromeOverlay` makes that exclusive (rename wins — it is the input
+        // the user is mid-keystroke on) instead of two optional strings where
+        // passing both silently dropped one.
+        let rename = self.tab_renaming.as_deref().map(ChromeOverlay::Rename);
         let search_prompt = active_tab
             .panes
             .get(&active_tab.active_pane_id)
             .and_then(|p| p.copy_mode.as_ref())
-            .and_then(|cm| cm.search_input.clone().map(|s| format!("/{}", s)));
+            .and_then(|cm| cm.search_input.clone().map(|s| format!("/{s}")));
 
         let attention = attention::tab_attention(&self.tabs, self.active_tab_idx);
         self.tab_bar.note_attention(&attention);
@@ -1923,12 +1933,14 @@ impl Session {
                 )
             })
             .collect();
+        let overlay = rename.or(search_prompt.as_deref().map(ChromeOverlay::Search));
         self.tab_bar.draw_if_needed(
-            &tabs_meta,
-            self.active_tab_idx,
-            self.screen_cols,
-            search_prompt.as_deref(),
-            self.tab_renaming.as_deref(),
+            &BarPass {
+                tabs: &tabs_meta,
+                active_idx: self.active_tab_idx,
+                screen_cols: self.screen_cols,
+                overlay,
+            },
             &mut self.compositor,
             &self.theme,
         );
@@ -1942,33 +1954,6 @@ impl Session {
         let zoomed_id = active_tab.zoomed_pane;
         let active_pane_id = active_tab.active_pane_id;
 
-        #[inline(always)]
-        fn blit_pane_row(
-            compositor: &mut Compositor,
-            clipped: Rect,
-            row_offset: usize,
-            src_cells: &[TerminalCell],
-        ) {
-            let screen_r = clipped.y as usize + row_offset;
-            if screen_r >= clipped.bottom() as usize {
-                return;
-            }
-            let x0 = clipped.x as usize;
-            let avail = clipped.width as usize;
-            let n = src_cells.len().min(avail);
-            let front_row = compositor.front_row_mut(screen_r);
-            front_row[x0..x0 + n].copy_from_slice(&src_cells[..n]);
-            // Wide-Pair Invariant at pane edges (docs/60 Phase E): a primary
-            // clipped by the pane's last column would bleed its glyph into the
-            // divider/border on the host; blank it (same rule as resize_matrix).
-            if n > 0 && front_row[x0 + n - 1].width == 2 {
-                front_row[x0 + n - 1] = TerminalCell::default();
-            }
-            if n < avail {
-                front_row[x0 + n..x0 + avail].fill(TerminalCell::default());
-            }
-            compositor.damage.mark_row(screen_r);
-        }
 
         for (&pane_id, pane) in &mut active_tab.panes {
             if zoomed_id.is_some_and(|z| z != pane_id) {
@@ -1992,16 +1977,16 @@ impl Session {
                 let max_rows = inner_h.min(pane.grid.height());
                 let overlay = pane.grid.host().sixel_overlay();
                 let touched = pane.grid.host_mut().take_sixel_touched_rows();
-                for r in pane.viewport.damage.iter_rows() {
+                for r in &pane.viewport.damage {
                     if r < max_rows {
                         blit_pane_row(&mut self.compositor, clipped, r, pane.grid.row_cells(r));
                     }
                 }
                 if let Some(ov) = overlay {
-                    for r in touched.iter_rows() {
-                        if r < max_rows && r >= ov.y as usize && (r as u16) < ov.bottom() {
+                    for r in &touched {
+                        if r < max_rows && r >= ov.y as usize && (cells(r)) < ov.bottom() {
                             let strip =
-                                Rect::new(clipped.x + ov.x, clipped.y + r as u16, ov.width, 1)
+                                Rect::new(clipped.x + ov.x, clipped.y + cells(r), ov.width, 1)
                                     .clip(clipped);
                             self.compositor.force_reemit(strip);
                         }
@@ -2013,13 +1998,13 @@ impl Session {
                 if !pane.grid.host().graphics_is_empty() {
                     let gtouched = pane.grid.host_mut().take_graphics_touched_rows();
                     let rects = pane.grid.host().graphics_rects();
-                    for r in gtouched.iter_rows() {
+                    for r in &gtouched {
                         if r < max_rows {
-                            for ov in rects.iter() {
-                                if r >= ov.y as usize && (r as u16) < ov.bottom() {
+                            for ov in &rects {
+                                if r >= ov.y as usize && (cells(r)) < ov.bottom() {
                                     let strip = Rect::new(
                                         clipped.x + ov.x,
-                                        clipped.y + r as u16,
+                                        clipped.y + cells(r),
                                         ov.width,
                                         1,
                                     )
@@ -2307,11 +2292,10 @@ impl Session {
                     self.frame_buffer.extend_from_slice(&apc);
                     self.frame_buffer.extend_from_slice(b"\x1b\\");
                 }
-                HostEvent::PointerShape(_) => {
-                    // Pane-local shape was stored by the OSC handler; the
-                    // host-mirror diff above owns emission.
-                }
-                HostEvent::Sixel { .. } => {}
+                // Pane-local pointer shape was stored by the OSC handler and
+                // the host-mirror diff above owns emission; Sixel reaches the
+                // host through its own blit path — neither needs a frame here.
+                HostEvent::PointerShape(_) | HostEvent::Sixel { .. } => {}
             }
         }
 
@@ -2348,9 +2332,7 @@ impl Session {
                     let att = attention
                         .get(idx)
                         .copied()
-                        .flatten()
-                        .map(|a| format!(r#""{}""#, a.as_str()))
-                        .unwrap_or_else(|| "null".to_string());
+                        .flatten().map_or_else(|| "null".to_string(), |a| format!(r#""{}""#, a.as_str()));
                     list.push(format!(
                         r#"{{"id":{},"title":"{}","active":{},"attention":{}}}"#,
                         tab.id,
@@ -2362,15 +2344,15 @@ impl Session {
                 format!(r#"{{"status":"ok","tabs":[{}]}}"#, list.join(","))
             }
             ControlCommand::NewTab { title } => match self.create_new_tab(title.as_deref()) {
-                Ok(new_id) => format!(r#"{{"status":"ok","tab_id":{}}}"#, new_id),
-                Err(e) => format!(r#"{{"status":"error","message":"{}"}}"#, e),
+                Ok(new_id) => format!(r#"{{"status":"ok","tab_id":{new_id}}}"#),
+                Err(e) => format!(r#"{{"status":"error","message":"{e}"}}"#),
             },
             ControlCommand::RenameTab { title } => {
-                self.tabs[self.active_tab_idx].title = title.clone();
+                self.tabs[self.active_tab_idx].title.clone_from(&title);
                 self.tab_bar.mark_dirty();
                 self.needs_render = true;
                 self.update_host_window_title();
-                format!(r#"{{"status":"ok","title":"{}"}}"#, title)
+                format!(r#"{{"status":"ok","title":"{title}"}}"#)
             }
             ControlCommand::SelectTab { tab_id } => {
                 if let Some(target_id) = tab_id
@@ -2403,16 +2385,14 @@ impl Session {
                 for (tab_idx, tab) in self.tabs.iter().enumerate() {
                     let mut panes_json = Vec::new();
                     let mut pane_ids: Vec<u32> = tab.panes.keys().copied().collect();
-                    pane_ids.sort();
+                    pane_ids.sort_unstable();
                     for &p_id in &pane_ids {
                         let pane = &tab.panes[&p_id];
                         let proc_name = get_pane_process_name(&pane.pty_master)
                             .unwrap_or_else(|| "shell".to_string());
                         // Raw per-pane attention (no watched-filter): external
                         // panels want every signal, not just the tab-bar subset.
-                        let att = attention::pane_attention(pane)
-                            .map(|a| format!(r#""{}""#, a.as_str()))
-                            .unwrap_or_else(|| "null".to_string());
+                        let att = attention::pane_attention(pane).map_or_else(|| "null".to_string(), |a| format!(r#""{}""#, a.as_str()));
                         panes_json.push(format!(
                             r#"{{"id":{},"active":{},"process":"{}","width":{},"height":{},"attention":{}}}"#,
                             p_id,
@@ -2454,7 +2434,7 @@ impl Session {
                     for (tab_idx, tab) in self.tabs.iter().enumerate() {
                         let is_active_tab = tab_idx == self.active_tab_idx;
                         let mut pids: Vec<u32> = tab.panes.keys().copied().collect();
-                        pids.sort();
+                        pids.sort_unstable();
                         for id in pids {
                             let pane = &tab.panes[&id];
                             let proc_name = get_pane_process_name(&pane.pty_master)
@@ -2510,7 +2490,7 @@ impl Session {
                     active_h as usize,
                 ));
                 let cwd = self.active_pane_cwd();
-                match crate::pty::open_nonblocking_pty(size.width as u16, size.height as u16) {
+                match crate::pty::open_nonblocking_pty(size) {
                     Ok(pair) => {
                         let child_pid = match crate::pty::spawn_login_shell(
                             pair.slave,
@@ -2520,14 +2500,14 @@ impl Session {
                             cwd.as_deref(),
                         ) {
                             Ok(pid) => pid,
-                            Err(e) => return format!(r#"{{"status":"error","message":"{}"}}"#, e),
+                            Err(e) => return format!(r#"{{"status":"error","message":"{e}"}}"#),
                         };
                         match self.split_active_pane(child_pid, axis, pair.master) {
-                            Ok(id) => format!(r#"{{"status":"ok","pane_id":{}}}"#, id),
-                            Err(e) => format!(r#"{{"status":"error","message":"{}"}}"#, e),
+                            Ok(id) => format!(r#"{{"status":"ok","pane_id":{id}}}"#),
+                            Err(e) => format!(r#"{{"status":"error","message":"{e}"}}"#),
                         }
                     }
-                    Err(e) => format!(r#"{{"status":"error","message":"{}"}}"#, e),
+                    Err(e) => format!(r#"{{"status":"error","message":"{e}"}}"#),
                 }
             }
             ControlCommand::Focus { query } => {
@@ -2544,8 +2524,7 @@ impl Session {
                             self.close_choose_tree();
                             self.needs_render = true;
                             return format!(
-                                r#"{{"status":"ok","focused_pane":{},"tab_id":{}}}"#,
-                                num, tab_id
+                                r#"{{"status":"ok","focused_pane":{num},"tab_id":{tab_id}}}"#
                             );
                         }
                     }
@@ -2555,7 +2534,7 @@ impl Session {
                         self.switch_to_tab(pos);
                         self.close_choose_tree();
                         self.needs_render = true;
-                        return format!(r#"{{"status":"ok","focused_tab":{}}}"#, num);
+                        return format!(r#"{{"status":"ok","focused_tab":{num}}}"#);
                     }
                 }
 
@@ -2571,7 +2550,7 @@ impl Session {
                     self.switch_to_tab(pos);
                     self.close_choose_tree();
                     self.needs_render = true;
-                    return format!(r#"{{"status":"ok","focused_tab":{}}}"#, tab_id);
+                    return format!(r#"{{"status":"ok","focused_tab":{tab_id}}}"#);
                 }
 
                 // 3. Try matching pane process name
@@ -2583,52 +2562,48 @@ impl Session {
                                 .as_ref()
                                 .and_then(|r| r.app.clone().or_else(|| r.title.clone()))
                         });
-                        if let Some(name) = proc_name {
-                            if name.eq_ignore_ascii_case(query) {
+                        if let Some(name) = proc_name
+                            && name.eq_ignore_ascii_case(query) {
                                 let tab_id = tab.id;
                                 tab.active_pane_id = p_id;
                                 self.switch_to_tab(tab_idx);
                                 self.close_choose_tree();
                                 self.needs_render = true;
                                 return format!(
-                                    r#"{{"status":"ok","focused_pane":{},"process":"{}","tab_id":{}}}"#,
-                                    p_id, name, tab_id
+                                    r#"{{"status":"ok","focused_pane":{p_id},"process":"{name}","tab_id":{tab_id}}}"#
                                 );
                             }
-                        }
                     }
                 }
 
                 format!(
-                    r#"{{"status":"error","message":"target '{}' not found"}}"#,
-                    query
+                    r#"{{"status":"error","message":"target '{query}' not found"}}"#
                 )
             }
             ControlCommand::ClosePane { pane_id } => {
                 let pid = pane_id.unwrap_or_else(|| {
                     self.tabs
                         .get(self.active_tab_idx)
-                        .map(|t| t.active_pane_id)
-                        .unwrap_or(0)
+                        .map_or(0, |t| t.active_pane_id)
                 });
                 self.close_pane_and_check_exit(pid);
-                format!(r#"{{"status":"ok","closed_pane":{}}}"#, pid)
+                format!(r#"{{"status":"ok","closed_pane":{pid}}}"#)
             }
             ControlCommand::StashPane => match self.stash_active_pane() {
-                Ok(pid) => format!(r#"{{"status":"ok","stashed_pane":{}}}"#, pid),
-                Err(e) => format!(r#"{{"status":"error","message":"{}"}}"#, e),
+                Ok(pid) => format!(r#"{{"status":"ok","stashed_pane":{pid}}}"#),
+                Err(e) => format!(r#"{{"status":"error","message":"{e}"}}"#),
             },
             ControlCommand::RestorePane { pane_id } => match self.restore_stashed_pane(pane_id) {
-                Ok(p) => format!(r#"{{"status":"ok","restored_pane":{}}}"#, p),
-                Err(e) => format!(r#"{{"status":"error","message":"{}"}}"#, e),
+                Ok(p) => format!(r#"{{"status":"ok","restored_pane":{p}}}"#),
+                Err(e) => format!(r#"{{"status":"error","message":"{e}"}}"#),
             },
             ControlCommand::FlipSplit => match self.toggle_active_split_axis() {
-                Ok(new_axis) => format!(r#"{{"status":"ok","new_axis":"{:?}"}}"#, new_axis),
-                Err(e) => format!(r#"{{"status":"error","message":"{}"}}"#, e),
+                Ok(new_axis) => format!(r#"{{"status":"ok","new_axis":"{new_axis:?}"}}"#),
+                Err(e) => format!(r#"{{"status":"error","message":"{e}"}}"#),
             },
             ControlCommand::SwapPane => match self.swap_active_pane() {
-                Ok(_) => r#"{"status":"ok","message":"swapped sibling panes"}"#.to_string(),
-                Err(e) => format!(r#"{{"status":"error","message":"{}"}}"#, e),
+                Ok(()) => r#"{"status":"ok","message":"swapped sibling panes"}"#.to_string(),
+                Err(e) => format!(r#"{{"status":"error","message":"{e}"}}"#),
             },
             ControlCommand::ListStashed => {
                 let mut list = Vec::new();
@@ -2719,16 +2694,12 @@ fn drain_pty_into_pane(
 
                 pane.parser.advance(&mut dispatcher, slice);
             }
-            Ok(_) => {
-                closed = true;
-                break;
-            }
+            // EAGAIN is "nothing right now" — the pane stays live. EOF
+            // (`Ok(0)`), EIO (slave closed) and any other error mean the
+            // stream is over, so they share one exit instead of three arms
+            // that had to be kept in sync by hand.
             Err(rustix::io::Errno::AGAIN) => break,
-            Err(rustix::io::Errno::IO) => {
-                closed = true;
-                break;
-            }
-            Err(_) => {
+            Ok(_) | Err(_) => {
                 closed = true;
                 break;
             }
@@ -2765,7 +2736,8 @@ fn write_all_nonblocking(fd: &OwnedFd, mut data: &[u8]) -> WriteOutcome {
                 }
             }
             Err(rustix::io::Errno::AGAIN) => return WriteOutcome::Partial(data.to_vec()),
-            Err(rustix::io::Errno::INTR) => continue,
+            // Interrupted before writing: the loop bottom re-issues the write.
+            Err(rustix::io::Errno::INTR) => {},
             Err(_) => return WriteOutcome::Drained, // e.g. EIO: pane closing
         }
     }
@@ -2783,7 +2755,7 @@ impl Session {
         let bracketed = self.tabs[self.active_tab_idx]
             .panes
             .get(&pane_id)
-            .map_or(false, |pane| pane.grid.modes().bracketed_paste());
+            .is_some_and(|pane| pane.grid.modes().bracketed_paste());
         if bracketed {
             let mut frame = Vec::with_capacity(content.len() + 12);
             frame.extend_from_slice(PASTE_START);
@@ -2805,9 +2777,8 @@ impl Session {
         let needs_flush;
         {
             let tab = &mut self.tabs[self.active_tab_idx];
-            let pane = match tab.panes.get_mut(&pane_id) {
-                Some(pane) => pane,
-                None => return,
+            let Some(pane) = tab.panes.get_mut(&pane_id) else {
+                return;
             };
             if pane.pending_out.is_empty() {
                 match write_all_nonblocking(&pane.pty_master, data) {
@@ -2829,43 +2800,10 @@ impl Session {
             }
         }
         if needs_flush {
-            self.arm_flush_timer();
+            self.flush.arm();
         }
     }
 
-    /// Arm the 25 ms repeating flush timer (no-op when already armed).
-    fn arm_flush_timer(&mut self) {
-        if self.flush_armed {
-            return;
-        }
-        self.set_flush_timer(25_000_000); // 25 ms
-        self.flush_armed = true;
-    }
-
-    /// Disarm the flush timer (zero interval: the event loop never wakes for it).
-    fn disarm_flush_timer(&mut self) {
-        if !self.flush_armed {
-            return;
-        }
-        self.set_flush_timer(0);
-        self.flush_armed = false;
-    }
-
-    fn set_flush_timer(&mut self, interval_ns: i64) {
-        let ts = rustix::time::Timespec {
-            tv_sec: 0,
-            tv_nsec: interval_ns as _,
-        };
-        let spec = rustix::time::Itimerspec {
-            it_interval: ts,
-            it_value: ts,
-        };
-        let _ = rustix::time::timerfd_settime(
-            &self.flush_tfd,
-            rustix::time::TimerfdTimerFlags::empty(),
-            &spec,
-        );
-    }
 
     /// Retry pending paste output on every pane; dispatched from the flush
     /// timerfd source. Disarms itself once everything is drained.
@@ -2873,9 +2811,8 @@ impl Session {
         // Drain expirations unconditionally so Level-mode readiness clears
         // (an expiration already elapsed stays readable until read, even after
         // the timer is disarmed).
-        let mut expirations = 0u64;
-        let _ = rustix::io::read(&self.flush_tfd, bytemuck::bytes_of_mut(&mut expirations));
-        if !self.flush_armed {
+        self.flush.take_expirations();
+        if !self.flush.is_armed() {
             return;
         }
         let mut any_pending = false;
@@ -2894,7 +2831,7 @@ impl Session {
             }
         }
         if !any_pending {
-            self.disarm_flush_timer();
+            self.flush.disarm();
         }
     }
 
@@ -2908,7 +2845,7 @@ impl Session {
         loop {
             match waitpid(None, WaitOptions::NOHANG) {
                 Ok(Some((pid, _status))) => {
-                    let pid_raw = pid.as_raw_pid() as u32;
+                    let pid_raw = u32::try_from(pid.as_raw_pid()).unwrap_or(0);
                     let _ = kill_process_group(pid, Signal::HUP);
                     let _ = kill_process_group(pid, Signal::CONT);
 

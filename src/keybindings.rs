@@ -1,3 +1,4 @@
+use crate::geom::{count};
 // Keybinding engine: an arena-backed **byte-sequence trie** compiled once at
 // startup from built-in defaults layered with `$XDG_CONFIG_HOME/smux/keybinds.toml`.
 //
@@ -86,7 +87,7 @@ pub struct KeyEngine {
     edges: Vec<Edge>,
     /// Direct-index first-byte dispatch: root children, O(1) hot path.
     root_next: [u32; 256],
-    /// Current trie node (0 = idle). Replaces the old KeyState enum, the
+    /// Current trie node (0 = idle). Replaces the old `KeyState` enum, the
     /// second-prefix flag, and the hardcoded arrow if-chains.
     node: u32,
     /// Longest completed action seen along the pending path.
@@ -105,14 +106,11 @@ impl KeyEngine {
             }
             let mut cur: usize = 0;
             for &b in &seq {
-                let next = match draft[cur].kids.get(&b) {
-                    Some(&n) => n,
-                    None => {
-                        let n = draft.len() as u32;
-                        draft.push(DraftNode::default());
-                        draft[cur].kids.insert(b, n);
-                        n
-                    }
+                let next = if let Some(&n) = draft[cur].kids.get(&b) { n } else {
+                    let n = count(draft.len());
+                    draft.push(DraftNode::default());
+                    draft[cur].kids.insert(b, n);
+                    n
                 };
                 cur = next as usize;
             }
@@ -124,13 +122,13 @@ impl KeyEngine {
         let mut nodes = Vec::with_capacity(draft.len());
         let mut edges: Vec<Edge> = Vec::new();
         for d in &draft {
-            let start = edges.len() as u32;
+            let start = count(edges.len());
             for (&byte, &child) in &d.kids {
                 edges.push(Edge { byte, child });
             }
             nodes.push(TrieNode {
                 edge_start: start,
-                edge_count: edges.len() as u32 - start,
+                edge_count: count(edges.len()) - start,
                 action: d.action,
             });
         }
@@ -153,6 +151,7 @@ impl KeyEngine {
     }
 
     #[inline]
+    #[must_use]
     pub fn is_idle(&self) -> bool {
         self.node == ROOT
     }
@@ -167,6 +166,7 @@ impl KeyEngine {
     /// True when the chunk contains a byte that starts any bound sequence;
     /// used to skip the atomic PTY-write fast path.
     #[inline]
+    #[must_use]
     pub fn touches_root(&self, bytes: &[u8]) -> bool {
         bytes.iter().any(|&b| self.root_next[b as usize] != NONE)
     }
@@ -198,17 +198,17 @@ impl KeyEngine {
     #[inline]
     fn restart_from_root<E: FnMut(InputEvent)>(&mut self, byte: u8, emit: &mut E) {
         let next = self.root_next[byte as usize];
-        if next != NONE {
+        if next == NONE {
+            emit(InputEvent::PassThrough(byte));
+        } else {
             self.pending_buf.clear();
             self.pending_buf.push(byte);
             self.descend(next, emit);
-        } else {
-            emit(InputEvent::PassThrough(byte));
         }
     }
 
     /// Feed one stdin byte; emits events through `emit`. Returns nothing:
-    /// dead-end prefix flushes can legitimately produce several PassThrough
+    /// dead-end prefix flushes can legitimately produce several `PassThrough`
     /// events for a single input byte, so a callback beats an Option here.
     pub fn process_byte<E: FnMut(InputEvent)>(&mut self, byte: u8, mut emit: E) {
         if self.node == ROOT {
@@ -293,6 +293,14 @@ pub fn expand_key_seq(spec: &str) -> Result<Vec<Vec<u8>>, String> {
     Ok(forms)
 }
 
+/// The wire form a named key takes: which CSI/SS3 terminator it uses, and
+/// whether modifier bytes can be inserted at all.
+enum Base {
+    Letter(u8), // final byte of "\x1b[1;MA" style CSI / "\x1bOA"
+    Tilde(u8),  // final byte of "\x1b[5;M~"
+    Byte(u8),   // plain control byte, no modified form
+}
+
 fn expand_key_token(tok: &str) -> Result<Vec<Vec<u8>>, String> {
     let mut shift = false;
     let mut alt = false;
@@ -317,12 +325,6 @@ fn expand_key_token(tok: &str) -> Result<Vec<Vec<u8>>, String> {
         rest = r;
     }
 
-    // Tilde/letter sequences for CSI-navigable keys.
-    enum Base {
-        Letter(u8),   // final byte of "\x1b[1;MA" style CSI / "\x1bOA"
-        Tilde(u8),    // final byte of "\x1b[5;M~"
-        Byte(u8),     // plain control byte, no modified form
-    }
     let named = rest.to_ascii_lowercase();
     let base = match named.as_str() {
         "up" => Base::Letter(b'A'),
@@ -362,9 +364,7 @@ fn expand_key_token(tok: &str) -> Result<Vec<Vec<u8>>, String> {
                         };
                     } else if shift {
                         if !b.is_ascii_alphabetic() {
-                            return Err(format!(
-                                "Shift+char is layout-dependent; write the shifted glyph (e.g. \"+\") directly"
-                            ));
+                            return Err("Shift+char is layout-dependent; write the shifted glyph (e.g. \"+\") directly".to_string());
                         }
                         b = b.to_ascii_uppercase();
                     }
@@ -381,7 +381,7 @@ fn expand_key_token(tok: &str) -> Result<Vec<Vec<u8>>, String> {
     };
 
     // xterm modifier bits: shift=1, alt=2, ctrl=4; CSI param = 1 + bits.
-    let mods = (shift as u8) + 2 * (alt as u8) + 4 * (ctrl as u8);
+    let mods = u8::from(shift) + 2 * u8::from(alt) + 4 * u8::from(ctrl);
     match base {
         Base::Letter(final_byte) => {
             let mut out = Vec::new();
@@ -422,6 +422,7 @@ fn expand_key_token(tok: &str) -> Result<Vec<Vec<u8>>, String> {
 // Action names (TOML side)
 // ---------------------------------------------------------------------------
 
+#[must_use]
 pub fn parse_action_name(name: &str) -> Option<Action> {
     Some(match name.trim().to_ascii_lowercase().as_str() {
         "split-vertical" => Action::SplitVertical,
@@ -464,6 +465,7 @@ pub fn parse_action_name(name: &str) -> Option<Action> {
 
 /// The compiled-in default bindings — mirrors tmux conventions and reproduces
 /// the pre-config behavior exactly (prefix C-b, secondary resize prefix C-s).
+#[must_use]
 pub fn default_bindings() -> Vec<(Vec<u8>, Action)> {
     let mut out: Vec<(Vec<u8>, Action)> = Vec::new();
     let mut add = |spec: &str, action: Action| {
@@ -589,6 +591,7 @@ impl KeyEngine {
 
     /// Defaults layered with the user config file. A missing file is not an
     /// error; per-entry problems are returned as warnings (startup continues).
+    #[must_use]
     pub fn load() -> (Self, Vec<String>) {
         let path = Self::config_path();
         let text = path.as_ref().and_then(|p| std::fs::read_to_string(p).ok());
@@ -598,6 +601,7 @@ impl KeyEngine {
         }
     }
 
+    #[must_use]
     pub fn build_from_config_text(text: &str) -> (Self, Vec<String>) {
         let mut warnings = Vec::new();
         let file: KeybindsFile = match toml::from_str(text) {
@@ -625,12 +629,9 @@ impl KeyEngine {
         }
 
         for (spec, action_name) in &file.keys {
-            let action = match parse_action_name(action_name) {
-                Some(a) => a,
-                None => {
-                    warnings.push(format!("keys: unknown action \"{action_name}\" for \"{spec}\""));
-                    continue;
-                }
+            let Some(action) = parse_action_name(action_name) else {
+                warnings.push(format!("keys: unknown action \"{action_name}\" for \"{spec}\""));
+                continue;
             };
             match expand_key_seq(spec) {
                 Ok(forms) => {

@@ -17,145 +17,151 @@ impl Default for FrameBuffer {
 }
 
 impl FrameBuffer {
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
+    #[must_use]
     pub fn with_capacity(cap: usize) -> Self {
         Self {
             buf: Vec::with_capacity(cap),
         }
     }
 
+    #[must_use]
     pub fn from_bytes(bytes: &[u8]) -> Self {
         Self {
             buf: bytes.to_vec(),
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn clear(&mut self) {
         self.buf.clear();
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn write_str(&mut self, s: &str) {
         self.buf.extend_from_slice(s.as_bytes());
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn write_fmt(&mut self, args: std::fmt::Arguments) {
         use std::io::Write;
         let _ = self.buf.write_fmt(args);
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn push(&mut self, b: u8) {
         self.buf.push(b);
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn write_cursor_move(&mut self, row: u16, col: u16) {
         self.buf.extend_from_slice(b"\x1b[");
-        push_u16_ascii(&mut self.buf, row);
+        push_decimal(&mut self.buf, u32::from(row));
         self.buf.push(b';');
-        push_u16_ascii(&mut self.buf, col);
+        push_decimal(&mut self.buf, u32::from(col));
         self.buf.push(b'H');
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn write_rgb_fg(&mut self, r: u32, g: u32, b: u32) {
         self.buf.extend_from_slice(b"\x1b[38;2;");
-        push_u8_ascii(&mut self.buf, r);
+        push_decimal(&mut self.buf, r);
         self.buf.push(b';');
-        push_u8_ascii(&mut self.buf, g);
+        push_decimal(&mut self.buf, g);
         self.buf.push(b';');
-        push_u8_ascii(&mut self.buf, b);
+        push_decimal(&mut self.buf, b);
         self.buf.push(b'm');
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn write_rgb_bg(&mut self, r: u32, g: u32, b: u32) {
         self.buf.extend_from_slice(b"\x1b[48;2;");
-        push_u8_ascii(&mut self.buf, r);
+        push_decimal(&mut self.buf, r);
         self.buf.push(b';');
-        push_u8_ascii(&mut self.buf, g);
+        push_decimal(&mut self.buf, g);
         self.buf.push(b';');
-        push_u8_ascii(&mut self.buf, b);
+        push_decimal(&mut self.buf, b);
         self.buf.push(b'm');
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn write_256_fg(&mut self, idx: u8) {
         self.buf.extend_from_slice(b"\x1b[38;5;");
-        push_u8_ascii(&mut self.buf, idx as u32);
+        push_decimal(&mut self.buf, u32::from(idx));
         self.buf.push(b'm');
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn write_256_bg(&mut self, idx: u8) {
         self.buf.extend_from_slice(b"\x1b[48;5;");
-        push_u8_ascii(&mut self.buf, idx as u32);
+        push_decimal(&mut self.buf, u32::from(idx));
         self.buf.push(b'm');
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn write_sgr58_rgb(&mut self, r: u8, g: u8, b: u8) {
         self.buf.extend_from_slice(b"\x1b[58;2;");
-        push_u8_ascii(&mut self.buf, r as u32);
+        push_decimal(&mut self.buf, u32::from(r));
         self.buf.push(b';');
-        push_u8_ascii(&mut self.buf, g as u32);
+        push_decimal(&mut self.buf, u32::from(g));
         self.buf.push(b';');
-        push_u8_ascii(&mut self.buf, b as u32);
+        push_decimal(&mut self.buf, u32::from(b));
         self.buf.push(b'm');
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn write_sgr58_indexed(&mut self, idx: u8) {
         self.buf.extend_from_slice(b"\x1b[58;5;");
-        push_u8_ascii(&mut self.buf, idx as u32);
+        push_decimal(&mut self.buf, u32::from(idx));
         self.buf.push(b'm');
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn write_osc9_progress(&mut self, state: u8, percent: u8) {
         self.buf.extend_from_slice(b"\x1b]9;4;");
-        push_u8_ascii(&mut self.buf, state as u32);
+        push_decimal(&mut self.buf, u32::from(state));
         self.buf.push(b';');
-        push_u8_ascii(&mut self.buf, percent as u32);
+        push_decimal(&mut self.buf, u32::from(percent));
         self.buf.push(0x07);
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn write_osc9_progress_off(&mut self) {
         self.buf.extend_from_slice(b"\x1b]9;4;0\x07");
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn write_ech_cuf(&mut self, count: u16) {
         self.buf.extend_from_slice(b"\x1b[");
-        push_u16_ascii(&mut self.buf, count);
+        push_decimal(&mut self.buf, u32::from(count));
         self.buf.extend_from_slice(b"X\x1b[");
-        push_u16_ascii(&mut self.buf, count);
+        push_decimal(&mut self.buf, u32::from(count));
         self.buf.push(b'C');
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn extend_from_slice(&mut self, data: &[u8]) {
         self.buf.extend_from_slice(data);
     }
 
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.buf.is_empty()
     }
 
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn as_slice(&self) -> &[u8] {
         &self.buf
     }
 
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
         &self.buf
     }
@@ -186,7 +192,7 @@ impl<'a> FrameScope<'a> {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn ensure_sync_started(&mut self) {
         if !self.sync_started {
             self.sync_started = true;
@@ -222,56 +228,31 @@ impl<'a> FrameScope<'a> {
     }
 }
 
-impl<'a> Drop for FrameScope<'a> {
+impl Drop for FrameScope<'_> {
     fn drop(&mut self) {
         self.finish_internal(crate::bsp::Pos::ZERO, CursorStyle::DEFAULT);
     }
 }
 
-#[inline(always)]
-fn push_u16_ascii(buf: &mut Vec<u8>, mut n: u16) {
-    if n >= 10000 {
-        buf.push(b'0' + (n / 10000) as u8);
-        n %= 10000;
-        buf.push(b'0' + (n / 1000) as u8);
-        n %= 1000;
-        buf.push(b'0' + (n / 100) as u8);
-        n %= 100;
-        buf.push(b'0' + (n / 10) as u8);
-        buf.push(b'0' + (n % 10) as u8);
-    } else if n >= 1000 {
-        buf.push(b'0' + (n / 1000) as u8);
-        n %= 1000;
-        buf.push(b'0' + (n / 100) as u8);
-        n %= 100;
-        buf.push(b'0' + (n / 10) as u8);
-        buf.push(b'0' + (n % 10) as u8);
-    } else if n >= 100 {
-        buf.push(b'0' + (n / 100) as u8);
-        n %= 100;
-        buf.push(b'0' + (n / 10) as u8);
-        buf.push(b'0' + (n % 10) as u8);
-    } else if n >= 10 {
-        buf.push(b'0' + (n / 10) as u8);
-        buf.push(b'0' + (n % 10) as u8);
-    } else {
-        buf.push(b'0' + n as u8);
+/// Appends `n` in decimal — no leading zeros, `"0"` for zero.
+///
+/// One writer for every integer that reaches the wire. The two hand-unrolled
+/// digit ladders this replaces emitted identical bytes for `u16` and `u32`,
+/// and each step carried an `as u8` whose safety (`digit < 10`) was invisible
+/// at the call site; the digit conversion is now checked in one place.
+#[inline]
+fn push_decimal(buf: &mut Vec<u8>, mut n: u32) {
+    let mut digits = [0u8; 10];
+    let mut i = digits.len();
+    loop {
+        i -= 1;
+        digits[i] = b'0' + crate::geom::param32(n % 10);
+        n /= 10;
+        if n == 0 {
+            break;
+        }
     }
-}
-
-#[inline(always)]
-fn push_u8_ascii(buf: &mut Vec<u8>, mut n: u32) {
-    if n >= 100 {
-        buf.push(b'0' + (n / 100) as u8);
-        n %= 100;
-        buf.push(b'0' + (n / 10) as u8);
-        buf.push(b'0' + (n % 10) as u8);
-    } else if n >= 10 {
-        buf.push(b'0' + (n / 10) as u8);
-        buf.push(b'0' + (n % 10) as u8);
-    } else {
-        buf.push(b'0' + n as u8);
-    }
+    buf.extend_from_slice(&digits[i..]);
 }
 
 pub struct HostStdout {
@@ -279,6 +260,7 @@ pub struct HostStdout {
 }
 
 impl HostStdout {
+    #[must_use]
     pub fn new(fd: OwnedFd) -> Self {
         Self { fd }
     }
@@ -315,10 +297,43 @@ impl HostStdout {
             match write(&self.fd, slice) {
                 Ok(0) => break,
                 Ok(n) => slice = &slice[n..],
-                Err(Errno::AGAIN | Errno::INTR) => continue,
+                // Partial write: the loop condition re-issues on the remainder.
+                Err(Errno::AGAIN | Errno::INTR) => {},
                 Err(e) => return Err(e.into()),
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decimal(n: u32) -> String {
+        let mut buf = Vec::new();
+        push_decimal(&mut buf, n);
+        String::from_utf8(buf).unwrap()
+    }
+
+    #[test]
+    fn decimal_matches_the_standard_formatter() {
+        for n in [0, 1, 9, 10, 99, 100, 999, 1000, 65_535, 4_294_967_295] {
+            assert_eq!(decimal(n), n.to_string(), "{n}");
+        }
+    }
+
+    /// `push_u8_ascii` only emitted three digits, so an oversized component in
+    /// `38;2;<r>;<g>;<b>` (params are `u16`) reached the host as corrupt bytes.
+    /// The unified writer is width-correct, and `write_rgb_fg` is the seam that
+    /// proves it: the parameter is forwarded, not clamped.
+    #[test]
+    fn rgb_components_are_never_truncated() {
+        let mut frame = FrameBuffer::new();
+        frame.write_rgb_fg(9999, 0, 255);
+        assert_eq!(
+            String::from_utf8_lossy(&frame.buf),
+            "\x1b[38;2;9999;0;255m"
+        );
     }
 }

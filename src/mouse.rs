@@ -12,7 +12,8 @@ pub enum MouseButton {
 }
 
 impl MouseButton {
-    #[inline(always)]
+    #[inline]
+    #[must_use]
     pub const fn sgr_code(self) -> u16 {
         match self {
             Self::Left => 0,
@@ -41,6 +42,7 @@ pub struct MouseEvent {
     pub row: u16,
 }
 
+#[must_use]
 pub fn parse_sgr_mouse(buf: &[u8]) -> Option<(MouseEvent, usize)> {
     if buf.len() < 6 || !buf.starts_with(b"\x1b[<") {
         return None;
@@ -103,12 +105,13 @@ fn parse_next_u16(buf: &[u8], cursor: &mut usize) -> Option<u16> {
     while *cursor < buf.len() && buf[*cursor].is_ascii_digit() {
         val = val
             .checked_mul(10)?
-            .checked_add((buf[*cursor] - b'0') as u16)?;
+            .checked_add(u16::from(buf[*cursor] - b'0'))?;
         *cursor += 1;
     }
     if *cursor == start { None } else { Some(val) }
 }
 
+#[must_use]
 pub fn virtualize_mouse_for_pane(event: &MouseEvent, pane_rect: Rect) -> Option<String> {
     let local = pane_rect.to_1based_local(event.col, event.row)?;
     let trailer = match event.kind {
