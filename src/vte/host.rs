@@ -164,6 +164,15 @@ impl HostBridge {
         a || b
     }
 
+    /// Deliver a pane-tree lifecycle event to BOTH pixel owners (docs/65 §6).
+    /// Exhaustive inside each owner, so a third pixel source must state what
+    /// detach/resize/focus mean for it.
+    #[inline(always)]
+    pub fn note_tree_event(&mut self, ev: crate::tree_event::TreeEvent) {
+        self.sixel.note_tree_event(ev);
+        self.graphics.note_tree_event(ev);
+    }
+
     #[inline(always)]
     pub fn bell_latched(&self) -> bool {
         self.bell_latched

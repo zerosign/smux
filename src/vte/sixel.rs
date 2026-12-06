@@ -94,6 +94,20 @@ impl SixelState {
         std::mem::take(&mut self.touched_rows)
     }
 
+    /// Pane-tree lifecycle (docs/65 §6). Detach and resize both invalidate the
+    /// one fact this struct owns: the pane-local overlay rect no longer maps
+    /// to host cells, while the host may still be showing the pixels. That is
+    /// exactly `note_screen_clear` — drop tracking AND raise the
+    /// full-invalidation latch. A focus change is pixel-irrelevant.
+    #[inline(always)]
+    pub fn note_tree_event(&mut self, ev: crate::tree_event::TreeEvent) {
+        use crate::tree_event::TreeEvent;
+        match ev {
+            TreeEvent::Detached { .. } | TreeEvent::Resized { .. } => self.note_screen_clear(),
+            TreeEvent::Focused { .. } => {}
+        }
+    }
+
     /// Content shifted (scroll region ops): coordinates go stale; rows are
     /// re-emitted wholesale by the scroll's damage anyway.
     #[inline(always)]

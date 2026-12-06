@@ -81,6 +81,13 @@ impl Compositor {
         self.sixel_active = true;
     }
 
+    /// Whether the host may still show pixels forwarded since the last
+    /// invalidation (docs/63 host mirror).
+    #[inline(always)]
+    pub fn sixel_active(&self) -> bool {
+        self.sixel_active
+    }
+
     /// Invalidates the outer-terminal backing buffer if Sixel pixels are active,
     /// forcing blank cells to overwrite leftover Sixel graphics on the next diff.
     #[inline(always)]

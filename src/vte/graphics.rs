@@ -171,6 +171,20 @@ impl GraphicsState {
         }
     }
 
+    /// Pane-tree lifecycle (docs/65 §6). Detach/resize make every pane-local
+    /// rect stale while the host still holds the pixels, so the ledger drops
+    /// and raises the compositor full-invalidation latch (`note_screen_clear`);
+    /// this is the silent-loss path, unlike client-explicit deletes. Focus is
+    /// pixel-irrelevant.
+    #[inline(always)]
+    pub fn note_tree_event(&mut self, ev: crate::tree_event::TreeEvent) {
+        use crate::tree_event::TreeEvent;
+        match ev {
+            TreeEvent::Detached { .. } | TreeEvent::Resized { .. } => self.note_screen_clear(),
+            TreeEvent::Focused { .. } => {}
+        }
+    }
+
     /// Scroll-region content shift: pane-local rects go stale; the scroll's
     /// wholesale row damage repaints over host pixels.
     #[inline(always)]

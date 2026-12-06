@@ -128,8 +128,9 @@ is the type discipline, not runtime machinery.
 | choose-tree | `choose_tree.rs` | `ChooseTreeState::handle_input` | ③④⑤ | — |
 | tab bar | `tabbar.rs` | `dirty/had_overlay/prev_attention` (in-struct) | ③ | — |
 | stash / zoom / splits | `session.rs` (tree mechanics) | BSP arena | ③⑤ | — |
-| paste framing | **follow-up** — `marker_carry`/`ingest_stdin` still in `session.rs` | `PasteFramer` candidate | | |
-| IPC parser | **follow-up** — stringly typed | `ControlCommand` candidate | | |
+| tree lifecycle | `tree_event.rs` (vocabulary) + owners | `TreeEvent` | ①③ | compositor invalidation |
+| paste framing | `paste.rs` | `PasteFramer` | ④ | — |
+| IPC parser | `ipc.rs` | `ControlCommand` / `ControlParseError` | ⑤ | — |
 
 ## 5. Waves landed (commits)
 
@@ -142,21 +143,24 @@ is the type discipline, not runtime machinery.
    `refactor(tabbar)` — pattern application; `main.rs` 944 → 784 lines, `session.rs` 5,286 → 5183,
    `session.rs` −3 fields, 164 tests green throughout, behavior diffs only
    at documented bug fixes.
+4. `refactor(paste)` — `PasteFramer` owns bracketed framing (linear stream
+   bytes + `(start,end)` span metadata, no nested staging). `TreeEvent`
+   dispatch — detach/resize/focus are one exhaustive contract; detach and
+   resize latch host-pixel invalidation through the existing sixel/graphics
+   clear latches before state is dropped. IPC parse-once — `ipc.rs` owns
+   `ControlCommand::parse`; `dispatch_control_command` matches typed fields and
+   never re-tokenizes (arity/alias errors become `ControlParseError` before any
+   state is touched). 182 tests.
 
 ## 6. Follow-ups (known, listed so they stay visible)
 
-- `paste.rs` extraction (`PasteFramer`): pure move, no semantic change.
-- `TreeEvent` dispatch (close/stash/focus/resize → required match arms for
-  graphics/sixel/mirrors): the lifetime half of "hidden dependencies", deferred
-  with `attention.rs`-scale care.
-- IPC: parse once to `enum ControlCommand` (Rule 3 at the socket boundary).
 - Host-side erase semantics for kitty-protocol images vary by terminal
   (cell-attached vs composited); the ledger is correct for cell-attached
   hosts and harmless elsewhere (docs/64 host matrix governs).
 
 ## 7. Verification
 
-164/164 suite; per-wave test additions: `attention_seq` sanitization,
+182/182 suite; per-wave test additions: `attention_seq` sanitization,
 `route_copy_input` faithfulness pins (query-set-on-no-match, invalid-UTF8
 fall-through, control-byte swallow), tab-bar latch economics, graphics ledger
 lifecycle + eviction + APC dispatch wiring, keybinding trie + config layering.

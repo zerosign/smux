@@ -26,6 +26,7 @@ pub mod simd;
 pub mod sink;
 pub mod tabbar;
 pub mod theme;
+pub mod tree_event;
 pub mod vte;
 
 use std::io::{self, BufRead, BufReader, Write};

@@ -17,6 +17,7 @@ use crate::cursor::{CursorShape, CursorStyle, PhysicalCursor};
 use crate::mouse::{MouseButton, MouseEvent, MouseEventKind, virtualize_mouse_for_pane};
 use crate::attention;
 use crate::osc_7501::{Attention, PaneRecordStore};
+use crate::ipc::ControlCommand;
 use crate::paste::{PASTE_END, PASTE_START};
 use crate::pen::Pen;
 use crate::render_policy::RenderGovernor;
@@ -25,6 +26,7 @@ use crate::simd::{RenderExtras, diff_and_render_rows_with_extras};
 use crate::sink::{FrameBuffer, FrameScope, HostStdout};
 use crate::tabbar::{TabBar, TabBarAction, TabBarPosition};
 use crate::theme::Theme;
+use crate::tree_event::TreeEvent;
 use crate::vte::{HostEvent, PaneGrid, VteDispatcher};
 
 pub struct Pane {
@@ -558,6 +560,51 @@ impl Session {
         self.needs_render = true;
     }
 
+    /// Route one structural tree event to the state that must not outlive the
+    /// mutation (docs/65 §6). The match is the contract: every event variant
+    /// has to be answered, or the compiler rejects a future pixel source that
+    /// forgets one.
+    ///
+    /// Pixel owners are consumed BEFORE the pane is removed (`Detached`) so
+    /// their full-invalidation latch still reaches the compositor; the host's
+    /// mirrors are intentionally untouched here because they are diffed
+    /// change-only off the active pane at render time (docs/63) — forgetting
+    /// them would suppress the "clear on focus" emission.
+    fn note_tree_event(&mut self, ev: TreeEvent) {
+        match ev {
+            TreeEvent::Focused { .. } => {}
+            TreeEvent::Detached { pane_id } | TreeEvent::Resized { pane_id } => {
+                let stale = match self.pane_mut(pane_id) {
+                    Some(pane) => {
+                        let host = pane.grid.host_mut();
+                        host.note_tree_event(ev);
+                        host.take_sixel_cleared()
+                    }
+                    None => false,
+                };
+                if stale {
+                    self.compositor.invalidate_sixel();
+                }
+            }
+        }
+    }
+
+    /// Geometry changed for every pane in `tab_idx` (layout collapse, split,
+    /// zoom, screen resize). One pass, no per-pane lookup.
+    fn note_tree_resized_tab(&mut self, tab_idx: usize) {
+        let mut stale = false;
+        if let Some(tab) = self.tabs.get_mut(tab_idx) {
+            for (&pane_id, pane) in tab.panes.iter_mut() {
+                let host = pane.grid.host_mut();
+                host.note_tree_event(TreeEvent::Resized { pane_id });
+                stale |= host.take_sixel_cleared();
+            }
+        }
+        if stale {
+            self.compositor.invalidate_sixel();
+        }
+    }
+
     pub fn switch_to_tab(&mut self, idx: usize) {
         if idx < self.tabs.len() {
             let prev_pane = self
@@ -600,6 +647,17 @@ impl Session {
         if self.tabs.len() <= 1 || idx >= self.tabs.len() {
             return false;
         }
+        // Every pane in the tab leaves the visible tree with it; latch host
+        // invalidation before the state is dropped (docs/65 §6).
+        let mut stale_pixels = false;
+        for (&pane_id, pane) in self.tabs[idx].panes.iter_mut() {
+            let host = pane.grid.host_mut();
+            host.note_tree_event(TreeEvent::Detached { pane_id });
+            stale_pixels |= host.take_sixel_cleared();
+        }
+        if stale_pixels {
+            self.compositor.invalidate_sixel();
+        }
         let tab = self.tabs.remove(idx);
         for (_, pane) in tab.panes {
             if let Some(token) = pane.token {
@@ -619,9 +677,12 @@ impl Session {
     }
 
     pub fn resize_active_pane(&mut self, dir: ResizeDirection, delta: u16) {
-        if let Some(tab) = self.tabs.get_mut(self.active_tab_idx)
-            && tab.resize_active_pane(dir, delta)
-        {
+        let resized = match self.tabs.get_mut(self.active_tab_idx) {
+            Some(tab) => tab.resize_active_pane(dir, delta),
+            None => false,
+        };
+        if resized {
+            self.note_tree_resized_tab(self.active_tab_idx);
             self.invalidate_all_panes();
             self.needs_render = true;
         }
@@ -659,6 +720,9 @@ impl Session {
             }
         }
 
+        for tab_idx in 0..self.tabs.len() {
+            self.note_tree_resized_tab(tab_idx);
+        }
         self.invalidate_all_panes();
     }
 
@@ -702,6 +766,14 @@ impl Session {
         }
         let tab_idx = self.locate_pane(pane_id)?;
         self.tabs[tab_idx].panes.get(&pane_id)
+    }
+
+    fn pane_mut(&mut self, pane_id: u32) -> Option<&mut Pane> {
+        if pane_id == 0 {
+            return None;
+        }
+        let tab_idx = self.locate_pane(pane_id)?;
+        self.tabs[tab_idx].panes.get_mut(&pane_id)
     }
 
     fn register_pane_sources(&self, pane: &mut Pane) -> io::Result<()> {
@@ -752,6 +824,17 @@ impl Session {
         if prev_pane_id == next_pane_id {
             return;
         }
+        // Canonical focus funnel: pixel owners get the lifecycle event they
+        // currently ignore (focus does not move pixels), so a future
+        // focus-scoped feature must state its policy there.
+        self.note_tree_event(TreeEvent::Focused {
+            pane_id: prev_pane_id,
+            active: false,
+        });
+        self.note_tree_event(TreeEvent::Focused {
+            pane_id: next_pane_id,
+            active: true,
+        });
         if let Some(prev) = self.pane(prev_pane_id) {
             prev.notify_focus(false);
         }
@@ -783,6 +866,7 @@ impl Session {
         self.pid_to_pane.insert(child_pid, pane_id);
         if active_tab.panes.len() > 1 {
             active_tab.apply_layout_and_notify_children();
+            self.note_tree_resized_tab(self.active_tab_idx);
         }
         self.invalidate_all_panes();
 
@@ -790,6 +874,9 @@ impl Session {
     }
 
     pub fn close_pane(&mut self, pane_id: u32) -> Option<u32> {
+        // Pixel state (sixel/kitty) must latch host invalidation before it is
+        // dropped with the pane (docs/65 §6).
+        self.note_tree_event(TreeEvent::Detached { pane_id });
         let active_tab = &mut self.tabs[self.active_tab_idx];
         if let Some(pane) = active_tab.panes.remove(&pane_id) {
             if let Some(token) = pane.token {
@@ -809,6 +896,8 @@ impl Session {
         }
         active_tab.apply_layout_and_notify_children();
         let new_active_id = active_tab.active_pane_id;
+        // The collapse resizes the surviving sibling(s).
+        self.note_tree_resized_tab(self.active_tab_idx);
         self.invalidate_all_panes();
         Some(new_active_id)
     }
@@ -839,6 +928,8 @@ impl Session {
         active_tab.active_pane_id = new_pane_id;
         self.pid_to_pane.insert(child_pid, new_pane_id);
         active_tab.apply_layout_and_notify_children();
+        // Both the split target and the new pane got new cell rects.
+        self.note_tree_resized_tab(self.active_tab_idx);
 
         self.invalidate_all_panes();
 
@@ -869,6 +960,7 @@ impl Session {
                 pane.apply_rect(Rect::new(0, base_y, active_cols, available_h));
             }
         }
+        self.note_tree_resized_tab(self.active_tab_idx);
         self.invalidate_all_panes();
     }
 
@@ -980,6 +1072,8 @@ impl Session {
 
     /// Close a pane inside a known tab index, updating layout and exit state.
     fn close_pane_in_tab(&mut self, tab_idx: usize, pane_id: u32) {
+        // Before the pane is dropped: its pixel owners latch host invalidation.
+        self.note_tree_event(TreeEvent::Detached { pane_id });
         let tab = &mut self.tabs[tab_idx];
 
         // Clean up PID -> pane mapping before the pane is dropped
@@ -1006,9 +1100,12 @@ impl Session {
         let next_active = tab.active_pane_id;
 
         tab.apply_layout_and_notify_children();
+        let tab_empty = tab.panes.is_empty();
+        // The collapse resizes the surviving sibling(s).
+        self.note_tree_resized_tab(tab_idx);
 
         // Empty tab handling
-        if tab.panes.is_empty() {
+        if tab_empty {
             if self.tabs.len() > 1 {
                 if !self.close_tab(tab_idx) {
                     log::warn!("close_tab({tab_idx}) returned false");
@@ -1105,6 +1202,13 @@ impl Session {
         // Capture origin split axis before collapsing the node from BSP tree
         let origin_axis = active_tab.bsp_arena.parent_split_axis(target_pane_id);
 
+        // The pane leaves the visible tree: its pixel owners latch host
+        // invalidation before the state moves to the stash pool (docs/65 §6).
+        self.note_tree_event(TreeEvent::Detached {
+            pane_id: target_pane_id,
+        });
+        let active_tab = &mut self.tabs[active_tab_idx];
+
         let pane = active_tab.panes.remove(&target_pane_id).unwrap();
         let next_active = active_tab.bsp_arena.remove_pane(target_pane_id);
         if let Some(next_id) = next_active {
@@ -1115,8 +1219,9 @@ impl Session {
             active_tab.active_pane_id = 0;
         }
         active_tab.apply_layout_and_notify_children();
-
         let tab_id = active_tab.id;
+        // The sibling expands into the vacated cells.
+        self.note_tree_resized_tab(active_tab_idx);
         let stashed = StashedPane {
             pane,
             origin_tab_id: tab_id,
@@ -1241,6 +1346,7 @@ impl Session {
             .map_err(|e| e.to_string())?;
 
         active_tab.apply_layout_and_notify_children();
+        self.note_tree_resized_tab(self.active_tab_idx);
         self.invalidate_all_panes();
         self.compositor.damage.mark_all(self.screen_rows as usize);
         self.tab_bar.mark_dirty();
@@ -1267,6 +1373,7 @@ impl Session {
             .map_err(|e| e.to_string())?;
 
         active_tab.apply_layout_and_notify_children();
+        self.note_tree_resized_tab(self.active_tab_idx);
         self.invalidate_all_panes();
         self.compositor.damage.mark_all(self.screen_rows as usize);
         self.tab_bar.mark_dirty();
@@ -1594,6 +1701,7 @@ impl Session {
                                     .bsp_arena
                                     .set_split_ratio(drag.split_node_id, new_ratio);
                                 active_tab.apply_layout_and_notify_children();
+                                self.note_tree_resized_tab(self.active_tab_idx);
                                 self.invalidate_all_panes();
                                 self.needs_render = true;
                             }
@@ -1611,6 +1719,7 @@ impl Session {
                                     .bsp_arena
                                     .set_split_ratio(drag.split_node_id, new_ratio);
                                 active_tab.apply_layout_and_notify_children();
+                                self.note_tree_resized_tab(self.active_tab_idx);
                                 self.invalidate_all_panes();
                                 self.needs_render = true;
                             }
@@ -2227,15 +2336,17 @@ impl Session {
         Ok(())
     }
 
-    /// Dispatch line-delimited control plane commands from the Unix domain socket API
+    /// Dispatch one line of the control plane. docs/65 Rule 3 at the socket
+    /// boundary: [`ControlCommand::parse`] tokenizes once; the handlers below
+    /// only ever see typed fields, so no branch re-inspects raw input.
     pub fn dispatch_control_command(&mut self, cmd_line: &str) -> String {
-        let parts: Vec<&str> = cmd_line.trim().split_whitespace().collect();
-        if parts.is_empty() {
-            return r#"{"status":"error","message":"empty command"}"#.to_string();
-        }
+        let cmd = match ControlCommand::parse(cmd_line) {
+            Ok(cmd) => cmd,
+            Err(err) => return err.to_json(),
+        };
 
-        match parts[0] {
-            "list-tabs" => {
+        match cmd {
+            ControlCommand::ListTabs => {
                 let attention = attention::tab_attention(&self.tabs, self.active_tab_idx);
                 let mut list = Vec::new();
                 for (idx, tab) in self.tabs.iter().enumerate() {
@@ -2255,62 +2366,44 @@ impl Session {
                 }
                 format!(r#"{{"status":"ok","tabs":[{}]}}"#, list.join(","))
             }
-            "new-tab" => {
-                let title = if parts.len() > 1 {
-                    Some(parts[1])
-                } else {
-                    None
-                };
-                match self.create_new_tab(title) {
-                    Ok(new_id) => format!(r#"{{"status":"ok","tab_id":{}}}"#, new_id),
-                    Err(e) => format!(r#"{{"status":"error","message":"{}"}}"#, e),
-                }
-            }
-            "rename-tab" => {
-                if parts.len() < 2 {
-                    return r#"{"status":"error","message":"missing new title"}"#.to_string();
-                }
-                let new_title = parts[1..].join(" ");
-                self.tabs[self.active_tab_idx].title = new_title.clone();
+            ControlCommand::NewTab { title } => match self.create_new_tab(title.as_deref()) {
+                Ok(new_id) => format!(r#"{{"status":"ok","tab_id":{}}}"#, new_id),
+                Err(e) => format!(r#"{{"status":"error","message":"{}"}}"#, e),
+            },
+            ControlCommand::RenameTab { title } => {
+                self.tabs[self.active_tab_idx].title = title.clone();
                 self.tab_bar.mark_dirty();
                 self.needs_render = true;
                 self.update_host_window_title();
-                format!(r#"{{"status":"ok","title":"{}"}}"#, new_title)
+                format!(r#"{{"status":"ok","title":"{}"}}"#, title)
             }
-            "select-tab" => {
-                if parts.len() < 2 {
-                    return r#"{"status":"error","message":"missing tab_id"}"#.to_string();
-                }
-                if let Ok(target_id) = parts[1].parse::<u32>() {
-                    if let Some(pos) = self.tabs.iter().position(|t| t.id == target_id) {
-                        self.switch_to_tab(pos);
-                        return r#"{"status":"ok"}"#.to_string();
-                    }
+            ControlCommand::SelectTab { tab_id } => {
+                if let Some(target_id) = tab_id
+                    && let Some(pos) = self.tabs.iter().position(|t| t.id == target_id)
+                {
+                    self.switch_to_tab(pos);
+                    return r#"{"status":"ok"}"#.to_string();
                 }
                 r#"{"status":"error","message":"tab not found"}"#.to_string()
             }
-            "close-tab" => {
+            ControlCommand::CloseTab { tab_id } => {
                 if self.tabs.len() <= 1 {
                     return r#"{"status":"error","message":"cannot close last tab"}"#.to_string();
                 }
-                let target_id = if parts.len() > 1 {
-                    parts[1].parse::<u32>().ok()
-                } else {
-                    Some(self.tabs[self.active_tab_idx].id)
-                };
-                if let Some(tid) = target_id {
-                    if let Some(pos) = self.tabs.iter().position(|t| t.id == tid) {
-                        self.close_tab(pos);
-                        return r#"{"status":"ok"}"#.to_string();
-                    }
+                let target_id = tab_id.or_else(|| self.tabs.get(self.active_tab_idx).map(|t| t.id));
+                if let Some(tid) = target_id
+                    && let Some(pos) = self.tabs.iter().position(|t| t.id == tid)
+                {
+                    self.close_tab(pos);
+                    return r#"{"status":"ok"}"#.to_string();
                 }
                 r#"{"status":"error","message":"tab not found"}"#.to_string()
             }
-            "choose-tree" | "select" => {
+            ControlCommand::ChooseTree => {
                 self.open_choose_tree();
                 r#"{"status":"ok","message":"choose-tree opened"}"#.to_string()
             }
-            "list-tree" | "tree" => {
+            ControlCommand::ListTree => {
                 let mut tabs_json = Vec::new();
                 for (tab_idx, tab) in self.tabs.iter().enumerate() {
                     let mut panes_json = Vec::new();
@@ -2354,14 +2447,13 @@ impl Session {
                     tabs_json.join(",")
                 )
             }
-            "session" | "get-session" => {
+            ControlCommand::Session => {
                 format!(
                     r#"{{"status":"ok","pid":{},"terminal_pid":{},"tty":"{}","session":{{"pid":{},"terminal_pid":{},"tty":"{}"}}}}"#,
                     self.pid, self.terminal_pid, self.tty, self.pid, self.terminal_pid, self.tty
                 )
             }
-            "list-panes" => {
-                let all = parts.iter().any(|&p| p == "-a" || p == "--all");
+            ControlCommand::ListPanes { all } => {
                 let mut list = Vec::new();
                 if all {
                     for (tab_idx, tab) in self.tabs.iter().enumerate() {
@@ -2413,12 +2505,7 @@ impl Session {
                     list.join(",")
                 )
             }
-            "split-pane" => {
-                let axis = if parts.get(1) == Some(&"-v") {
-                    SplitAxis::Horizontal
-                } else {
-                    SplitAxis::Vertical
-                };
+            ControlCommand::SplitPane { axis } => {
                 let active_tab = &self.tabs[self.active_tab_idx];
                 let new_pane_id = self.next_pane_id;
                 let tab_id = active_tab.id;
@@ -2448,11 +2535,8 @@ impl Session {
                     Err(e) => format!(r#"{{"status":"error","message":"{}"}}"#, e),
                 }
             }
-            "focus" | "focus-pane" => {
-                if parts.len() < 2 {
-                    return r#"{"status":"error","message":"missing target (pane id, tab id, or process/title)"}"#.to_string();
-                }
-                let query = parts[1];
+            ControlCommand::Focus { query } => {
+                let query = query.as_str();
 
                 // 1. Try parsing as numeric ID
                 if let Ok(num) = query.parse::<u32>() {
@@ -2525,44 +2609,33 @@ impl Session {
                     query
                 )
             }
-            "close-pane" => {
-                let target_id = if parts.len() > 1 {
-                    parts[1].parse::<u32>().ok()
-                } else {
-                    let active_tab = &self.tabs[self.active_tab_idx];
-                    Some(active_tab.active_pane_id)
-                };
-                if let Some(pid) = target_id {
-                    self.close_pane_and_check_exit(pid);
-                    format!(r#"{{"status":"ok","closed_pane":{}}}"#, pid)
-                } else {
-                    r#"{"status":"error","message":"invalid pane_id"}"#.to_string()
-                }
+            ControlCommand::ClosePane { pane_id } => {
+                let pid = pane_id.unwrap_or_else(|| {
+                    self.tabs
+                        .get(self.active_tab_idx)
+                        .map(|t| t.active_pane_id)
+                        .unwrap_or(0)
+                });
+                self.close_pane_and_check_exit(pid);
+                format!(r#"{{"status":"ok","closed_pane":{}}}"#, pid)
             }
-            "hide-pane" | "stash-pane" => match self.stash_active_pane() {
+            ControlCommand::StashPane => match self.stash_active_pane() {
                 Ok(pid) => format!(r#"{{"status":"ok","stashed_pane":{}}}"#, pid),
                 Err(e) => format!(r#"{{"status":"error","message":"{}"}}"#, e),
             },
-            "unhide-pane" | "restore-pane" => {
-                let target_id = parts.get(1).and_then(|s| s.parse::<u32>().ok());
-                if let Some(pid) = target_id {
-                    match self.restore_stashed_pane(pid) {
-                        Ok(p) => format!(r#"{{"status":"ok","restored_pane":{}}}"#, p),
-                        Err(e) => format!(r#"{{"status":"error","message":"{}"}}"#, e),
-                    }
-                } else {
-                    r#"{"status":"error","message":"missing or invalid pane_id"}"#.to_string()
-                }
-            }
-            "flip-split" | "toggle-split" => match self.toggle_active_split_axis() {
+            ControlCommand::RestorePane { pane_id } => match self.restore_stashed_pane(pane_id) {
+                Ok(p) => format!(r#"{{"status":"ok","restored_pane":{}}}"#, p),
+                Err(e) => format!(r#"{{"status":"error","message":"{}"}}"#, e),
+            },
+            ControlCommand::FlipSplit => match self.toggle_active_split_axis() {
                 Ok(new_axis) => format!(r#"{{"status":"ok","new_axis":"{:?}"}}"#, new_axis),
                 Err(e) => format!(r#"{{"status":"error","message":"{}"}}"#, e),
             },
-            "swap-pane" => match self.swap_active_pane() {
+            ControlCommand::SwapPane => match self.swap_active_pane() {
                 Ok(_) => r#"{"status":"ok","message":"swapped sibling panes"}"#.to_string(),
                 Err(e) => format!(r#"{{"status":"error","message":"{}"}}"#, e),
             },
-            "list-stashed" => {
+            ControlCommand::ListStashed => {
                 let mut list = Vec::new();
                 for (&pid, stashed) in &self.stashed_panes {
                     let proc_name = get_pane_process_name(&stashed.pane.pty_master)
@@ -2577,9 +2650,8 @@ impl Session {
                 }
                 format!(r#"{{"status":"ok","stashed_panes":[{}]}}"#, list.join(","))
             }
-            "set-theme" => {
-                let theme_name = parts.get(1).unwrap_or(&"");
-                if let Some(t) = Theme::from_name(theme_name) {
+            ControlCommand::SetTheme { name } => {
+                if let Some(t) = Theme::from_name(&name) {
                     let is_light = t.name == "light";
                     self.theme = t;
                     let notif = if is_light {
@@ -2608,11 +2680,7 @@ impl Session {
                     r#"{"status":"error","message":"unknown theme name"}"#.to_string()
                 }
             }
-            "send-keys" => {
-                if parts.len() < 2 {
-                    return r#"{"status":"error","message":"missing keys"}"#.to_string();
-                }
-                let keys = parts[1..].join(" ");
+            ControlCommand::SendKeys { keys } => {
                 let active_tab = &self.tabs[self.active_tab_idx];
                 if let Some(pane) = active_tab.panes.get(&active_tab.active_pane_id) {
                     let _ = rustix::io::write(&pane.pty_master, keys.as_bytes());
@@ -2621,10 +2689,6 @@ impl Session {
                 }
                 r#"{"status":"error","message":"active pane not found"}"#.to_string()
             }
-            _ => format!(
-                r#"{{"status":"error","message":"unknown command: {}"}}"#,
-                parts[0]
-            ),
         }
     }
 }
@@ -5084,6 +5148,137 @@ mod attention_tests {
             f.contains("\x1bP0;1q\"1;1;16;16"),
             "inactive visible split pane must still forward sixel, got {:?}",
             f
+        );
+    }
+
+    /// Feed a sixel image to `pane_id` and render so the compositor's
+    /// host-pixel mirror goes live (overlay armed, `sixel_active` set).
+    fn arm_sixel(session: &mut Session, pane_id: u32, stdout_r: &OwnedFd) {
+        feed(
+            pane_id,
+            session,
+            b"\x1b[4;11H\x1bP0;1;q\"1;1;40;32#0~\x1b\\",
+        );
+        let _ = render_and_drain(session, stdout_r);
+        assert!(
+            session.tabs[0].panes[&pane_id]
+                .grid
+                .host()
+                .sixel_overlay()
+                .is_some(),
+            "test precondition: overlay must be armed"
+        );
+        assert!(
+            session.compositor.sixel_active(),
+            "test precondition: host pixel mirror must be live"
+        );
+    }
+
+    #[test]
+    fn tree_event_detach_and_resize_latch_host_invalidation() {
+        let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
+        let (stdout_r, stdout_w) =
+            rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+        let mut session = Session::new(event_loop.handle(), stdout_w, 80, 24, String::new());
+        let (r1, _w1) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+        let p1 = session
+            .add_pane(411, r1, Viewport::new(0, 1, 80, 23))
+            .unwrap();
+        arm_sixel(&mut session, p1, &stdout_r);
+
+        // A focus change is pixel-irrelevant: it must NOT invalidate.
+        session.note_tree_event(TreeEvent::Focused {
+            pane_id: p1,
+            active: true,
+        });
+        assert!(
+            session.compositor.sixel_active(),
+            "focus must not invalidate live pixels"
+        );
+
+        // Detach consumes the latch BEFORE the pane is dropped, so the host
+        // learns the pixels are stale and the pane-local overlay is gone.
+        session.note_tree_event(TreeEvent::Detached { pane_id: p1 });
+        assert!(
+            !session.compositor.sixel_active(),
+            "detach must invalidate host pixels"
+        );
+        assert!(
+            session.tabs[0].panes[&p1]
+                .grid
+                .host()
+                .sixel_overlay()
+                .is_none(),
+            "detach must drop the stale pane-local overlay"
+        );
+
+        // Resize is the same edge: rects no longer map to host cells.
+        arm_sixel(&mut session, p1, &stdout_r);
+        session.note_tree_event(TreeEvent::Resized { pane_id: p1 });
+        assert!(!session.compositor.sixel_active());
+        assert!(
+            session.tabs[0].panes[&p1]
+                .grid
+                .host()
+                .sixel_overlay()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn closing_a_pane_drops_the_survivors_stale_sixel_overlay() {
+        let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
+        let (stdout_r, stdout_w) =
+            rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+        let mut session = Session::new(event_loop.handle(), stdout_w, 80, 24, String::new());
+        let (r1, _w1) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+        let p1 = session
+            .add_pane(412, r1, Viewport::new(0, 1, 80, 23))
+            .unwrap();
+        let (r2, _w2) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+        let p2 = session
+            .split_active_pane(413, SplitAxis::Horizontal, r2)
+            .unwrap();
+        arm_sixel(&mut session, p1, &stdout_r);
+
+        // Closing p2 collapses the split and resizes p1; p1's pane-local
+        // overlay no longer maps to host cells and must be dropped.
+        session.close_pane(p2);
+        assert!(
+            session.tabs[0].panes[&p1]
+                .grid
+                .host()
+                .sixel_overlay()
+                .is_none(),
+            "surviving pane's overlay must be dropped when the tree resizes it"
+        );
+    }
+
+    #[test]
+    fn stashing_a_pane_drops_the_survivors_stale_sixel_overlay() {
+        let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
+        let (stdout_r, stdout_w) =
+            rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+        let mut session = Session::new(event_loop.handle(), stdout_w, 80, 24, String::new());
+        let (r1, _w1) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+        let p1 = session
+            .add_pane(414, r1, Viewport::new(0, 1, 80, 23))
+            .unwrap();
+        let (r2, _w2) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+        let p2 = session
+            .split_active_pane(415, SplitAxis::Horizontal, r2)
+            .unwrap();
+        arm_sixel(&mut session, p1, &stdout_r);
+
+        // p2 is active after the split; stashing it expands p1.
+        assert_eq!(session.stash_active_pane().unwrap(), p2);
+        assert!(
+            session.tabs[0].panes[&p1]
+                .grid
+                .host()
+                .sixel_overlay()
+                .is_none(),
+            "surviving pane's overlay must be dropped when a stash resizes it"
         );
     }
 }
