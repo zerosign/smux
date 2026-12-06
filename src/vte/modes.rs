@@ -1,5 +1,4 @@
-use crate::cell::TerminalCell;
-use crate::compositor::Viewport;
+use crate::term::cell::TerminalCell;
 
 use super::ReplySink;
 use super::host::HostBridge;
@@ -200,6 +199,16 @@ impl TerminalModes {
         self.has(mode_bits::GRAPHEME_CLUSTERING)
     }
 
+    #[inline]
+    pub(super) fn set_insert_mode(&mut self, enable: bool) {
+        self.set_bit(mode_bits::INSERT_MODE, enable);
+    }
+
+    #[inline]
+    pub(super) fn set_cursor_key_mode(&mut self, enable: bool) {
+        self.set_bit(mode_bits::CURSOR_KEY_MODE, enable);
+    }
+
     #[cfg(test)]
     pub(crate) fn set_focus_reporting(&mut self, enable: bool) {
         self.set_bit(mode_bits::FOCUS_REPORTING, enable);
@@ -281,24 +290,24 @@ impl TerminalModes {
 
 /// Short-lived borrowing handler for DEC private modes (`DECSET`/`DECRST`/`DECRQM`/`XTSAVE`)
 /// and alternate screen transitions (`Mode 47/1047/1049`).
-pub(super) struct ModeHandler<'a, R: ReplySink> {
+pub(super) struct ModeHandler<'a, R: ReplySink, V: super::VteViewport> {
     pub(super) modes: &'a mut TerminalModes,
     pub(super) screen: &'a mut ScreenBuffer,
     pub(super) cursor: &'a mut CursorState,
     pub(super) alt: &'a mut ScreenMode,
-    pub(super) viewport: &'a mut Viewport,
+    pub(super) viewport: &'a mut V,
     pub(super) host: &'a mut HostBridge,
     pub(super) reply: R,
 }
 
-impl<R: ReplySink> ModeHandler<'_, R> {
+impl<R: ReplySink, V: super::VteViewport> ModeHandler<'_, R, V> {
     fn clear_active_screen(&mut self) {
         self.screen.cells.fill(TerminalCell::default());
         self.cursor.pos.col = 0;
         self.cursor.pos.row = 0;
         self.screen.reset_row_map();
         self.screen.clear_all_wide();
-        self.viewport.damage.mark_all(self.screen.height);
+        self.viewport.mark_all(self.screen.height);
         self.host.clear_sixel_if_emitted();
     }
 
@@ -339,7 +348,7 @@ impl<R: ReplySink> ModeHandler<'_, R> {
         self.viewport.sync_cursor(self.cursor.pos);
         self.screen.reset_row_map();
         self.screen.clear_all_wide();
-        self.viewport.damage.mark_all(self.screen.height);
+        self.viewport.mark_all(self.screen.height);
         self.host.clear_sixel_if_emitted();
     }
 

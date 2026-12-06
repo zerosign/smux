@@ -1,17 +1,78 @@
 use std::collections::HashMap;
 
-use crate::bsp::GridPos;
-use crate::geom::{cells, count};
-use crate::cell::{FLAG_GRAPHEME, FLAG_HYPERLINK, FLAG_UL_COLOR, TerminalCell};
+use crate::layout::bsp::GridPos;
+use crate::term::cell::{CellContent, FLAG_HYPERLINK, FLAG_UL_COLOR, TerminalCell};
+use crate::layout::geom::{cells, count};
+
+const ZERO_WIDTH_JOINER: char = '\u{200D}';
+
+/// Clustering anchor state for `Mode 2027` (`row` is a physical `row_map`
+/// row so anchors survive scroll rotation). Eliminates the invalid
+/// `(last_cell_pos: None, pending_zwj: true)` state.
+#[derive(Default, Clone, Copy)]
+enum ClusterAnchor {
+    #[default]
+    Idle,
+    Ready(GridPos),
+    /// Anchor ended with [`ZERO_WIDTH_JOINER`]; the next printable char joins this cluster.
+    Pending(GridPos),
+}
+
+impl ClusterAnchor {
+    #[inline]
+    const fn pos(self) -> Option<GridPos> {
+        match self {
+            Self::Idle => None,
+            Self::Ready(pos) | Self::Pending(pos) => Some(pos),
+        }
+    }
+}
 
 /// Lazy state for `Mode 2027` grapheme clustering (only allocated when Mode 2027 is active).
 #[derive(Default)]
 struct GraphemeState {
     pool: Vec<String>,
-    /// Anchor of the last written cluster cell. `row` is a PHYSICAL row
-    /// (`row_map`-resolved), because anchors must survive scroll rotation.
-    last_cell_pos: Option<GridPos>,
-    pending_zwj: bool,
+    anchor: ClusterAnchor,
+}
+
+impl GraphemeState {
+    fn append_to_cell(&mut self, cell: &mut TerminalCell, anchor: GridPos, c: char) {
+        match cell.content() {
+            CellContent::GraphemePoolId(id) => {
+                if let Some(s) = self.pool.get_mut(id) {
+                    s.push(c);
+                }
+            }
+            CellContent::Char(base_ch) => {
+                let mut cluster = String::with_capacity(8);
+                cluster.push(base_ch);
+                cluster.push(c);
+                let pool_id = count(self.pool.len());
+                self.pool.push(cluster);
+                cell.set_grapheme_pool_id(pool_id);
+            }
+            CellContent::Empty => {}
+        }
+        self.anchor = if c == ZERO_WIDTH_JOINER {
+            ClusterAnchor::Pending(anchor)
+        } else {
+            ClusterAnchor::Ready(anchor)
+        };
+    }
+}
+
+#[inline]
+fn visible_screen_pos(
+    row_map: &[usize],
+    rect: crate::layout::bsp::Rect,
+    phys_r: usize,
+    col: usize,
+) -> Option<(usize, usize)> {
+    if col >= rect.width as usize {
+        return None;
+    }
+    let vis_r = row_map.iter().position(|&pr| pr == phys_r)?;
+    (vis_r < rect.height as usize).then_some((rect.y as usize + vis_r, rect.x as usize + col))
 }
 
 /// Sparse sidecar storage for `SGR 58`, `OSC 8` hyperlinks, and `Mode 2027` grapheme clusters.
@@ -63,41 +124,50 @@ impl CellExtras {
     }
 
     pub(super) fn set_hyperlink(&mut self, uri: &str) {
-        if uri.is_empty() {
-            self.active_hyperlink = None;
-        } else if let Some(idx) = self.hyperlinks.iter().position(|u| u == uri) {
-            self.active_hyperlink = Some(cells(idx));
-        } else if self.hyperlinks.len() < u16::MAX as usize {
-            let idx = cells(self.hyperlinks.len());
-            self.hyperlinks.push(uri.to_string());
-            self.active_hyperlink = Some(idx);
+        self.active_hyperlink = (!uri.is_empty())
+            .then(|| self.intern_hyperlink(uri))
+            .flatten();
+    }
+
+    fn intern_hyperlink(&mut self, uri: &str) -> Option<u16> {
+        if let Some(idx) = self.hyperlinks.iter().position(|u| u == uri) {
+            return Some(cells(idx));
         }
+        if self.hyperlinks.len() >= u16::MAX as usize {
+            return None;
+        }
+        let idx = cells(self.hyperlinks.len());
+        self.hyperlinks.push(uri.to_string());
+        Some(idx)
     }
 
     #[inline]
     pub(super) fn note_grapheme_anchor(&mut self, phys_r: usize, col: usize) {
         let g = self.graphemes.get_or_insert_with(Default::default);
-        g.last_cell_pos = Some(GridPos::new(col, phys_r));
-        g.pending_zwj = false;
+        g.anchor = ClusterAnchor::Ready(GridPos::new(col, phys_r));
     }
 
     /// Physical-row anchor of the clusterable cell, if any (owned state lookup;
     /// adjacency interpretation against the live cursor is `PaneGrid`'s job).
     #[inline]
     pub(super) fn anchor_pos(&self) -> Option<GridPos> {
-        self.graphemes.as_ref().and_then(|g| g.last_cell_pos)
+        self.graphemes.as_ref().and_then(|g| g.anchor.pos())
     }
 
     #[inline]
     pub(super) fn clear_pending_zwj(&mut self) {
-        if let Some(ref mut g) = self.graphemes {
-            g.pending_zwj = false;
+        if let Some(ref mut g) = self.graphemes
+            && let ClusterAnchor::Pending(pos) = g.anchor
+        {
+            g.anchor = ClusterAnchor::Ready(pos);
         }
     }
 
     #[inline]
     pub(super) fn has_pending_zwj(&self) -> bool {
-        self.graphemes.as_ref().is_some_and(|g| g.pending_zwj)
+        self.graphemes
+            .as_ref()
+            .is_some_and(|g| matches!(g.anchor, ClusterAnchor::Pending(_)))
     }
 
     pub(super) fn try_append_grapheme(
@@ -106,65 +176,36 @@ impl CellExtras {
         width: usize,
         c: char,
     ) -> bool {
-        let Some(anchor) = self.graphemes.as_ref().and_then(|g| g.last_cell_pos) else {
+        let Some(ref mut g) = self.graphemes else {
             return false;
         };
-        let idx = anchor.row * width + anchor.col;
-        let Some(existing) = cells.get_mut(idx) else {
+        let Some(anchor) = g.anchor.pos() else {
             return false;
         };
-        let g = self.graphemes.get_or_insert_with(Default::default);
-        if (existing.flags & FLAG_GRAPHEME) != 0 {
-            if let Some(s) = g.pool.get_mut(existing.codepoint as usize) {
-                s.push(c);
-            }
-        } else if let Some(base_ch) = char::from_u32(existing.codepoint) {
-            let mut cluster = String::with_capacity(8);
-            cluster.push(base_ch);
-            cluster.push(c);
-            let pool_id = count(g.pool.len());
-            g.pool.push(cluster);
-            existing.codepoint = pool_id;
-            existing.flags |= FLAG_GRAPHEME;
-        }
-        g.pending_zwj = c == '\u{200D}';
+        let Some(existing) = cells.get_mut(anchor.row * width + anchor.col) else {
+            return false;
+        };
+        g.append_to_cell(existing, anchor, c);
         true
     }
 
     pub(super) fn collect_visible<'a>(
         &'a self,
         row_map: &[usize],
-        rect: crate::bsp::Rect,
+        rect: crate::layout::bsp::Rect,
         screen_ul: &mut HashMap<(usize, usize), u32>,
         screen_links: &mut HashMap<(usize, usize), &'a str>,
     ) {
-        let inner_x = rect.x as usize;
-        let inner_y = rect.y as usize;
-        let inner_w = rect.width as usize;
-        let inner_h = rect.height as usize;
         for (&(phys_r, c), &ul) in &self.ul_colors {
-            if c >= inner_w {
-                continue;
-            }
-            let Some(vis_r) = row_map.iter().position(|&pr| pr == phys_r) else {
-                continue;
-            };
-            if vis_r < inner_h {
-                screen_ul.insert((inner_y + vis_r, inner_x + c), ul);
+            if let Some(pos) = visible_screen_pos(row_map, rect, phys_r, c) {
+                screen_ul.insert(pos, ul);
             }
         }
         for (&(phys_r, c), &link_id) in &self.hyperlink_cells {
-            if c >= inner_w {
-                continue;
-            }
-            let Some(vis_r) = row_map.iter().position(|&pr| pr == phys_r) else {
-                continue;
-            };
-            if vis_r >= inner_h {
-                continue;
-            }
-            if let Some(url) = self.hyperlinks.get(link_id as usize) {
-                screen_links.insert((inner_y + vis_r, inner_x + c), url.as_str());
+            if let Some(pos) = visible_screen_pos(row_map, rect, phys_r, c)
+                && let Some(url) = self.hyperlinks.get(link_id as usize)
+            {
+                screen_links.insert(pos, url.as_str());
             }
         }
     }

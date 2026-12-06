@@ -1,4 +1,4 @@
-use crate::geom::{count};
+use crate::layout::geom::count;
 // Keybinding engine: an arena-backed **byte-sequence trie** compiled once at
 // startup from built-in defaults layered with `$XDG_CONFIG_HOME/smux/keybinds.toml`.
 //
@@ -106,7 +106,9 @@ impl KeyEngine {
             }
             let mut cur: usize = 0;
             for &b in &seq {
-                let next = if let Some(&n) = draft[cur].kids.get(&b) { n } else {
+                let next = if let Some(&n) = draft[cur].kids.get(&b) {
+                    n
+                } else {
                     let n = count(draft.len());
                     draft.push(DraftNode::default());
                     draft[cur].kids.insert(b, n);
@@ -352,7 +354,10 @@ fn encode_single_char_token(
         };
     } else if shift {
         if !b.is_ascii_alphabetic() {
-            return Err("Shift+char is layout-dependent; write the shifted glyph (e.g. \"+\") directly".to_string());
+            return Err(
+                "Shift+char is layout-dependent; write the shifted glyph (e.g. \"+\") directly"
+                    .to_string(),
+            );
         }
         b = b.to_ascii_uppercase();
     }
@@ -466,7 +471,10 @@ pub fn parse_action_name(name: &str) -> Option<Action> {
         "stash-pane" => Action::StashPane,
         "toggle-split" => Action::ToggleSplit,
         "swap-pane" => Action::SwapPane,
-        n if n.strip_prefix("select-tab-").is_some_and(|d| d.len() == 1 && d.as_bytes()[0].is_ascii_digit()) => {
+        n if n
+            .strip_prefix("select-tab-")
+            .is_some_and(|d| d.len() == 1 && d.as_bytes()[0].is_ascii_digit()) =>
+        {
             Action::SelectTab(n.as_bytes()[n.len() - 1] - b'0')
         }
         _ => return None,
@@ -599,7 +607,9 @@ impl KeyEngine {
         let dir = std::env::var_os("XDG_CONFIG_HOME")
             .filter(|d| !d.is_empty())
             .map(std::path::PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")))?;
+            .or_else(|| {
+                std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config"))
+            })?;
         Some(dir.join("smux").join("keybinds.toml"))
     }
 
@@ -644,7 +654,9 @@ impl KeyEngine {
 
         for (spec, action_name) in &file.keys {
             let Some(action) = parse_action_name(action_name) else {
-                warnings.push(format!("keys: unknown action \"{action_name}\" for \"{spec}\""));
+                warnings.push(format!(
+                    "keys: unknown action \"{action_name}\" for \"{spec}\""
+                ));
                 continue;
             };
             match expand_key_seq(spec) {
@@ -818,7 +830,10 @@ mod tests {
     #[test]
     fn test_esc_root_binding_replays_on_mismatch() {
         // User binds Alt+Up ("A-Up") at root -> 0x1b becomes a root byte.
-        let binds = vec![(vec![0x1b, b'[', b'1', b';', b'3', b'A'], Action::FocusPaneUp)];
+        let binds = vec![(
+            vec![0x1b, b'[', b'1', b';', b'3', b'A'],
+            Action::FocusPaneUp,
+        )];
         let mut e = KeyEngine::build(binds, 5);
         // A plain Up ("\x1b[A") must NOT corrupt: partial "\x1b[" flushes, 'A' follows.
         assert_eq!(
@@ -887,8 +902,14 @@ mod tests {
 
     #[test]
     fn test_action_names() {
-        assert_eq!(parse_action_name("resize-left"), Some(Action::ResizePaneLeft));
-        assert_eq!(parse_action_name("Select-Tab-3"), Some(Action::SelectTab(3)));
+        assert_eq!(
+            parse_action_name("resize-left"),
+            Some(Action::ResizePaneLeft)
+        );
+        assert_eq!(
+            parse_action_name("Select-Tab-3"),
+            Some(Action::SelectTab(3))
+        );
         assert_eq!(parse_action_name("send-prefix"), None);
         assert_eq!(parse_action_name("choose-tree"), Some(Action::ChooseTree));
     }

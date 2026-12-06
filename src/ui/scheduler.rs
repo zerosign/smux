@@ -2,7 +2,7 @@ use std::time::{Duration, Instant};
 
 /// Decision returned to the event loop flusher.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RenderDecision {
+pub enum FlushMode {
     /// Render immediately (< 200 µs fast path for interactive typing).
     Immediate,
     /// Bulk streaming: drain coalesced PTY packets and render (8 ms / 125 Hz).
@@ -20,28 +20,28 @@ pub enum RenderDecision {
 /// - Time decay bleeds energy continuously ($E \leftarrow E - \Delta t / 250$).
 /// - Energy > 300 triggers immediate fast-path render (capped at 250 FPS ceiling).
 #[derive(Debug, Clone)]
-pub struct RenderGovernor {
+pub struct FrameScheduler {
     /// Current kinetic energy reservoir (0 = full flood mode, 1000 = peak interactive).
-    pub energy: u32,
+    energy: u32,
     /// Timestamp when a frame was last flushed to stdout.
-    pub last_render_time: Instant,
+    last_render_time: Instant,
     /// Timestamp of last kinetic update (decay tracking).
-    pub last_update_time: Instant,
+    last_update_time: Instant,
 
     // Tunable Motion Parameters:
-    pub fast_path_min_interval: Duration,
-    pub batch_debounce_interval: Duration,
-    pub energy_fast_path_threshold: u32,
-    pub human_typing_threshold_bytes: usize,
+    fast_path_min_interval: Duration,
+    batch_debounce_interval: Duration,
+    energy_fast_path_threshold: u32,
+    human_typing_threshold_bytes: usize,
 }
 
-impl Default for RenderGovernor {
+impl Default for FrameScheduler {
     fn default() -> Self {
         Self::new(Instant::now())
     }
 }
 
-impl RenderGovernor {
+impl FrameScheduler {
     #[must_use]
     pub fn new(now: Instant) -> Self {
         Self {
@@ -74,14 +74,14 @@ impl RenderGovernor {
         // - Single character echo (40 bytes): drains 10 energy (E = 990 -> Instant).
         // - Neovim LSP popup (1,600 bytes): drains 400 energy (E = 600 -> Instant).
         // - Build log burst (4,096 bytes): drains 1024 energy (E = 0 -> Flood batch).
-        let drag = crate::geom::count(n_bytes / 4);
+        let drag = crate::layout::geom::count(n_bytes / 4);
         self.energy = self.energy.saturating_sub(drag);
     }
 
     /// Evaluator: Evaluates the kinetic motion state and returns the render decision.
-    pub fn evaluate(&mut self, now: Instant, is_syncing: bool) -> RenderDecision {
+    pub fn evaluate(&mut self, now: Instant, is_syncing: bool) -> FlushMode {
         if is_syncing {
-            return RenderDecision::Wait;
+            return FlushMode::Wait;
         }
 
         // Apply continuous time decay: 1 unit of energy bleeds off every 250 µs
@@ -99,15 +99,15 @@ impl RenderGovernor {
             // High energy: Interactive fast-path!
             // Guard: Must satisfy fast_path_min_interval (4 ms) to enforce 250 FPS ceiling.
             if elapsed_render >= self.fast_path_min_interval {
-                RenderDecision::Immediate
+                FlushMode::Immediate
             } else {
-                RenderDecision::Wait
+                FlushMode::Wait
             }
         } else if elapsed_render >= self.batch_debounce_interval {
             // Low energy: Bulk stream debounced at 8 ms / 125 Hz
-            RenderDecision::BatchDebounced
+            FlushMode::BatchDebounced
         } else {
-            RenderDecision::Wait
+            FlushMode::Wait
         }
     }
 
@@ -127,7 +127,7 @@ mod tests {
     #[test]
     fn test_single_keystroke_immediate_render() {
         let t0 = Instant::now();
-        let mut gov = RenderGovernor::new(t0);
+        let mut gov = FrameScheduler::new(t0);
 
         // Advance 5ms so fast_path_min_interval (4ms) is satisfied
         let t1 = t0 + Duration::from_millis(5);
@@ -141,7 +141,7 @@ mod tests {
         assert!(gov.energy >= 900);
 
         // 3. Evaluate: Must decide Immediate!
-        assert_eq!(gov.evaluate(t1, false), RenderDecision::Immediate);
+        assert_eq!(gov.evaluate(t1, false), FlushMode::Immediate);
 
         // 4. Complete render
         gov.on_render_complete(t1);
@@ -151,7 +151,7 @@ mod tests {
     #[test]
     fn test_neovim_lsp_popup_renders_immediately() {
         let t0 = Instant::now();
-        let mut gov = RenderGovernor::new(t0);
+        let mut gov = FrameScheduler::new(t0);
         let t1 = t0 + Duration::from_millis(5);
 
         // User types trigger character
@@ -164,13 +164,13 @@ mod tests {
         assert_eq!(gov.energy, 600);
 
         // Evaluates to Immediate! LSP popup appears without delay
-        assert_eq!(gov.evaluate(t1, false), RenderDecision::Immediate);
+        assert_eq!(gov.evaluate(t1, false), FlushMode::Immediate);
     }
 
     #[test]
     fn test_build_flood_drains_energy_to_batch_mode() {
         let t0 = Instant::now();
-        let mut gov = RenderGovernor::new(t0);
+        let mut gov = FrameScheduler::new(t0);
         let t1 = t0 + Duration::from_millis(5);
 
         // User pressed Enter on 'cargo build'
@@ -183,17 +183,17 @@ mod tests {
         assert_eq!(gov.energy, 0);
 
         // Immediate evaluation before 8ms should wait
-        assert_eq!(gov.evaluate(t1, false), RenderDecision::Wait);
+        assert_eq!(gov.evaluate(t1, false), FlushMode::Wait);
 
         // At 8ms, batches at 125 Hz
         let t2 = t0 + Duration::from_millis(10);
-        assert_eq!(gov.evaluate(t2, false), RenderDecision::BatchDebounced);
+        assert_eq!(gov.evaluate(t2, false), FlushMode::BatchDebounced);
     }
 
     #[test]
     fn test_raw_paste_burst_collapses_energy() {
         let t0 = Instant::now();
-        let mut gov = RenderGovernor::new(t0);
+        let mut gov = FrameScheduler::new(t0);
         let t1 = t0 + Duration::from_millis(5);
 
         // Raw paste of 200 bytes on stdin
@@ -201,13 +201,13 @@ mod tests {
         assert_eq!(gov.energy, 0);
 
         // Must not fast-path
-        assert_eq!(gov.evaluate(t1, false), RenderDecision::Wait);
+        assert_eq!(gov.evaluate(t1, false), FlushMode::Wait);
     }
 
     #[test]
     fn test_bracketed_paste_collapses_energy() {
         let t0 = Instant::now();
-        let mut gov = RenderGovernor::new(t0);
+        let mut gov = FrameScheduler::new(t0);
         let t1 = t0 + Duration::from_millis(5);
 
         // 1 byte during bracketed paste
@@ -218,7 +218,7 @@ mod tests {
     #[test]
     fn test_background_spinner_without_stdin_stays_in_batch_mode() {
         let t0 = Instant::now();
-        let mut gov = RenderGovernor::new(t0);
+        let mut gov = FrameScheduler::new(t0);
 
         // Spinner outputs 30 bytes on PTY without any stdin input
         gov.on_pty_read(30);
@@ -226,17 +226,17 @@ mod tests {
 
         // At 3ms, must wait
         let t1 = t0 + Duration::from_millis(3);
-        assert_eq!(gov.evaluate(t1, false), RenderDecision::Wait);
+        assert_eq!(gov.evaluate(t1, false), FlushMode::Wait);
 
         // At 8ms, batches
         let t2 = t0 + Duration::from_millis(8);
-        assert_eq!(gov.evaluate(t2, false), RenderDecision::BatchDebounced);
+        assert_eq!(gov.evaluate(t2, false), FlushMode::BatchDebounced);
     }
 
     #[test]
     fn test_key_repeat_capped_by_fast_path_interval() {
         let t0 = Instant::now();
-        let mut gov = RenderGovernor::new(t0);
+        let mut gov = FrameScheduler::new(t0);
 
         // Render at t0
         gov.on_render_complete(t0);
@@ -247,17 +247,17 @@ mod tests {
         gov.on_pty_read(1);
 
         // Must wait to enforce ceiling
-        assert_eq!(gov.evaluate(t1, false), RenderDecision::Wait);
+        assert_eq!(gov.evaluate(t1, false), FlushMode::Wait);
 
         // At 1ms, fast path opens
         let t2 = t0 + Duration::from_millis(1);
-        assert_eq!(gov.evaluate(t2, false), RenderDecision::Immediate);
+        assert_eq!(gov.evaluate(t2, false), FlushMode::Immediate);
     }
 
     #[test]
     fn test_time_decay_bleeds_energy_after_50ms() {
         let t0 = Instant::now();
-        let mut gov = RenderGovernor::new(t0);
+        let mut gov = FrameScheduler::new(t0);
 
         gov.on_stdin(1, false, t0);
         assert_eq!(gov.energy, 1000);
@@ -272,10 +272,10 @@ mod tests {
     #[test]
     fn test_mode_2026_sync_blocks_all_rendering() {
         let t0 = Instant::now();
-        let mut gov = RenderGovernor::new(t0);
+        let mut gov = FrameScheduler::new(t0);
         let t1 = t0 + Duration::from_millis(10);
 
         gov.on_stdin(1, false, t1);
-        assert_eq!(gov.evaluate(t1, true), RenderDecision::Wait);
+        assert_eq!(gov.evaluate(t1, true), FlushMode::Wait);
     }
 }

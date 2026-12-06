@@ -1,4 +1,4 @@
-use crate::pen::color;
+use crate::term::pen::color;
 use std::path::PathBuf;
 
 /// Unified visual theme palette across all smux UI components
@@ -85,19 +85,21 @@ impl Theme {
                 for line in content.lines() {
                     let trimmed = line.trim();
                     if (trimmed.starts_with("oled_menu") || trimmed.starts_with("oled"))
-                        && let Some((_, val)) = trimmed.split_once('=') {
-                            let v = val.trim().trim_matches('"').trim_matches('\'').trim();
-                            if v == "true" || v == "1" || v == "oled" || v == "black" {
-                                return true;
-                            }
+                        && let Some((_, val)) = trimmed.split_once('=')
+                    {
+                        let v = val.trim().trim_matches('"').trim_matches('\'').trim();
+                        if v == "true" || v == "1" || v == "oled" || v == "black" {
+                            return true;
                         }
+                    }
                     if (trimmed.starts_with("menu_bg") || trimmed.starts_with("menu_color"))
-                        && let Some((_, val)) = trimmed.split_once('=') {
-                            let v = val.trim().trim_matches('"').trim_matches('\'').trim();
-                            if v == "oled" || v == "black" || v == "#000000" {
-                                return true;
-                            }
+                        && let Some((_, val)) = trimmed.split_once('=')
+                    {
+                        let v = val.trim().trim_matches('"').trim_matches('\'').trim();
+                        if v == "oled" || v == "black" || v == "#000000" {
+                            return true;
                         }
+                    }
                 }
             }
         }
@@ -114,9 +116,10 @@ impl Theme {
                 let trimmed = line.trim();
                 if trimmed.starts_with("initial-color-theme")
                     && let Some((_, val)) = trimmed.split_once('=')
-                        && val.trim().eq_ignore_ascii_case("light") {
-                            return true;
-                        }
+                    && val.trim().eq_ignore_ascii_case("light")
+                {
+                    return true;
+                }
             }
         }
         false
@@ -134,12 +137,13 @@ impl Theme {
                 for line in content.lines() {
                     let trimmed = line.trim();
                     if trimmed.starts_with("theme")
-                        && let Some((_, val)) = trimmed.split_once('=') {
-                            let name = val.trim().trim_matches('"').trim_matches('\'').trim();
-                            if !name.is_empty() {
-                                return Some(name.to_string());
-                            }
+                        && let Some((_, val)) = trimmed.split_once('=')
+                    {
+                        let name = val.trim().trim_matches('"').trim_matches('\'').trim();
+                        if !name.is_empty() {
+                            return Some(name.to_string());
                         }
+                    }
                 }
             }
         }
@@ -171,7 +175,7 @@ impl Theme {
             attention_badge: color::rgb(0xdb, 0x4b, 0x4b),     // Tokyo Night red (#db4b4b)
             overlay_more_indicator: color::rgb(0xe0, 0xaf, 0x68),
             prompt_search_fg: color::rgb(0xe0, 0xaf, 0x68), // warm yellow
-            prompt_rename_fg: color::rgb(0x9e, 0xce, 0x6a),  // green
+            prompt_rename_fg: color::rgb(0x9e, 0xce, 0x6a), // green
             selection_bg: color::rgb(0x28, 0x34, 0x57),
             selection_fg: color::rgb(255, 255, 255),
         }
@@ -357,7 +361,7 @@ impl Theme {
             attention_badge: color::rgb(0xdb, 0x4b, 0x4b),
             overlay_more_indicator: color::rgb(0xe0, 0xaf, 0x68),
             prompt_search_fg: color::rgb(0xe0, 0xaf, 0x68), // warm yellow
-            prompt_rename_fg: color::rgb(0x9e, 0xce, 0x6a),  // green
+            prompt_rename_fg: color::rgb(0x9e, 0xce, 0x6a), // green
             selection_bg: color::rgb(0x28, 0x34, 0x57),
             selection_fg: color::rgb(255, 255, 255),
         }

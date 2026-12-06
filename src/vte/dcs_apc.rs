@@ -1,6 +1,6 @@
 use std::sync::OnceLock;
 
-use crate::bsp::{CellPx, GridPos, GridSize};
+use crate::layout::bsp::{CellPx, GridPos, GridSize};
 use crate::parser::CsiParams;
 
 use super::ReplySink;
@@ -31,7 +31,7 @@ fn decode_hex_bytes(hex: &[u8]) -> Option<Vec<u8>> {
         let lo = (pair[1] as char).to_digit(16)?;
         // `hi`/`lo` are 4-bit nibbles, so the composed byte cannot overflow;
         // the mask makes that a property of the expression, not the caller.
-        out.push(crate::geom::param32((hi << 4) | lo));
+        out.push(crate::layout::geom::param32((hi << 4) | lo));
     }
     Some(out)
 }
@@ -78,9 +78,12 @@ impl<R: ReplySink> DcsApcHandler<'_, R> {
                 // arm envelopes; delete/erase ops close them. The bytes above
                 // still reach the host verbatim either way.
                 match action {
-                    b'p' | b'f' | b't' => self
-                        .host
-                        .arm_graphics(&payload[1..], self.cursor_pos, self.screen, self.cell_px),
+                    b'p' | b'f' | b't' => self.host.arm_graphics(
+                        &payload[1..],
+                        self.cursor_pos,
+                        self.screen,
+                        self.cell_px,
+                    ),
                     b'd' | b'e' => {
                         self.host.graphics_delete(kv.id.filter(|i| *i != 0));
                     }

@@ -40,9 +40,10 @@ pub fn copy_to_wayland_pipe_fallback(text: &str) {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        && let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(text.as_bytes());
-        }
+        && let Some(mut stdin) = child.stdin.take()
+    {
+        let _ = stdin.write_all(text.as_bytes());
+    }
 }
 
 #[cfg(test)]

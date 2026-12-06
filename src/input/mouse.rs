@@ -1,4 +1,4 @@
-use crate::bsp::Rect;
+use crate::layout::bsp::Rect;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MouseButton {

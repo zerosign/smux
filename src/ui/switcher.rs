@@ -1,20 +1,20 @@
-use crate::bsp::{GridSize, Rect};
-use crate::cell::TerminalCell;
-use crate::compositor::{Compositor, RowCursor, Widget};
-use crate::geom::{CellSize, ColSpan, Insets, cells};
-use crate::theme::Theme;
+use crate::layout::bsp::{GridSize, Rect};
+use crate::term::cell::TerminalCell;
+use crate::ui::compositor::{Compositor, RowCursor, Widget};
+use crate::layout::geom::{CellSize, ColSpan, Insets, cells};
+use crate::ui::theme::Theme;
 use std::os::fd::OwnedFd;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ChooseTreeTarget {
+pub enum PaneSwitcherTarget {
     Tab { tab_idx: usize },
     Pane { tab_idx: usize, pane_id: u32 },
     StashedPane { pane_id: u32 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChooseTreeEntry {
-    pub target: ChooseTreeTarget,
+pub struct PaneSwitcherEntry {
+    pub target: PaneSwitcherTarget,
     pub title: String,
     pub detail: String,
     pub is_active: bool,
@@ -40,35 +40,134 @@ pub const SEP: &str = " ";
 pub const BADGE_ACTIVE: &str = " ● active";
 pub const BADGE_STASHED: &str = " ⚑ stashed";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EntryBadge {
+    Active,
+    Stashed,
+    None,
+}
+
+impl EntryBadge {
+    const fn text(self) -> &'static str {
+        match self {
+            Self::Active => BADGE_ACTIVE,
+            Self::Stashed => BADGE_STASHED,
+            Self::None => "",
+        }
+    }
+
+    const fn fg(self, theme: &Theme) -> u32 {
+        match self {
+            Self::Active => theme.overlay_active_badge,
+            Self::Stashed => theme.overlay_stashed_badge,
+            Self::None => 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct StyledSpan<'a> {
+    text: &'a str,
+    fg: u32,
+    bold: bool,
+}
+
+impl StyledSpan<'_> {
+    #[inline]
+    fn paint(self, cursor: &mut RowCursor<'_>, bg: u32) {
+        cursor.write_str(self.text, self.fg, bg, self.bold);
+    }
+}
+
+struct EntryRowView<'a> {
+    bg: u32,
+    spans: [StyledSpan<'a>; 5],
+}
+
+impl<'a> EntryRowView<'a> {
+    fn from_entry(entry: &'a PaneSwitcherEntry, is_selected: bool, theme: &Theme) -> Self {
+        let white = crate::term::pen::color::rgb(255, 255, 255);
+        let line = entry.line(is_selected);
+        let badge = entry.badge();
+
+        let (bg, prefix_fg, detail_fg) = if is_selected {
+            (
+                theme.overlay_selected_bg,
+                white,
+                theme.overlay_detail_selected,
+            )
+        } else {
+            (
+                theme.overlay_inner_bg,
+                theme.overlay_title,
+                theme.overlay_detail,
+            )
+        };
+
+        let (title_fg, title_bold) = match (is_selected, entry.is_stashed, entry.depth == 0) {
+            (true, _, _) => (white, true),
+            (false, true, _) => (theme.overlay_stashed_badge, true),
+            (false, false, true) => (theme.overlay_border, true),
+            (false, false, false) => (theme.overlay_title, false),
+        };
+
+        Self {
+            bg,
+            spans: [
+                StyledSpan { text: line.prefix, fg: prefix_fg, bold: is_selected },
+                StyledSpan { text: line.title, fg: title_fg, bold: title_bold },
+                StyledSpan { text: line.sep, fg: white, bold: false },
+                StyledSpan { text: line.detail, fg: detail_fg, bold: false },
+                StyledSpan { text: line.badge, fg: badge.fg(theme), bold: true },
+            ],
+        }
+    }
+
+    fn paint(self, cursor: &mut RowCursor<'_>) {
+        for span in self.spans {
+            span.paint(cursor, self.bg);
+        }
+        cursor.fill(self.bg);
+    }
+}
+
 impl EntryLine<'_> {
     /// Width in cells of the painted row (chars == cells under the
     /// narrow-presentation rule `RowCursor` itself assumes).
     #[inline]
     #[must_use]
     pub fn measure(&self) -> usize {
-        crate::cell::text_cells(self.prefix)
-            + crate::cell::text_cells(self.title)
-            + crate::cell::text_cells(self.sep)
-            + crate::cell::text_cells(self.detail)
-            + crate::cell::text_cells(self.badge)
+        crate::term::cell::text_cells(self.prefix)
+            + crate::term::cell::text_cells(self.title)
+            + crate::term::cell::text_cells(self.sep)
+            + crate::term::cell::text_cells(self.detail)
+            + crate::term::cell::text_cells(self.badge)
     }
 }
 
-impl ChooseTreeEntry {
+impl PaneSwitcherEntry {
+    const fn badge(&self) -> EntryBadge {
+        if self.is_active {
+            EntryBadge::Active
+        } else if self.is_stashed {
+            EntryBadge::Stashed
+        } else {
+            EntryBadge::None
+        }
+    }
+
     #[must_use]
     pub fn line(&self, is_selected: bool) -> EntryLine<'_> {
         EntryLine {
-            prefix: if is_selected { PREFIX_SELECTED } else { PREFIX_PLAIN },
+            prefix: if is_selected {
+                PREFIX_SELECTED
+            } else {
+                PREFIX_PLAIN
+            },
             title: &self.title,
             sep: SEP,
             detail: &self.detail,
-            badge: if self.is_active {
-                BADGE_ACTIVE
-            } else if self.is_stashed {
-                BADGE_STASHED
-            } else {
-                ""
-            },
+            badge: self.badge().text(),
         }
     }
 
@@ -81,72 +180,72 @@ impl ChooseTreeEntry {
 }
 
 #[derive(Debug, Clone)]
-pub struct ChooseTreeState {
-    pub selected_idx: usize,
-    pub scroll_offset: usize,
-    pub entries: Vec<ChooseTreeEntry>,
-    pub bounds: Rect,
+pub struct PaneSwitcher {
+    selected_idx: usize,
+    scroll_offset: usize,
+    entries: Vec<PaneSwitcherEntry>,
+    bounds: Rect,
 }
 
 /// Outcome of feeding a stdin chunk to the open choose-tree. The routing
 /// itself lives with the feature (docs/65: one owner per feature); `main.rs`
 /// keeps only the side-effects that belong to the Session.
 #[derive(Debug, PartialEq, Eq)]
-pub enum TreeInput {
+pub enum SwitcherInput {
     /// Selection moved — host must re-render.
     Render,
     /// Apply this target (Enter / numeric quick-select).
-    Select(ChooseTreeTarget),
+    Select(PaneSwitcherTarget),
     /// Close the menu (Esc / q / Q / Ctrl-C, or Enter on an empty list).
     Close,
     /// Uninteresting keystroke: swallowed, menu stays open.
     Swallow,
 }
 
-impl ChooseTreeState {
+impl PaneSwitcher {
     /// Complete input routing for the choose-tree modal.
-    pub fn handle_input(&mut self, bytes: &[u8]) -> TreeInput {
+    pub fn handle_input(&mut self, bytes: &[u8]) -> SwitcherInput {
         match bytes {
             // Navigate Up: Up arrow or k / K
             b"\x1b[A" | b"k" | b"K" => {
                 self.move_up();
-                TreeInput::Render
+                SwitcherInput::Render
             }
             // Navigate Down: Down arrow or j / J
             b"\x1b[B" | b"j" | b"J" => {
                 self.move_down();
-                TreeInput::Render
+                SwitcherInput::Render
             }
             // Jump to top: g or Home
             b"g" | b"\x1b[H" => {
                 self.move_top();
-                TreeInput::Render
+                SwitcherInput::Render
             }
             // Jump to bottom: G or End
             b"G" | b"\x1b[F" => {
                 self.move_bottom();
-                TreeInput::Render
+                SwitcherInput::Render
             }
             // Select: Enter
             b"\r" | b"\n" => match self.current_target() {
-                Some(target) => TreeInput::Select(target),
-                None => TreeInput::Close,
+                Some(target) => SwitcherInput::Select(target),
+                None => SwitcherInput::Close,
             },
             // Exit without selection: Esc, q, Q, Ctrl+C
-            b"\x1b" | b"q" | b"Q" | b"\x03" => TreeInput::Close,
+            b"\x1b" | b"q" | b"Q" | b"\x03" => SwitcherInput::Close,
             // Quick numeric select: 0..=9
             [b'0'..=b'9'] => match self.target_for_tab((bytes[0] - b'0') as usize) {
-                Some(target) => TreeInput::Select(target),
-                None => TreeInput::Swallow,
+                Some(target) => SwitcherInput::Select(target),
+                None => SwitcherInput::Swallow,
             },
-            _ => TreeInput::Swallow,
+            _ => SwitcherInput::Swallow,
         }
     }
 }
 
-impl ChooseTreeState {
+impl PaneSwitcher {
     #[must_use]
-    pub fn new(entries: Vec<ChooseTreeEntry>, initial_selected: usize) -> Self {
+    pub fn new(entries: Vec<PaneSwitcherEntry>, initial_selected: usize) -> Self {
         let selected_idx = initial_selected.min(entries.len().saturating_sub(1));
         Self {
             selected_idx,
@@ -179,17 +278,30 @@ impl ChooseTreeState {
     }
 
     #[must_use]
-    pub fn current_target(&self) -> Option<ChooseTreeTarget> {
+    pub fn current_target(&self) -> Option<PaneSwitcherTarget> {
         self.entries.get(self.selected_idx).map(|e| e.target)
     }
 
+    #[cfg(test)]
     #[must_use]
-    pub fn target_for_tab(&self, tab_num: usize) -> Option<ChooseTreeTarget> {
+    pub(crate) fn entries(&self) -> &[PaneSwitcherEntry] {
+        &self.entries
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn selected_idx(&self) -> usize {
+        self.selected_idx
+    }
+
+    #[must_use]
+    pub fn target_for_tab(&self, tab_num: usize) -> Option<PaneSwitcherTarget> {
         self.entries.iter().find_map(|e| {
-            if let ChooseTreeTarget::Tab { tab_idx } = e.target
-                && tab_idx == tab_num {
-                    return Some(e.target);
-                }
+            if let PaneSwitcherTarget::Tab { tab_idx } = e.target
+                && tab_idx == tab_num
+            {
+                return Some(e.target);
+            }
             None
         })
     }
@@ -204,15 +316,19 @@ impl ChooseTreeState {
         &mut self,
         col_1based: u16,
         row_1based: u16,
-    ) -> Option<ChooseTreeTarget> {
+    ) -> Option<PaneSwitcherTarget> {
         let c = col_1based.saturating_sub(1);
         let r = row_1based.saturating_sub(1);
         // Flat panel (docs/65 UI pass): entry rows span `bounds.y + 1 ..
         // bottom()` — the old bottom border row no longer exists, so it must
         // NOT be reserved out of the click zone (the header row at
         // bounds.y is the old top border and stays excluded).
-        if self.bounds.contains(c, r) && r > self.bounds.y && r < self.bounds.bottom() {
-            let row_offset = (r - (self.bounds.y + 1)) as usize;
+        let body = self.bounds.inset(Insets {
+            top: 1,
+            ..Insets::ZERO
+        });
+        if body.contains(c, r) {
+            let row_offset = (r - body.y) as usize;
             let target_idx = self.scroll_offset + row_offset;
             if target_idx < self.entries.len() {
                 self.selected_idx = target_idx;
@@ -223,7 +339,7 @@ impl ChooseTreeState {
     }
 }
 
-impl ChooseTreeState {
+impl PaneSwitcher {
     fn layout_box(&mut self, screen: GridSize, header_len: usize) -> usize {
         // LAYOUT (docs/65): measure via the VIEW's content format, size via
         // shared CellSize algebra, place via Rect::centered_in — the same
@@ -232,7 +348,7 @@ impl ChooseTreeState {
             .entries
             .iter()
             .map(|e| CellSize::new(e.display_len(), 1))
-            .fold(CellSize::new(header_len, 1), super::geom::CellSize::max)
+            .fold(CellSize::new(header_len, 1), CellSize::max)
             .cols;
         let chrome = 2; // one space of gap each side (flat panel, no border glyphs)
         let box_w = CellSize::new(content_cols, 1)
@@ -257,64 +373,22 @@ impl ChooseTreeState {
         content_h
     }
 
- fn draw_entry_row(
+    fn draw_entry_row(
         row_cells: &mut [TerminalCell],
         span: ColSpan,
-        entry: Option<&ChooseTreeEntry>,
+        entry: Option<&PaneSwitcherEntry>,
         is_selected: bool,
         theme: &Theme,
     ) {
         let mut cursor = RowCursor::new(row_cells, span);
-        let Some(entry) = entry else {
-            cursor.fill(theme.overlay_inner_bg);
-            return;
-        };
-
-        let bg = if is_selected {
-            theme.overlay_selected_bg
-        } else {
-            theme.overlay_inner_bg
-        };
-        let white = crate::pen::color::rgb(255, 255, 255);
-
-        let line = entry.line(is_selected); // THE same format layout measured
-        let prefix_fg = if is_selected {
-            white
-        } else {
-            theme.overlay_title
-        };
-        cursor.write_str(line.prefix, prefix_fg, bg, is_selected);
-
-        let title_fg = if is_selected {
-            white
-        } else if entry.is_stashed {
-            theme.overlay_stashed_badge
-        } else if entry.depth == 0 {
-            theme.overlay_border
-        } else {
-            theme.overlay_title
-        };
-        let title_bold = is_selected || entry.depth == 0 || entry.is_stashed;
-        cursor.write_str(line.title, title_fg, bg, title_bold);
-        cursor.write_str(line.sep, white, bg, false);
-
-        let detail_fg = if is_selected {
-            theme.overlay_detail_selected
-        } else {
-            theme.overlay_detail
-        };
-        cursor.write_str(line.detail, detail_fg, bg, false);
-
-        if entry.is_active {
-            cursor.write_str(line.badge, theme.overlay_active_badge, bg, true);
-        } else if entry.is_stashed {
-            cursor.write_str(line.badge, theme.overlay_stashed_badge, bg, true);
+        match entry {
+            Some(entry) => EntryRowView::from_entry(entry, is_selected, theme).paint(&mut cursor),
+            None => cursor.fill(theme.overlay_inner_bg),
         }
-        cursor.fill(bg);
     }
 }
 
-impl Widget for ChooseTreeState {
+impl Widget for PaneSwitcher {
     #[inline]
     fn bounds(&self) -> Rect {
         self.bounds
@@ -328,7 +402,7 @@ impl Widget for ChooseTreeState {
 
         let title_prefix = " Windows, Panes & Stash ";
         let shortcuts = "[j/k: Move | Enter: Select/Restore | Esc: Exit]";
-        let header_len = crate::cell::text_cells(title_prefix) + crate::cell::text_cells(shortcuts);
+        let header_len = crate::term::cell::text_cells(title_prefix) + crate::term::cell::text_cells(shortcuts);
         let content_h = self.layout_box(screen, header_len);
 
         // Flat panel pass (docs/65 UI decision: "flat + gap, keep resize"):
@@ -364,10 +438,13 @@ impl Widget for ChooseTreeState {
             if !hint.is_empty() {
                 let hint_start = inner
                     .right()
-                    .saturating_sub(cells(crate::cell::text_cells(hint)) + 1)
+                    .saturating_sub(cells(crate::term::cell::text_cells(hint)) + 1)
                     .max(inner.x);
-                RowCursor::new(top, ColSpan::new(hint_start as usize, inner.right() as usize))
-                    .write_str(hint, theme.overlay_border, panel_bg, true);
+                RowCursor::new(
+                    top,
+                    ColSpan::new(hint_start as usize, inner.right() as usize),
+                )
+                .write_str(hint, theme.overlay_border, panel_bg, true);
             }
         }
 
@@ -398,12 +475,13 @@ pub fn get_pane_process_name(master_fd: &OwnedFd) -> Option<String> {
     if let Ok(pgrp) = tcgetpgrp(master_fd) {
         let pgrp_raw: i32 = pgrp.as_raw_pid();
         if pgrp_raw > 0
-            && let Ok(comm) = std::fs::read_to_string(format!("/proc/{pgrp_raw}/comm")) {
-                let trimmed = comm.trim();
-                if !trimmed.is_empty() {
-                    return Some(trimmed.to_string());
-                }
+            && let Ok(comm) = std::fs::read_to_string(format!("/proc/{pgrp_raw}/comm"))
+        {
+            let trimmed = comm.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
             }
+        }
     }
     None
 }
@@ -413,18 +491,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_choose_tree_navigation_and_clamping() {
+    fn test_pane_switcher_navigation_and_clamping() {
         let entries = vec![
-            ChooseTreeEntry {
-                target: ChooseTreeTarget::Tab { tab_idx: 0 },
+            PaneSwitcherEntry {
+                target: PaneSwitcherTarget::Tab { tab_idx: 0 },
                 title: "Tab #1".into(),
                 detail: "[1 pane]".into(),
                 is_active: true,
                 is_stashed: false,
                 depth: 0,
             },
-            ChooseTreeEntry {
-                target: ChooseTreeTarget::Pane {
+            PaneSwitcherEntry {
+                target: PaneSwitcherTarget::Pane {
                     tab_idx: 0,
                     pane_id: 1,
                 },
@@ -434,8 +512,8 @@ mod tests {
                 is_stashed: false,
                 depth: 1,
             },
-            ChooseTreeEntry {
-                target: ChooseTreeTarget::StashedPane { pane_id: 2 },
+            PaneSwitcherEntry {
+                target: PaneSwitcherTarget::StashedPane { pane_id: 2 },
                 title: "Pane #2 (antigravity)".into(),
                 detail: "[stashed]".into(),
                 is_active: false,
@@ -444,14 +522,14 @@ mod tests {
             },
         ];
 
-        let mut state = ChooseTreeState::new(entries, 0);
+        let mut state = PaneSwitcher::new(entries, 0);
         assert_eq!(state.selected_idx, 0);
 
         state.move_down();
         assert_eq!(state.selected_idx, 1);
         assert_eq!(
             state.current_target(),
-            Some(ChooseTreeTarget::Pane {
+            Some(PaneSwitcherTarget::Pane {
                 tab_idx: 0,
                 pane_id: 1
             })
@@ -461,7 +539,7 @@ mod tests {
         assert_eq!(state.selected_idx, 2);
         assert_eq!(
             state.current_target(),
-            Some(ChooseTreeTarget::StashedPane { pane_id: 2 })
+            Some(PaneSwitcherTarget::StashedPane { pane_id: 2 })
         );
 
         state.move_bottom();
@@ -474,16 +552,16 @@ mod tests {
     #[test]
     fn mouse_click_maps_last_entry_row_of_flat_panel() {
         let entries = vec![
-            ChooseTreeEntry {
-                target: ChooseTreeTarget::Tab { tab_idx: 0 },
+            PaneSwitcherEntry {
+                target: PaneSwitcherTarget::Tab { tab_idx: 0 },
                 title: "#1".into(),
                 detail: "zsh".into(),
                 is_active: true,
                 is_stashed: false,
                 depth: 0,
             },
-            ChooseTreeEntry {
-                target: ChooseTreeTarget::Pane {
+            PaneSwitcherEntry {
+                target: PaneSwitcherTarget::Pane {
                     tab_idx: 0,
                     pane_id: 1,
                 },
@@ -494,9 +572,9 @@ mod tests {
                 depth: 1,
             },
         ];
-        let mut s = ChooseTreeState::new(entries.clone(), 0);
+        let mut s = PaneSwitcher::new(entries.clone(), 0);
         let content_h = s.layout_box(
-            crate::bsp::GridSize::new(80, 24),
+            crate::layout::bsp::GridSize::new(80, 24),
             "Windows, Panes & Stash".chars().count(),
         );
         assert_eq!(content_h, 2);
@@ -511,8 +589,8 @@ mod tests {
 
     #[test]
     fn display_len_measures_the_painted_line_exactly() {
-        let e = ChooseTreeEntry {
-            target: ChooseTreeTarget::Pane {
+        let e = PaneSwitcherEntry {
+            target: PaneSwitcherTarget::Pane {
                 tab_idx: 0,
                 pane_id: 1,
             },
@@ -531,7 +609,7 @@ mod tests {
         assert_eq!(e.line(true).measure(), e.line(false).measure());
         // The badge string is THE shared constant the view writes.
         assert_eq!(e.line(false).badge, BADGE_ACTIVE);
-        let plain = ChooseTreeEntry {
+        let plain = PaneSwitcherEntry {
             title: "t".into(),
             detail: "d".into(),
             is_active: false,
@@ -545,16 +623,16 @@ mod tests {
     #[test]
     fn test_handle_input_routing() {
         let entries = vec![
-            ChooseTreeEntry {
-                target: ChooseTreeTarget::Tab { tab_idx: 0 },
+            PaneSwitcherEntry {
+                target: PaneSwitcherTarget::Tab { tab_idx: 0 },
                 title: "#1".into(),
                 detail: "zsh".into(),
                 is_active: true,
                 is_stashed: false,
                 depth: 0,
             },
-            ChooseTreeEntry {
-                target: ChooseTreeTarget::Pane {
+            PaneSwitcherEntry {
+                target: PaneSwitcherTarget::Pane {
                     tab_idx: 0,
                     pane_id: 1,
                 },
@@ -565,20 +643,20 @@ mod tests {
                 depth: 1,
             },
         ];
-        let mut s = ChooseTreeState::new(entries, 0);
+        let mut s = PaneSwitcher::new(entries, 0);
 
         // Navigation -> Render, and moves the selection.
-        assert_eq!(s.handle_input(b"j"), TreeInput::Render);
+        assert_eq!(s.handle_input(b"j"), SwitcherInput::Render);
         assert_eq!(s.selected_idx, 1);
-        assert_eq!(s.handle_input(b"\x1b[A"), TreeInput::Render);
+        assert_eq!(s.handle_input(b"\x1b[A"), SwitcherInput::Render);
         assert_eq!(s.selected_idx, 0);
-        assert_eq!(s.handle_input(b"G"), TreeInput::Render);
+        assert_eq!(s.handle_input(b"G"), SwitcherInput::Render);
         assert_eq!(s.selected_idx, 1);
 
         // Enter selects the current target.
         assert_eq!(
             s.handle_input(b"\r"),
-            TreeInput::Select(ChooseTreeTarget::Pane {
+            SwitcherInput::Select(PaneSwitcherTarget::Pane {
                 tab_idx: 0,
                 pane_id: 1
             })
@@ -587,15 +665,15 @@ mod tests {
         // Numeric quick-select maps to a tab; out-of-range digits are swallowed.
         assert_eq!(
             s.handle_input(b"0"),
-            TreeInput::Select(ChooseTreeTarget::Tab { tab_idx: 0 })
+            SwitcherInput::Select(PaneSwitcherTarget::Tab { tab_idx: 0 })
         );
-        assert_eq!(s.handle_input(b"7"), TreeInput::Swallow);
+        assert_eq!(s.handle_input(b"7"), SwitcherInput::Swallow);
 
         // Exits.
-        assert_eq!(s.handle_input(b"q"), TreeInput::Close);
-        assert_eq!(s.handle_input(b"\x03"), TreeInput::Close);
-        assert_eq!(s.handle_input(b"\x1b"), TreeInput::Close);
+        assert_eq!(s.handle_input(b"q"), SwitcherInput::Close);
+        assert_eq!(s.handle_input(b"\x03"), SwitcherInput::Close);
+        assert_eq!(s.handle_input(b"\x1b"), SwitcherInput::Close);
         // Anything else is swallowed while the menu is open.
-        assert_eq!(s.handle_input(b"hello"), TreeInput::Swallow);
+        assert_eq!(s.handle_input(b"hello"), SwitcherInput::Swallow);
     }
 }

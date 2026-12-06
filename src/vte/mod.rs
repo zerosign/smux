@@ -12,20 +12,19 @@ mod tests;
 
 use std::simd::prelude::SimdUint;
 
-use crate::cell::{FLAG_WIDE_SPACER, TerminalCell};
-use crate::compositor::Viewport;
-use crate::cursor::CursorStyle;
-use crate::osc_7501::PaneRecordStore;
+use crate::term::cell::TerminalCell;
+use crate::term::cursor::CursorStyle;
+use crate::layout::geom::{cells, param, param_count};
+use crate::mux::osc_7501::PaneRecordStore;
 use crate::parser::{CsiParams, TerminalHandler};
-use crate::geom::{cells, param, param_count};
-use crate::pen::Pen;
-use crate::ring::Buffer;
+use crate::term::pen::Pen;
+use crate::term::ring::Buffer;
 
 use dcs_apc::DcsApcHandler;
 use extras::CellExtras;
 pub use host::HostEvent;
 use host::{HostBridge, OscHandler};
-use modes::{ModeHandler, TerminalModes, mode_bits};
+use modes::{ModeHandler, TerminalModes};
 use screen::{
     Charset, CharsetState, CursorState, ScreenBuffer, ScreenMode, VS16, fast_char_width,
     is_grapheme_extender, map_dec_special_graphics, vs16_promotes,
@@ -75,7 +74,15 @@ pub struct PaneGrid {
     modes: TerminalModes,
     extras: CellExtras,
     host: HostBridge,
-    cell_px: crate::bsp::CellPx,
+    cell_px: crate::layout::bsp::CellPx,
+}
+
+/// Host viewport sink updated by the VTE state machine (row damage and cursor
+/// sync) without coupling `vte/` to `ui::compositor::Viewport`.
+pub trait VteViewport {
+    fn mark_row(&mut self, row: usize);
+    fn mark_all(&mut self, rows: usize);
+    fn sync_cursor(&mut self, pos: crate::layout::bsp::GridPos);
 }
 
 impl PaneGrid {
@@ -91,7 +98,7 @@ impl PaneGrid {
     }
     #[inline]
     #[must_use]
-    pub fn cursor_pos(&self) -> crate::bsp::GridPos {
+    pub fn cursor_pos(&self) -> crate::layout::bsp::GridPos {
         self.cursor.pos
     }
     #[inline]
@@ -146,7 +153,7 @@ impl PaneGrid {
 
     pub fn collect_visible_extras<'a>(
         &'a self,
-        rect: crate::bsp::Rect,
+        rect: crate::layout::bsp::Rect,
         screen_ul: &mut std::collections::HashMap<(usize, usize), u32>,
         screen_links: &mut std::collections::HashMap<(usize, usize), &'a str>,
     ) {
@@ -155,7 +162,7 @@ impl PaneGrid {
     }
 
     #[must_use]
-    pub fn new(size: crate::bsp::GridSize, pty_master_fd: i32) -> Self {
+    pub fn new(size: crate::layout::bsp::GridSize, pty_master_fd: i32) -> Self {
         Self {
             screen: ScreenBuffer::new(size),
             cursor: CursorState::default(),
@@ -167,12 +174,12 @@ impl PaneGrid {
             modes: TerminalModes::default(),
             extras: CellExtras::default(),
             host: HostBridge::default(),
-            cell_px: crate::bsp::CellPx::DEFAULT,
+            cell_px: crate::layout::bsp::CellPx::DEFAULT,
         }
     }
 
     #[inline]
-    pub fn set_cell_px(&mut self, cell_px: crate::bsp::CellPx) {
+    pub fn set_cell_px(&mut self, cell_px: crate::layout::bsp::CellPx) {
         self.cell_px = cell_px;
     }
 
@@ -222,7 +229,7 @@ impl PaneGrid {
     /// widen the promotable base cell at `(row, base_col)` into a wide pair, and
     /// when the cursor sits directly right of it, advance past the spacer so the
     /// grid column matches the host terminal's emoji-presentation advance.
-    pub(super) fn promote_vs16(&mut self, row: usize, base_col: usize, viewport: &mut Viewport) {
+    pub(super) fn promote_vs16(&mut self, row: usize, base_col: usize, viewport: &mut impl VteViewport) {
         if row >= self.screen.height {
             return;
         }
@@ -236,14 +243,14 @@ impl PaneGrid {
                 self.cursor.pos.col = base_col + 2;
                 viewport.sync_cursor(self.cursor.pos);
             }
-            viewport.damage.mark_row(row);
+            viewport.mark_row(row);
         }
     }
 
     /// Non-2027 positional entry (docs/60 Phase B): VS16 consumes the cell
     /// directly left of the cursor; column 0 refuses, mirroring tmux `cx == 0`.
     #[inline]
-    pub(super) fn promote_vs16_at_cursor(&mut self, viewport: &mut Viewport) {
+    pub(super) fn promote_vs16_at_cursor(&mut self, viewport: &mut impl VteViewport) {
         if self.cursor.pos.col == 0 {
             return;
         }
@@ -255,7 +262,7 @@ impl PaneGrid {
     /// anchor cell when the anchor ends exactly at the cursor, and promote the
     /// anchor on VS16 so the pooled cluster's emitted width matches the host.
     /// Returns true when the character was consumed.
-    pub(super) fn combine_grapheme(&mut self, c: char, viewport: &mut Viewport) -> bool {
+    pub(super) fn combine_grapheme(&mut self, c: char, viewport: &mut impl VteViewport) -> bool {
         if self.screen.height == 0 {
             return false;
         }
@@ -282,7 +289,7 @@ impl PaneGrid {
         if c == VS16 {
             self.promote_vs16(cur_row, anchor.col, viewport);
         }
-        viewport.damage.mark_row(cur_row);
+        viewport.mark_row(cur_row);
         true
     }
 
@@ -318,7 +325,7 @@ impl PaneGrid {
         self.screen.normalize_rows();
     }
 
-    pub fn resize(&mut self, new_size: crate::bsp::GridSize, scrollback: &mut Buffer) {
+    pub fn resize(&mut self, new_size: crate::layout::bsp::GridSize, scrollback: &mut Buffer) {
         if new_size.is_empty() {
             return;
         }
@@ -339,12 +346,11 @@ impl PaneGrid {
         }
     }
 
-    pub fn reset_to_initial_state(&mut self, viewport: &mut Viewport) {
+    pub fn reset_to_initial_state(&mut self, viewport: &mut impl VteViewport) {
         self.screen.scroll_top = 0;
         self.screen.scroll_bottom = self.screen.height.saturating_sub(1);
         self.cursor.reset();
-        viewport.cursor_col = 0;
-        viewport.cursor_row = 0;
+        viewport.sync_cursor(self.cursor.pos);
         self.alt = ScreenMode::Primary;
         self.screen.reset_row_map();
         for c in &mut self.screen.cells {
@@ -357,7 +363,7 @@ impl PaneGrid {
         self.last_graphic_char = None;
         self.update_fast_ascii_flag();
         self.screen.clear_all_wide();
-        viewport.damage.mark_all(self.screen.height);
+        viewport.mark_all(self.screen.height);
     }
 
     #[inline]
@@ -368,7 +374,7 @@ impl PaneGrid {
             attr: 0,
             width: 0,
             flags: 0,
-            fg_color: crate::pen::color::DEFAULT_FG,
+            fg_color: crate::term::pen::color::DEFAULT_FG,
             bg_color: self.cursor.pen.bg,
         }
     }
@@ -378,7 +384,7 @@ impl PaneGrid {
         &mut self,
         row: usize,
         cols: std::ops::Range<usize>,
-        viewport: &mut Viewport,
+        viewport: &mut impl VteViewport,
     ) {
         if row >= self.screen.height || cols.start >= cols.end {
             return;
@@ -398,7 +404,7 @@ impl PaneGrid {
             self.screen.clear_row_wide(row);
         }
         self.host.note_sixel_span_write(row, start, end);
-        viewport.damage.mark_row(row);
+        viewport.mark_row(row);
     }
 
     #[inline]
@@ -407,7 +413,7 @@ impl PaneGrid {
         top: usize,
         bottom: usize,
         cleared: std::ops::Range<usize>,
-        viewport: &mut Viewport,
+        viewport: &mut impl VteViewport,
     ) {
         let empty = self.erase_cell();
         for r in cleared {
@@ -425,7 +431,7 @@ impl PaneGrid {
             }
         }
         for r in top..=bottom {
-            viewport.damage.mark_row(r);
+            viewport.mark_row(r);
         }
     }
 
@@ -436,7 +442,7 @@ impl PaneGrid {
         bottom: usize,
         n: usize,
         scrollback: &mut Buffer,
-        viewport: &mut Viewport,
+        viewport: &mut impl VteViewport,
     ) {
         if top >= bottom || bottom >= self.screen.height || n == 0 {
             return;
@@ -460,7 +466,7 @@ impl PaneGrid {
         top: usize,
         bottom: usize,
         n: usize,
-        viewport: &mut Viewport,
+        viewport: &mut impl VteViewport,
     ) {
         if top >= bottom || bottom >= self.screen.height || n == 0 {
             return;
@@ -477,7 +483,7 @@ impl PaneGrid {
         top: usize,
         bottom: usize,
         n: usize,
-        viewport: &mut Viewport,
+        viewport: &mut impl VteViewport,
     ) {
         if top >= bottom || bottom >= self.screen.height || n == 0 {
             return;
@@ -489,21 +495,21 @@ impl PaneGrid {
     }
 
     #[inline]
-    pub fn scroll_up_one_line(&mut self, scrollback: &mut Buffer, viewport: &mut Viewport) {
+    pub fn scroll_up_one_line(&mut self, scrollback: &mut Buffer, viewport: &mut impl VteViewport) {
         let top = self.screen.scroll_top;
         let bot = self.screen.scroll_bottom;
         self.scroll_up_region(top, bot, 1, scrollback, viewport);
     }
 }
 
-pub struct VteDispatcher<'a> {
+pub struct VteDispatcher<'a, V: VteViewport> {
     pub grid: &'a mut PaneGrid,
     pub scrollback: &'a mut Buffer,
-    pub viewport: &'a mut Viewport,
+    pub viewport: &'a mut V,
     pub status_store: &'a mut PaneRecordStore,
 }
 
-impl VteDispatcher<'_> {
+impl<V: VteViewport> VteDispatcher<'_, V> {
     #[inline]
     fn write_pty_response(&self, data: &[u8]) {
         write_pty_response(self.grid.pty_master_fd, data);
@@ -516,12 +522,11 @@ impl VteDispatcher<'_> {
 
     #[inline]
     pub fn sync_cursor(&mut self) {
-        self.viewport.cursor_col = cells(self.grid.cursor.pos.col);
-        self.viewport.cursor_row = cells(self.grid.cursor.pos.row);
+        self.viewport.sync_cursor(self.grid.cursor.pos);
     }
 
     #[inline]
-    fn mode_handler(&mut self) -> ModeHandler<'_, PtyReplyFd> {
+    fn mode_handler(&mut self) -> ModeHandler<'_, PtyReplyFd, V> {
         ModeHandler {
             modes: &mut self.grid.modes,
             screen: &mut self.grid.screen,
@@ -549,12 +554,12 @@ impl VteDispatcher<'_> {
     }
 }
 
-impl VteDispatcher<'_> {
+impl<V: VteViewport> VteDispatcher<'_, V> {
     fn write_ascii_chunk_to_row(&mut self, cur_row: usize, start_idx: usize, chunk: &[u8]) {
         let to_write = chunk.len();
         let end_idx = start_idx + to_write;
         let has_wide = self.grid.is_row_wide(cur_row) && {
-            (start_idx > 0 && self.grid.screen.cells[start_idx].flags == FLAG_WIDE_SPACER)
+            (start_idx > 0 && self.grid.screen.cells[start_idx].is_wide_spacer())
                 || (end_idx < self.grid.screen.cells.len()
                     && self.grid.screen.cells[end_idx - 1].width == 2)
                 || self.grid.screen.cells[start_idx..end_idx]
@@ -576,8 +581,8 @@ impl VteDispatcher<'_> {
             let mut offset = 0;
             let dst = &mut self.grid.screen.cells[start_idx..end_idx];
             while offset + 4 <= to_write {
-                let cps = std::simd::Simd::<u8, 4>::from_slice(&chunk[offset..offset + 4])
-                    .cast::<u32>();
+                let cps =
+                    std::simd::Simd::<u8, 4>::from_slice(&chunk[offset..offset + 4]).cast::<u32>();
                 let mut c0 = cell;
                 let mut c1 = cell;
                 let mut c2 = cell;
@@ -617,7 +622,7 @@ impl VteDispatcher<'_> {
                         self.grid.cursor.pos.col,
                         self.grid.cursor.pos.col + char_w,
                     );
-                    self.viewport.damage.mark_row(self.grid.cursor.pos.row);
+                    self.viewport.mark_row(self.grid.cursor.pos.row);
                 }
             }
             if self.grid.modes.auto_wrap() {
@@ -647,28 +652,27 @@ impl VteDispatcher<'_> {
                 };
                 self.grid.cursor.pos.col =
                     (col.saturating_sub(1)).min(self.grid.screen.width.saturating_sub(1));
-                self.viewport.cursor_col = cells(self.grid.cursor.pos.col);
-                self.viewport.cursor_row = cells(self.grid.cursor.pos.row);
+                self.sync_cursor();
             }
             // Cursor Up (CUU)
             b'A' => {
                 let n = params.get(0, 1) as usize;
                 self.grid.cursor.pos.row = self.grid.cursor.pos.row.saturating_sub(n.max(1));
-                self.viewport.cursor_row = cells(self.grid.cursor.pos.row);
+                self.sync_cursor();
             }
             // Cursor Down (CUD) / VPR
             b'B' | b'e' => {
                 let n = params.get(0, 1) as usize;
                 self.grid.cursor.pos.row = (self.grid.cursor.pos.row + n.max(1))
                     .min(self.grid.screen.height.saturating_sub(1));
-                self.viewport.cursor_row = cells(self.grid.cursor.pos.row);
+                self.sync_cursor();
             }
             // Cursor Forward (CUF) / HPR
             b'C' | b'a' => {
                 let n = params.get(0, 1) as usize;
                 self.grid.cursor.pos.col = (self.grid.cursor.pos.col + n.max(1))
                     .min(self.grid.screen.width.saturating_sub(1));
-                self.viewport.cursor_col = cells(self.grid.cursor.pos.col);
+                self.sync_cursor();
             }
             // Cursor Back (CUB)
             b'D' => {
@@ -680,7 +684,7 @@ impl VteDispatcher<'_> {
                     .col
                     .min(self.grid.screen.width.saturating_sub(1));
                 self.grid.cursor.pos.col = clamped.saturating_sub(n.max(1));
-                self.viewport.cursor_col = cells(self.grid.cursor.pos.col);
+                self.sync_cursor();
             }
             // Cursor Next Line (CNL)
             b'E' => {
@@ -688,16 +692,14 @@ impl VteDispatcher<'_> {
                 self.grid.cursor.pos.col = 0;
                 self.grid.cursor.pos.row = (self.grid.cursor.pos.row + n.max(1))
                     .min(self.grid.screen.height.saturating_sub(1));
-                self.viewport.cursor_col = 0;
-                self.viewport.cursor_row = cells(self.grid.cursor.pos.row);
+                self.sync_cursor();
             }
             // Cursor Preceding Line (CPL)
             b'F' => {
                 let n = params.get(0, 1) as usize;
                 self.grid.cursor.pos.col = 0;
                 self.grid.cursor.pos.row = self.grid.cursor.pos.row.saturating_sub(n.max(1));
-                self.viewport.cursor_col = 0;
-                self.viewport.cursor_row = cells(self.grid.cursor.pos.row);
+                self.sync_cursor();
             }
             // Cursor Character Absolute (CHA) / HPA
             b'G' | b'\x60' => {
@@ -705,7 +707,7 @@ impl VteDispatcher<'_> {
                 self.grid.cursor.pos.col = col
                     .saturating_sub(1)
                     .min(self.grid.screen.width.saturating_sub(1));
-                self.viewport.cursor_col = cells(self.grid.cursor.pos.col);
+                self.sync_cursor();
             }
             // Line Position Absolute (VPA)
             b'd' => {
@@ -717,7 +719,7 @@ impl VteDispatcher<'_> {
                     row.saturating_sub(1)
                         .min(self.grid.screen.height.saturating_sub(1))
                 };
-                self.viewport.cursor_row = cells(self.grid.cursor.pos.row);
+                self.sync_cursor();
             }
             // Cursor Forward Tabulation (CHT)
             b'I' => {
@@ -728,7 +730,7 @@ impl VteDispatcher<'_> {
                     let next = ((cur / tab_stops) + 1) * tab_stops;
                     self.grid.cursor.pos.col = next.min(self.grid.screen.width.saturating_sub(1));
                 }
-                self.viewport.cursor_col = cells(self.grid.cursor.pos.col);
+                self.sync_cursor();
             }
             // Cursor Backward Tabulation (CBT)
             b'Z' => {
@@ -740,7 +742,7 @@ impl VteDispatcher<'_> {
                         self.grid.cursor.pos.col = ((cur - 1) / tab_stops) * tab_stops;
                     }
                 }
-                self.viewport.cursor_col = cells(self.grid.cursor.pos.col);
+                self.sync_cursor();
             }
             _ => return false,
         }
@@ -772,7 +774,7 @@ impl VteDispatcher<'_> {
                 self.grid.screen.cells.fill(empty);
                 self.grid.extras.clear_screen_cells();
                 self.grid.clear_all_wide();
-                self.viewport.damage.mark_all(h);
+                self.viewport.mark_all(h);
             }
             3 => self.scrollback.clear(),
             _ => {}
@@ -818,8 +820,7 @@ impl VteDispatcher<'_> {
                 }
                 self.grid.cursor.pos.row = 0;
                 self.grid.cursor.pos.col = 0;
-                self.viewport.cursor_col = 0;
-                self.viewport.cursor_row = 0;
+                self.sync_cursor();
             }
             // Scroll Up (SU)
             b'S' => {
@@ -897,7 +898,7 @@ impl VteDispatcher<'_> {
                     *c = empty;
                 }
                 self.grid.host.note_sixel_span_write(row, cur, w);
-                self.viewport.damage.mark_row(row);
+                self.viewport.mark_row(row);
                 true
             }
             b'@' => {
@@ -914,7 +915,7 @@ impl VteDispatcher<'_> {
                     *c = empty;
                 }
                 self.grid.host.note_sixel_span_write(row, cur, w);
-                self.viewport.damage.mark_row(row);
+                self.viewport.mark_row(row);
                 true
             }
             _ => false,
@@ -976,7 +977,11 @@ impl VteDispatcher<'_> {
             b'n' => {
                 let code = params.get(0, 0);
                 if is_private && code == 996 {
-                    let scheme = if self.grid.host.is_light_theme() { 2 } else { 1 };
+                    let scheme = if self.grid.host.is_light_theme() {
+                        2
+                    } else {
+                        1
+                    };
                     let response = format!("\x1b[?997;{scheme}n");
                     self.write_pty_response(response.as_bytes());
                 } else if code == 5 {
@@ -1022,12 +1027,12 @@ impl VteDispatcher<'_> {
             // DECSCUSR - Set Cursor Style (\x1b[n q)
             b'q' if intermediates.first() == Some(&b' ') => {
                 if let Some((shape, blink)) = match params.get(0, 1) {
-                    1 => Some((crate::cursor::CursorShape::Block, true)),
-                    2 => Some((crate::cursor::CursorShape::Block, false)),
-                    3 => Some((crate::cursor::CursorShape::Underline, true)),
-                    4 => Some((crate::cursor::CursorShape::Underline, false)),
-                    5 => Some((crate::cursor::CursorShape::Bar, true)),
-                    6 => Some((crate::cursor::CursorShape::Bar, false)),
+                    1 => Some((crate::term::cursor::CursorShape::Block, true)),
+                    2 => Some((crate::term::cursor::CursorShape::Block, false)),
+                    3 => Some((crate::term::cursor::CursorShape::Underline, true)),
+                    4 => Some((crate::term::cursor::CursorShape::Underline, false)),
+                    5 => Some((crate::term::cursor::CursorShape::Bar, true)),
+                    6 => Some((crate::term::cursor::CursorShape::Bar, false)),
                     _ => None,
                 } {
                     self.grid.cursor.style.shape = shape;
@@ -1045,7 +1050,7 @@ impl VteDispatcher<'_> {
                 self.grid.screen.scroll_top = 0;
                 self.grid.screen.scroll_bottom = self.grid.screen.height.saturating_sub(1);
                 // Cursor position is NOT changed by DECSTR per VT510 specification.
-                self.grid.cursor.saved_pos = crate::bsp::GridPos::ZERO;
+                self.grid.cursor.saved_pos = crate::layout::bsp::GridPos::ZERO;
                 self.grid.cursor.saved_pen = Pen::DEFAULT;
                 self.grid.cursor.pen = Pen::DEFAULT;
                 self.grid.cursor.style = CursorStyle::DEFAULT;
@@ -1133,9 +1138,7 @@ impl VteDispatcher<'_> {
             }
             b'h' | b'l' if !is_private => {
                 if params.used().contains(&4) {
-                    self.grid
-                        .modes
-                        .set_bit(mode_bits::INSERT_MODE, action == b'h');
+                    self.grid.modes.set_insert_mode(action == b'h');
                     self.grid.update_fast_ascii_flag();
                 }
             }
@@ -1145,7 +1148,7 @@ impl VteDispatcher<'_> {
     }
 }
 
-impl TerminalHandler for VteDispatcher<'_> {
+impl<V: VteViewport> TerminalHandler for VteDispatcher<'_, V> {
     #[inline]
     fn print_ascii_run(&mut self, mut text: &[u8]) {
         if !self.grid.fast_ascii_eligible {
@@ -1169,7 +1172,11 @@ impl TerminalHandler for VteDispatcher<'_> {
                 }
             }
 
-            let avail = self.grid.screen.width.saturating_sub(self.grid.cursor.pos.col);
+            let avail = self
+                .grid
+                .screen
+                .width
+                .saturating_sub(self.grid.cursor.pos.col);
             if avail == 0 {
                 break;
             }
@@ -1188,7 +1195,7 @@ impl TerminalHandler for VteDispatcher<'_> {
                     self.grid.cursor.pos.col,
                     self.grid.cursor.pos.col + to_write,
                 );
-                self.viewport.damage.mark_row(cur_row);
+                self.viewport.mark_row(cur_row);
                 if self.grid.cursor.pen.ascii_template.flags != 0
                     || self.grid.extras.has_cell_maps()
                 {
@@ -1206,8 +1213,7 @@ impl TerminalHandler for VteDispatcher<'_> {
                         .extras
                         .note_grapheme_anchor(phys_r, self.grid.cursor.pos.col.saturating_sub(1));
                 }
-                self.viewport.cursor_col = cells(self.grid.cursor.pos.col);
-                self.viewport.cursor_row = cells(cur_row);
+                self.sync_cursor();
             }
         }
     }
@@ -1235,11 +1241,10 @@ impl TerminalHandler for VteDispatcher<'_> {
                         self.grid.cursor.pos.col,
                         self.grid.cursor.pos.col + 1,
                     );
-                    self.viewport.damage.mark_row(self.grid.cursor.pos.row);
+                    self.viewport.mark_row(self.grid.cursor.pos.row);
                     self.grid.cursor.pos.col += 1;
                     self.grid.last_graphic_char = Some(c);
-                    self.viewport.cursor_col = cells(self.grid.cursor.pos.col);
-                    self.viewport.cursor_row = cells(self.grid.cursor.pos.row);
+                    self.sync_cursor();
                     return;
                 }
             }
@@ -1313,12 +1318,11 @@ impl TerminalHandler for VteDispatcher<'_> {
                 self.grid.cursor.pos.col,
                 self.grid.cursor.pos.col + char_w,
             );
-            self.viewport.damage.mark_row(self.grid.cursor.pos.row);
+            self.viewport.mark_row(self.grid.cursor.pos.row);
         }
 
         self.grid.cursor.pos.col += char_w;
-        self.viewport.cursor_col = cells(self.grid.cursor.pos.col);
-        self.viewport.cursor_row = cells(self.grid.cursor.pos.row);
+        self.sync_cursor();
     }
 
     #[inline]
@@ -1330,7 +1334,7 @@ impl TerminalHandler for VteDispatcher<'_> {
                 } else if self.grid.cursor.pos.row + 1 < self.grid.screen.height {
                     self.grid.cursor.pos.row += 1;
                 }
-                self.viewport.damage.mark_row(self.grid.cursor.pos.row);
+                self.viewport.mark_row(self.grid.cursor.pos.row);
             }
             b'\r' => {
                 self.grid.cursor.pos.col = 0;
@@ -1357,8 +1361,7 @@ impl TerminalHandler for VteDispatcher<'_> {
             b'\x07' => self.grid.host_mut().note_bell(), // Bell: latch for Session attention drain
             _ => {}
         }
-        self.viewport.cursor_col = cells(self.grid.cursor.pos.col);
-        self.viewport.cursor_row = cells(self.grid.cursor.pos.row);
+        self.sync_cursor();
     }
 
     fn osc_dispatch(&mut self, osc_num: u32, payload: &[u8]) {
@@ -1480,28 +1483,28 @@ impl TerminalHandler for VteDispatcher<'_> {
                 } else if self.grid.cursor.pos.row + 1 < self.grid.screen.height {
                     self.grid.cursor.pos.row += 1;
                 }
-                self.viewport.damage.mark_row(self.grid.cursor.pos.row);
-                self.viewport.cursor_row = cells(self.grid.cursor.pos.row);
+                self.viewport.mark_row(self.grid.cursor.pos.row);
+                self.sync_cursor();
             }
             // Next Line (NEL: \x1bE)
             b'E' => {
                 self.grid.cursor.pos.col = 0;
-                self.viewport.cursor_col = 0;
+                self.sync_cursor();
                 if self.grid.cursor.pos.row == self.grid.screen.scroll_bottom {
                     self.grid.scroll_up_one_line(self.scrollback, self.viewport);
                 } else if self.grid.cursor.pos.row + 1 < self.grid.screen.height {
                     self.grid.cursor.pos.row += 1;
                 }
-                self.viewport.damage.mark_row(self.grid.cursor.pos.row);
-                self.viewport.cursor_row = cells(self.grid.cursor.pos.row);
+                self.viewport.mark_row(self.grid.cursor.pos.row);
+                self.sync_cursor();
             }
             // DECKPAM - Keypad Application Mode
             b'=' => {
-                self.grid.modes.set_bit(mode_bits::CURSOR_KEY_MODE, true);
+                self.grid.modes.set_cursor_key_mode(true);
             }
             // DECKPNM - Keypad Numeric Mode
             b'>' => {
-                self.grid.modes.set_bit(mode_bits::CURSOR_KEY_MODE, false);
+                self.grid.modes.set_cursor_key_mode(false);
             }
             // DECSC - Save Cursor
             b'7' => {
@@ -1521,7 +1524,7 @@ impl TerminalHandler for VteDispatcher<'_> {
                 } else if self.grid.cursor.pos.row > 0 {
                     self.grid.cursor.pos.row -= 1;
                 }
-                self.viewport.cursor_row = cells(self.grid.cursor.pos.row);
+                self.sync_cursor();
             }
             _ => {}
         }

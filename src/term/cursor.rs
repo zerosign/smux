@@ -1,4 +1,4 @@
-use crate::sink::FrameBuffer;
+use crate::ui::sink::FrameBuffer;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CursorShape {
@@ -76,7 +76,7 @@ impl PhysicalCursor {
     }
 
     #[inline]
-    pub fn move_to(&mut self, pos: crate::bsp::Pos, out: &mut FrameBuffer) {
+    pub fn move_to(&mut self, pos: crate::layout::bsp::Pos, out: &mut FrameBuffer) {
         if self.col != pos.col || self.row != pos.row {
             self.col = pos.col;
             self.row = pos.row;

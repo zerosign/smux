@@ -1,8 +1,8 @@
-use crate::bsp::{GridPos, GridSize};
-use crate::cell::{FLAG_GRAPHEME, FLAG_WIDE_SPACER, TerminalCell, pair_closed_cols};
-use crate::cursor::CursorStyle;
-use crate::pen::Pen;
-use crate::ring::Buffer;
+use crate::layout::bsp::{GridPos, GridSize};
+use crate::term::cell::{TerminalCell, pair_closed_cols};
+use crate::term::cursor::CursorStyle;
+use crate::term::pen::Pen;
+use crate::term::ring::Buffer;
 
 /// Variation Selector 16: requests emoji presentation (docs/59 §2.1).
 pub const VS16: char = '\u{FE0F}';
@@ -27,8 +27,8 @@ pub fn is_grapheme_extender(c: char) -> bool {
 #[must_use]
 pub fn vs16_promotes(base: &TerminalCell) -> bool {
     base.width == 1
-        && (base.flags & FLAG_WIDE_SPACER) == 0
-        && (base.codepoint > 32 || (base.flags & FLAG_GRAPHEME) != 0)
+        && !base.is_wide_spacer()
+        && (base.codepoint > 32 || base.is_grapheme_cluster())
 }
 
 /// Builds the right-half continuation cell of a 2-column wide pair (see
@@ -39,8 +39,7 @@ pub(super) fn wide_spacer_for(primary: &TerminalCell) -> TerminalCell {
 }
 
 /// VTE-facing name for the one width oracle in `cell.rs`.
-pub use crate::cell::char_cells as fast_char_width;
-
+pub use crate::term::cell::char_cells as fast_char_width;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Charset {
@@ -194,7 +193,7 @@ impl ScreenBuffer {
         let Some(cell) = self.cells.get(idx) else {
             return false;
         };
-        if (cell.flags & FLAG_WIDE_SPACER) != 0 {
+        if cell.is_wide_spacer() {
             self.cells[idx] = TerminalCell::default();
             if !idx.is_multiple_of(self.width) {
                 self.cells[idx - 1] = TerminalCell::default();
@@ -240,7 +239,7 @@ impl ScreenBuffer {
 
     #[inline]
     pub(super) fn is_spacer_at(&self, row: usize, col: usize) -> bool {
-        col < self.width && (self.cells[self.row_start(row) + col].flags & FLAG_WIDE_SPACER) != 0
+        col < self.width && self.cells[self.row_start(row) + col].is_wide_spacer()
     }
 
     /// Cell by PHYSICAL row (bypasses `row_map`); anchors that survive scroll

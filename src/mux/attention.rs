@@ -16,10 +16,10 @@
 
 use std::collections::HashMap;
 
-use crate::choose_tree::get_pane_process_name;
-use crate::osc_7501::Attention;
-use crate::session::{Pane, StashedPane, Tab};
-use crate::sink::FrameBuffer;
+use crate::ui::switcher::get_pane_process_name;
+use crate::mux::osc_7501::Attention;
+use crate::mux::session::{Pane, StashedPane, Tab};
+use crate::ui::sink::FrameBuffer;
 use crate::vte::host::HostEvent;
 
 /// Pane attribution for host-side attention events: "tab N · <title|proc>".
@@ -78,7 +78,9 @@ pub fn tab_attention(tabs: &[Tab], active_tab_idx: usize) -> Vec<Option<Attentio
         .map(|(tab_idx, tab)| {
             tab.panes
                 .iter()
-                .filter(|(pane_id, _)| !(tab_idx == active_tab_idx && **pane_id == tab.active_pane_id))
+                .filter(|(pane_id, _)| {
+                    !(tab_idx == active_tab_idx && **pane_id == tab.active_pane_id)
+                })
                 .filter_map(|(_, pane)| pane_attention(pane))
                 .max()
         })

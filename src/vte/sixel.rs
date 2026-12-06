@@ -19,9 +19,9 @@
 //! machinery) stays in the compositor: it models "what the outer screen may
 //! still hold", this struct models "what this pane caused and covers".
 
-use crate::bsp::{CellPx, GridPos, GridSize, Rect};
-use crate::geom::{PxExtent, cells, count};
-use crate::damage::DamageTracker;
+use crate::layout::bsp::{CellPx, GridPos, GridSize, Rect};
+use crate::term::damage::DamageTracker;
+use crate::layout::geom::{PxExtent, cells, count};
 
 /// Pane-local Sixel lifecycle: emitted/needs-repaint latches and the
 /// currently-covered cell rect, with all transitions as methods.
@@ -101,8 +101,8 @@ impl SixelState {
     /// exactly `note_screen_clear` — drop tracking AND raise the
     /// full-invalidation latch. A focus change is pixel-irrelevant.
     #[inline]
-    pub fn note_tree_event(&mut self, ev: crate::tree_event::TreeEvent) {
-        use crate::tree_event::TreeEvent;
+    pub fn note_tree_event(&mut self, ev: crate::mux::tree_event::TreeEvent) {
+        use crate::mux::tree_event::TreeEvent;
         match ev {
             TreeEvent::Detached { .. } | TreeEvent::Resized { .. } => self.note_screen_clear(),
             TreeEvent::Focused { .. } => {}
@@ -127,8 +127,7 @@ impl SixelState {
         screen: GridSize,
         cell: CellPx,
     ) {
-        let covered =
-            image_pixels(payload).and_then(|extent| cell.cover_rect(pos, extent, screen));
+        let covered = image_pixels(payload).and_then(|extent| cell.cover_rect(pos, extent, screen));
         self.note_image(covered);
     }
 }
@@ -146,14 +145,15 @@ pub(super) fn image_pixels(payload: &[u8]) -> Option<PxExtent> {
     for op in (SixelLexer { rest: payload }) {
         envelope.apply(op);
     }
-    envelope.extent_px().map(|(w, h)| PxExtent::new(count(w), count(h)))
+    envelope
+        .extent_px()
+        .map(|(w, h)| PxExtent::new(count(w), count(h)))
 }
 
 /// DEC data-stream grammar position. Every byte resolves to exactly one op;
 /// parameter bytes (`!N<char>`, `#reg[;comp…]`, `"a;b;c;d`) are consumed by
 /// the lexer, so `PaintCursor` never sees raw digits it could misread.
-#[derive(Debug, PartialEq, Eq)]
-#[derive(Clone, Copy)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum SixelOp {
     Paint(usize),
     CarriageReturn,
@@ -347,7 +347,10 @@ mod tests {
     #[test]
     fn declared_raster_wins_and_malformed_falls_back_to_measurement() {
         // chafa/rmpc style DECGCR header.
-        assert_eq!(image_pixels(b"\"1;1;480;360#0????"), Some(PxExtent::new(480, 360)));
+        assert_eq!(
+            image_pixels(b"\"1;1;480;360#0????"),
+            Some(PxExtent::new(480, 360))
+        );
         assert_eq!(image_pixels(b"\"1;1;80;64"), Some(PxExtent::new(80, 64)));
         // Malformed header: the declaration is dropped, but the paint runs
         // still measure — better than knowing nothing.

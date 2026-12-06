@@ -24,7 +24,7 @@ pub struct PtyPair {
 ///
 /// Never; `Winsize` conversion saturates rather than panicking on a huge
 /// requested grid.
-pub fn open_nonblocking_pty(size: crate::bsp::GridSize) -> io::Result<PtyPair> {
+pub fn open_nonblocking_pty(size: crate::layout::bsp::GridSize) -> io::Result<PtyPair> {
     // 1. Open master (/dev/ptmx) with O_CLOEXEC directly in kernel
     let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)?;
 
@@ -40,8 +40,8 @@ pub fn open_nonblocking_pty(size: crate::bsp::GridSize) -> io::Result<PtyPair> {
 
     // 4. Set initial window size
     let ws = Winsize {
-        ws_row: crate::geom::cells(size.height),
-        ws_col: crate::geom::cells(size.width),
+        ws_row: crate::layout::geom::cells(size.height),
+        ws_col: crate::layout::geom::cells(size.width),
         ws_xpixel: 0,
         ws_ypixel: 0,
     };
@@ -65,9 +65,10 @@ pub fn spawn_login_shell(
     let mut cmd = std::process::Command::new(&shell);
 
     if let Some(dir) = cwd
-        && dir.is_dir() {
-            cmd.current_dir(dir);
-        }
+        && dir.is_dir()
+    {
+        cmd.current_dir(dir);
+    }
 
     // Pass slave FD to child stdio (automatically dup'd & non-stdio FDs closed)
     cmd.stdin(slave.try_clone()?);

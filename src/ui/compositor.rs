@@ -1,7 +1,7 @@
-use crate::bsp::{BspArena, BspNode, GridSize, NULL_NODE, NodeId, Rect, SplitAxis};
-use crate::geom::{cells, param_count};
-use crate::cell::TerminalCell;
-use crate::damage::DamageTracker;
+use crate::layout::bsp::{BspArena, GridSize, Rect};
+use crate::term::cell::TerminalCell;
+use crate::term::damage::DamageTracker;
+use crate::layout::geom::{cells, param_count};
 
 #[derive(Debug, Clone)]
 pub struct Viewport {
@@ -48,9 +48,26 @@ impl Viewport {
     }
 
     #[inline]
-    pub fn sync_cursor(&mut self, pos: crate::bsp::GridPos) {
+    pub fn sync_cursor(&mut self, pos: crate::layout::bsp::GridPos) {
         self.cursor_col = cells(pos.col);
         self.cursor_row = cells(pos.row);
+    }
+}
+
+impl crate::vte::VteViewport for Viewport {
+    #[inline]
+    fn mark_row(&mut self, row: usize) {
+        self.damage.mark_row(row);
+    }
+
+    #[inline]
+    fn mark_all(&mut self, rows: usize) {
+        self.damage.mark_all(rows);
+    }
+
+    #[inline]
+    fn sync_cursor(&mut self, pos: crate::layout::bsp::GridPos) {
+        Viewport::sync_cursor(self, pos);
     }
 }
 
@@ -156,96 +173,34 @@ impl Compositor {
         &mut self,
         bsp: &BspArena,
         active_pane_id: u32,
-        theme: &crate::theme::Theme,
+        theme: &crate::ui::theme::Theme,
     ) {
-        if bsp.root == NULL_NODE {
-            return;
-        }
-        self.draw_split_node(bsp, bsp.root, active_pane_id, theme);
-    }
-
-    fn draw_split_node(
-        &mut self,
-        bsp: &BspArena,
-        node_id: NodeId,
-        active_pane_id: u32,
-        theme: &crate::theme::Theme,
-    ) {
-        if node_id >= bsp.nodes.len() {
-            return;
-        }
-        match &bsp.nodes[node_id] {
-            BspNode::Empty | BspNode::Leaf { .. } => {}
-            BspNode::Split {
-                axis,
-                left,
-                right,
-                rect,
-                ..
-            } => {
-                let left_id = *left;
-                let right_id = *right;
-                let split_axis = *axis;
-                let split_rect = *rect;
-
-                let left_rect = bsp.nodes[left_id].rect();
-                let is_active = bsp.contains_pane(left_id, active_pane_id)
-                    || bsp.contains_pane(right_id, active_pane_id);
-                let fg = if is_active {
-                    theme.border_active
-                } else {
-                    theme.border_inactive
-                };
-                let screen_cols = self.cols;
-                let screen_rows = self.rows;
-
-                // Flat divider (docs/65 UI pass): a themed background line,
-                // never a box glyph. The divider CELL remains layout-allocated,
-                // so drag hit-testing and auto-scroll zones are untouched.
-                match split_axis {
-                    SplitAxis::Vertical => {
-                        let col = left_rect.right() as usize;
-                        let y_start = split_rect.y as usize;
-                        let y_end = (split_rect.bottom() as usize).min(screen_rows);
-                        if col < screen_cols {
-                            for r in y_start..y_end {
-                                put_divider_cell(self.front_row_mut(r), col, fg);
-                                self.damage.mark_row(r);
-                            }
-                        }
-                    }
-                    SplitAxis::Horizontal => {
-                        let row_idx = left_rect.bottom() as usize;
-                        let x_start = split_rect.x as usize;
-                        let x_end = (split_rect.right() as usize).min(screen_cols);
-                        if row_idx < screen_rows {
-                            let row = self.front_row_mut(row_idx);
-                            for c in x_start..x_end {
-                                put_divider_cell(row, c, fg);
-                            }
-                            self.damage.mark_row(row_idx);
-                        }
-                    }
-                }
-
-                self.draw_split_node(bsp, left_id, active_pane_id, theme);
-                self.draw_split_node(bsp, right_id, active_pane_id, theme);
+        let screen = Rect::new(0, 0, cells(self.cols), cells(self.rows));
+        bsp.for_each_divider(active_pane_id, |div| {
+            let clipped = div.rect.clip(screen);
+            let fg = if div.is_active {
+                theme.border_active
+            } else {
+                theme.border_inactive
+            };
+            // Flat divider (docs/65 UI pass): a themed background line,
+            // never a box glyph. The divider CELL remains layout-allocated,
+            // so drag hit-testing and auto-scroll zones are untouched.
+            let cell = TerminalCell::new(' ', fg, fg);
+            for r in clipped.y as usize..clipped.bottom() as usize {
+                let c0 = clipped.x as usize;
+                let c1 = clipped.right() as usize;
+                self.front_row_mut(r)[c0..c1].fill(cell);
+                self.damage.mark_row(r);
             }
-        }
+        });
     }
 }
 
 /// Zero-overhead static-dispatch interface for UI widgets rendered onto the compositor.
 pub trait Widget {
     fn bounds(&self) -> Rect;
-    fn draw(&mut self, compositor: &mut Compositor, theme: &crate::theme::Theme);
-}
-
-/// Paints one divider cell: background only, no glyph (`Widget`-free, because
-/// the divider is a property of the layout, not of a pane).
-#[inline]
-fn put_divider_cell(row: &mut [TerminalCell], col: usize, line: u32) {
-    row[col] = TerminalCell::new(' ', line, line);
+    fn draw(&mut self, compositor: &mut Compositor, theme: &crate::ui::theme::Theme);
 }
 
 /// Clipped horizontal cell cursor for writing styled spans inside a single compositor row.
@@ -257,7 +212,7 @@ pub struct RowCursor<'a> {
 
 impl<'a> RowCursor<'a> {
     #[inline]
-    pub fn new(row: &'a mut [TerminalCell], span: crate::geom::ColSpan) -> Self {
+    pub fn new(row: &'a mut [TerminalCell], span: crate::layout::geom::ColSpan) -> Self {
         let span = span.clamp_to(row.len());
         Self {
             row,
@@ -273,13 +228,13 @@ impl<'a> RowCursor<'a> {
             // here, exactly like the VTE grid does, so the compositor's column
             // model and the host terminal's agree. A width-0 (combining) char
             // is kept at one cell — labels are not grapheme-cluster renderers.
-            let cells = crate::cell::char_cells(ch).max(1);
+            let cells = crate::term::cell::char_cells(ch).max(1);
             if self.col + cells > self.end_col {
                 break;
             }
             let mut cell = TerminalCell::new(ch, fg, bg);
             if bold {
-                cell.attr = crate::pen::attr::BOLD;
+                cell.attr = crate::term::pen::attr::BOLD;
             }
             cell.width = param_count(cells);
             self.row[self.col] = cell;
@@ -290,10 +245,9 @@ impl<'a> RowCursor<'a> {
         }
     }
 
-
     #[inline]
     pub fn fill(&mut self, bg: u32) {
-        let white = crate::pen::color::rgb(255, 255, 255);
+        let white = crate::term::pen::color::rgb(255, 255, 255);
         while self.col < self.end_col {
             self.row[self.col] = TerminalCell::new(' ', white, bg);
             self.col += 1;

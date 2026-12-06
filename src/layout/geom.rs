@@ -8,7 +8,7 @@
 //! row spans did not. `#[repr(transparent)]`-shaped structs with `const fn`
 //! constructors and the cast confined to slice indexing: zero runtime cost.
 
-use crate::bsp::{CellPx, GridPos, GridSize, Rect};
+use crate::layout::bsp::{CellPx, GridPos, GridSize, Rect};
 
 // ---------------------------------------------------------------------------
 // Unit boundary conversions (docs/65 Rule 3)
@@ -150,7 +150,10 @@ impl ColSpan {
     #[inline]
     #[must_use]
     pub const fn across(cols: usize) -> Self {
-        Self { start: 0, end: cols }
+        Self {
+            start: 0,
+            end: cols,
+        }
     }
 
     #[inline]
@@ -261,8 +264,16 @@ impl CellSize {
     #[must_use]
     pub const fn max(self, other: Self) -> Self {
         Self {
-            cols: if self.cols > other.cols { self.cols } else { other.cols },
-            rows: if self.rows > other.rows { self.rows } else { other.rows },
+            cols: if self.cols > other.cols {
+                self.cols
+            } else {
+                other.cols
+            },
+            rows: if self.rows > other.rows {
+                self.rows
+            } else {
+                other.rows
+            },
         }
     }
 
@@ -281,8 +292,16 @@ impl CellSize {
     #[must_use]
     pub const fn fit_within(self, avail: Self) -> Self {
         Self {
-            cols: if self.cols < avail.cols { self.cols } else { avail.cols },
-            rows: if self.rows < avail.rows { self.rows } else { avail.rows },
+            cols: if self.cols < avail.cols {
+                self.cols
+            } else {
+                avail.cols
+            },
+            rows: if self.rows < avail.rows {
+                self.rows
+            } else {
+                avail.rows
+            },
         }
     }
 }
@@ -317,11 +336,7 @@ impl Rect {
             y: self.y.saturating_add(n),
             width: {
                 let w = self.width.saturating_sub(2 * n);
-                if w == 0 {
-                    1
-                } else {
-                    w
-                }
+                if w == 0 { 1 } else { w }
             },
             height: self.height.saturating_sub(2 * n),
         }
@@ -544,7 +559,8 @@ impl RowFlow {
         if self.cursor >= self.avail {
             return None;
         }
-        let span = ColSpan::new(self.cursor, self.cursor.saturating_add(width)).clamp_to(self.avail);
+        let span =
+            ColSpan::new(self.cursor, self.cursor.saturating_add(width)).clamp_to(self.avail);
         self.cursor = span.end.saturating_add(self.gap);
         Some(span)
     }
@@ -598,7 +614,10 @@ mod tests {
     fn insets_compose_as_inverse_boxes() {
         let outer = Rect::new(3, 2, 20, 10);
         let content = outer.inset(Insets::symmetric(1, 2));
-        assert_eq!((content.x, content.y, content.width, content.height), (5, 3, 16, 8));
+        assert_eq!(
+            (content.x, content.y, content.width, content.height),
+            (5, 3, 16, 8)
+        );
         assert_eq!(content.margin(Insets::symmetric(1, 2)), outer);
         // Over-padding saturates to an empty box instead of wrapping.
         let tiny = Rect::new(0, 0, 2, 1).inset(Insets::all(5));
@@ -669,7 +688,13 @@ mod tests {
             .unwrap();
         assert_eq!((r.x, r.width), (15, 5));
         // Fully outside / empty -> None.
-        assert!(cell.cover_rect(GridPos::new(20, 0), PxExtent::new(8, 8), screen).is_none());
-        assert!(cell.cover_rect(GridPos::new(0, 0), PxExtent::zero(), screen).is_none());
+        assert!(
+            cell.cover_rect(GridPos::new(20, 0), PxExtent::new(8, 8), screen)
+                .is_none()
+        );
+        assert!(
+            cell.cover_rect(GridPos::new(0, 0), PxExtent::zero(), screen)
+                .is_none()
+        );
     }
 }

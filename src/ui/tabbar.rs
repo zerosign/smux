@@ -1,9 +1,9 @@
-use crate::bsp::{GridSize, Rect};
-use crate::cell::{TerminalCell, text_cells};
-use crate::geom::{ColSpan, Edge, RowFlow, ScreenLayout, cells};
-use crate::osc_7501::Attention;
-use crate::compositor::{Compositor, RowCursor, Widget};
-use crate::theme::Theme;
+use crate::layout::bsp::{GridSize, Rect};
+use crate::term::cell::{TerminalCell, text_cells};
+use crate::ui::compositor::{Compositor, RowCursor, Widget};
+use crate::layout::geom::{ColSpan, Edge, RowFlow, ScreenLayout, cells};
+use crate::mux::osc_7501::Attention;
+use crate::ui::theme::Theme;
 
 /// Who owns the chrome row's text this frame.
 ///
@@ -162,8 +162,7 @@ impl TabBar {
         if let Some(overlay) = frame.overlay {
             let tab_row = self.bounds().y as usize;
             let front_bar = compositor.front_row_mut(tab_row);
-            let mut cursor =
-                RowCursor::new(front_bar, ColSpan::across(frame.screen_cols as usize));
+            let mut cursor = RowCursor::new(front_bar, ColSpan::across(frame.screen_cols as usize));
             overlay.write(&mut cursor, theme);
         }
         self.dirty = false;
@@ -221,9 +220,7 @@ impl TabBar {
                     0
                 };
                 // " " + the actual glyph width (⚠ and ⏳ are not the same).
-                let badge = tabs[idx]
-                    .2
-                    .map_or(0, |g| 1 + crate::cell::char_cells(g));
+                let badge = tabs[idx].2.map_or(0, |g| 1 + crate::term::cell::char_cells(g));
                 text_cells(label) + extra + badge
             })
             .map(cells)
@@ -268,7 +265,12 @@ impl TabBar {
     #[inline]
     fn paint_badge(cursor: &mut RowCursor<'_>, item: &TabItem, theme: &Theme) {
         if let Some(glyph) = item.badge {
-            cursor.write_str(" ", crate::pen::color::DEFAULT_FG_UI, theme.tab_bar_bg, false);
+            cursor.write_str(
+                " ",
+                crate::term::pen::color::DEFAULT_FG_UI,
+                theme.tab_bar_bg,
+                false,
+            );
             cursor.write_str(
                 glyph.encode_utf8(&mut [0u8; 4]),
                 theme.attention_badge,
@@ -296,11 +298,14 @@ impl Widget for TabBar {
 
         let front_bar = compositor.front_row_mut(tab_row);
         for cell in front_bar.iter_mut() {
-            *cell = TerminalCell::new(' ', crate::pen::color::DEFAULT_FG_UI, theme.tab_bar_bg);
+            *cell = TerminalCell::new(' ', crate::term::pen::color::DEFAULT_FG_UI, theme.tab_bar_bg);
         }
 
         for item in &self.items {
-            let mut cursor = RowCursor::new(front_bar, ColSpan::new(item.start_col as usize, screen.width));
+            let mut cursor = RowCursor::new(
+                front_bar,
+                ColSpan::new(item.start_col as usize, screen.width),
+            );
             let active = item.tab_idx == self.active_idx;
             let (fg, bold) = if active {
                 (theme.tab_active_fg, true)
@@ -309,7 +314,12 @@ impl Widget for TabBar {
             };
             if active {
                 cursor.write_str("●", theme.tab_bullet, theme.tab_bar_bg, true);
-                cursor.write_str(" ", crate::pen::color::DEFAULT_FG_UI, theme.tab_bar_bg, false);
+                cursor.write_str(
+                    " ",
+                    crate::term::pen::color::DEFAULT_FG_UI,
+                    theme.tab_bar_bg,
+                    false,
+                );
             }
             cursor.write_str(&item.title, fg, theme.tab_bar_bg, bold);
             Self::paint_badge(&mut cursor, item, theme);
@@ -367,27 +377,27 @@ mod tests {
 
 #[test]
 fn test_attention_latch_and_dirty_economics() {
-        let mut bar = TabBar::new(TabBarPosition::Bottom);
-        assert!(bar.dirty, "fresh bar must draw");
-        bar.dirty = false;
-        bar.prev_attention = vec![None];
+    let mut bar = TabBar::new(TabBarPosition::Bottom);
+    assert!(bar.dirty, "fresh bar must draw");
+    bar.dirty = false;
+    bar.prev_attention = vec![None];
 
-        // Same badges, no overlay: the gate must skip entirely.
-        bar.note_attention(&[None]);
-        assert!(!bar.dirty, "identical attention must not re-dirty");
+    // Same badges, no overlay: the gate must skip entirely.
+    bar.note_attention(&[None]);
+    assert!(!bar.dirty, "identical attention must not re-dirty");
 
-        // Badge appears -> dirty via the latch.
-        bar.note_attention(&[Some(Attention::Bell)]);
-        assert!(bar.dirty, "badge change must dirty the bar");
-        bar.dirty = false;
+    // Badge appears -> dirty via the latch.
+    bar.note_attention(&[Some(Attention::Bell)]);
+    assert!(bar.dirty, "badge change must dirty the bar");
+    bar.dirty = false;
 
-        // Explicit structural dirty (mark_dirty path from Session mutations).
-        bar.mark_dirty();
-        assert!(bar.dirty);
-    }
+    // Explicit structural dirty (mark_dirty path from Session mutations).
+    bar.mark_dirty();
+    assert!(bar.dirty);
+}
 
 #[test]
-    fn test_tabbar_attention_badges() {
+fn test_tabbar_attention_badges() {
     let mut bar = TabBar::new(TabBarPosition::Bottom);
     let plain = [(1, "build", None), (2, "logs", None), (3, "chat", None)];
     bar.layout_tabs(&plain, 0, 120);

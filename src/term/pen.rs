@@ -1,5 +1,5 @@
-use crate::cell::TerminalCell;
-use crate::sink::FrameBuffer;
+use crate::term::cell::TerminalCell;
+use crate::ui::sink::FrameBuffer;
 
 pub mod color {
     pub const DEFAULT_FG: u32 = 0x00_00_00_00;
@@ -239,7 +239,9 @@ impl Pen {
                 }
                 color::ColorKind::Ansi(_) => {}
                 color::ColorKind::Indexed256(idx) => out.write_256_fg(idx),
-                color::ColorKind::Rgb(r, g, b) => out.write_rgb_fg(u32::from(r), u32::from(g), u32::from(b)),
+                color::ColorKind::Rgb(r, g, b) => {
+                    out.write_rgb_fg(u32::from(r), u32::from(g), u32::from(b))
+                }
             }
             self.fg = fg;
         }
@@ -259,7 +261,9 @@ impl Pen {
                 }
                 color::ColorKind::Ansi(_) => {}
                 color::ColorKind::Indexed256(idx) => out.write_256_bg(idx),
-                color::ColorKind::Rgb(r, g, b) => out.write_rgb_bg(u32::from(r), u32::from(g), u32::from(b)),
+                color::ColorKind::Rgb(r, g, b) => {
+                    out.write_rgb_bg(u32::from(r), u32::from(g), u32::from(b))
+                }
             }
             self.bg = bg;
         }

@@ -1,32 +1,11 @@
 #![feature(portable_simd)]
 
-pub mod attention;
-pub mod bsp;
-pub mod cell;
-pub mod choose_tree;
-pub mod clipboard;
-pub mod compositor;
-pub mod copy_mode;
-pub mod cursor;
-pub mod damage;
-pub mod geom;
-pub mod ipc;
-pub mod keybindings;
-pub mod logger;
-pub mod mouse;
-pub mod osc_7501;
-pub mod paste;
+pub mod input;
+pub mod layout;
+pub mod mux;
 pub mod parser;
-pub mod pen;
-pub mod pty;
-pub mod render_policy;
-pub mod ring;
-pub mod session;
-pub mod simd;
-pub mod sink;
-pub mod tabbar;
-pub mod theme;
-pub mod tree_event;
+pub mod term;
+pub mod ui;
 pub mod vte;
 
 use std::io::{self, BufRead, BufReader, Write};
@@ -36,16 +15,16 @@ use calloop::generic::Generic;
 use calloop::signals::{Signal, Signals};
 use calloop::{EventLoop, Interest, Mode, PostAction};
 
-use crate::bsp::{GridSize, ResizeDirection, SplitAxis};
-use crate::choose_tree::TreeInput;
-use crate::copy_mode::CopyInput;
-use crate::compositor::Viewport;
-use crate::ipc::{create_ipc_listener, run_client_command};
-use crate::keybindings::{Action, InputEvent, KeyEngine};
-use crate::mouse::parse_sgr_mouse;
-use crate::pty::{TerminalGuard, open_nonblocking_pty, spawn_login_shell};
-use crate::render_policy::RenderDecision;
-use crate::session::Session;
+use crate::layout::bsp::{GridSize, ResizeDirection, SplitAxis};
+use crate::ui::switcher::SwitcherInput;
+use crate::ui::compositor::Viewport;
+use crate::input::copy_mode::CopyInput;
+use crate::mux::ipc::{create_ipc_listener, run_client_command};
+use crate::input::bindings::{Action, InputEvent, KeyEngine};
+use crate::input::mouse::parse_sgr_mouse;
+use crate::mux::pty::{TerminalGuard, open_nonblocking_pty, spawn_login_shell};
+use crate::ui::scheduler::FlushMode;
+use crate::mux::session::Session;
 
 /// Checks whether `bytes` contains any CSI arrow sequence that would need
 /// conversion under DECCKM (cursor key mode). Returns `true` if at least one
@@ -333,7 +312,7 @@ fn execute_action(
             session.tab_renaming = Some(String::new());
             session.needs_render = true;
         }
-        Action::ChooseTree => session.open_choose_tree(),
+        Action::ChooseTree => session.open_pane_switcher(),
         Action::Redraw => session.force_redraw_screen(),
         Action::StashPane => {
             let _ = session.stash_active_pane();
@@ -352,11 +331,7 @@ fn execute_action(
     Ok(())
 }
 
-fn handle_scrollback_input(
-    session: &mut Session,
-    key_engine: &mut KeyEngine,
-    bytes: &[u8],
-) {
+fn handle_scrollback_input(session: &mut Session, key_engine: &mut KeyEngine, bytes: &[u8]) {
     key_engine.reset();
     // Scrollback/copy-mode keymap is owned by copy_mode.rs
     // (docs/65); only Session effects remain here.
@@ -386,7 +361,9 @@ fn handle_stdin_bytes(
     log::trace!("stdin read {} bytes: {:?}", raw.len(), raw);
     let now = std::time::Instant::now();
     session.last_input_at = Some(now);
-    session.governor.on_stdin(raw.len(), session.paste.in_paste(), now);
+    session
+        .scheduler
+        .on_stdin(raw.len(), session.paste.in_paste(), now);
 
     // Bracketed paste framing (DEC 2004) is consumed FIRST: while a paste
     // is in flight its bytes are data — the keybinding engine, prompts,
@@ -411,12 +388,12 @@ fn handle_stdin_bytes(
         return Ok(());
     }
 
-    if let Some(ref mut tree) = session.choose_tree {
-        match tree.handle_input(bytes) {
-            TreeInput::Render => session.needs_render = true,
-            TreeInput::Select(target) => session.apply_choose_tree_target(target),
-            TreeInput::Close => session.close_choose_tree(),
-            TreeInput::Swallow => {}
+    if let Some(ref mut switcher) = session.pane_switcher {
+        match switcher.handle_input(bytes) {
+            SwitcherInput::Render => session.needs_render = true,
+            SwitcherInput::Select(target) => session.apply_pane_switcher_target(target),
+            SwitcherInput::Close => session.close_pane_switcher(),
+            SwitcherInput::Swallow => {}
         }
         return Ok(());
     }
@@ -475,7 +452,10 @@ fn handle_stdin_bytes(
                 .map(|pane| {
                     (
                         active_tab.active_pane_id,
-                        adjust_input_for_cursor_mode(&pass_buf, pane.grid.modes().cursor_key_mode()),
+                        adjust_input_for_cursor_mode(
+                            &pass_buf,
+                            pane.grid.modes().cursor_key_mode(),
+                        ),
                     )
                 })
         };
@@ -490,10 +470,7 @@ fn handle_stdin_bytes(
     Ok(())
 }
 
-fn run_event_loop(
-    event_loop: &mut EventLoop<Session>,
-    session: &mut Session,
-) -> io::Result<()> {
+fn run_event_loop(event_loop: &mut EventLoop<Session>, session: &mut Session) -> io::Result<()> {
     loop {
         let recently_active = session
             .last_input_at
@@ -524,12 +501,12 @@ fn run_event_loop(
 
         if session.needs_render {
             let now = std::time::Instant::now();
-            match session.governor.evaluate(now, is_syncing) {
-                RenderDecision::Immediate => {
+            match session.scheduler.evaluate(now, is_syncing) {
+                FlushMode::Immediate => {
                     session.render_frame()?;
-                    session.governor.on_render_complete(now);
+                    session.scheduler.on_render_complete(now);
                 }
-                RenderDecision::BatchDebounced => {
+                FlushMode::BatchDebounced => {
                     // Drain coalesced PTY packets to prevent rendering incomplete frame bursts
                     for _ in 0..16 {
                         let prev_bytes = session.bytes_ingested;
@@ -541,9 +518,9 @@ fn run_event_loop(
                         }
                     }
                     session.render_frame()?;
-                    session.governor.on_render_complete(now);
+                    session.scheduler.on_render_complete(now);
                 }
-                RenderDecision::Wait => {}
+                FlushMode::Wait => {}
             }
         }
     }
@@ -600,30 +577,48 @@ fn register_aux_sources(
         Signal::SIGTERM,
     ])?;
     loop_handle
-        .insert_source(signals, move |event, _metadata, session| match event.signal() {
-            Signal::SIGWINCH => {
-                if let Ok(new_ws) = rustix::termios::tcgetwinsize(rustix::stdio::stdout())
-                    && new_ws.ws_col > 0
-                    && new_ws.ws_row > 0
-                {
-                    session.set_cell_px(crate::bsp::CellPx::from_winsize(&new_ws));
-                    session.handle_resize(new_ws.ws_col, new_ws.ws_row);
+        .insert_source(signals, move |event, _metadata, session| {
+            match event.signal() {
+                Signal::SIGWINCH => {
+                    if let Ok(new_ws) = rustix::termios::tcgetwinsize(rustix::stdio::stdout())
+                        && new_ws.ws_col > 0
+                        && new_ws.ws_row > 0
+                    {
+                        session.set_cell_px(crate::layout::bsp::CellPx::from_winsize(&new_ws));
+                        session.handle_resize(new_ws.ws_col, new_ws.ws_row);
+                    }
                 }
+                Signal::SIGCHLD => {
+                    // Reap exited children as a safety net when the PTY master
+                    // does not report EOF/EIO (slave held open by background job).
+                    session.reap_children();
+                }
+                _ => {}
             }
-            Signal::SIGCHLD => {
-                // Reap exited children as a safety net when the PTY master
-                // does not report EOF/EIO (slave held open by background job).
-                session.reap_children();
-            }
-            _ => {}
         })
         .map_err(|e| io::Error::other(e.to_string()))?;
 
     Ok(())
 }
 
+fn init_logger() {
+    let mut builder = env_logger::Builder::from_default_env();
+    // Default to /tmp/smux.log if SMUX_LOG_FILE is not set to "stderr"
+    let target_path =
+        std::env::var("SMUX_LOG_FILE").unwrap_or_else(|_| "/tmp/smux.log".to_string());
+    if target_path != "stderr"
+        && let Ok(file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&target_path)
+    {
+        builder.target(env_logger::Target::Pipe(Box::new(file)));
+    }
+    let _ = builder.try_init();
+}
+
 fn main() -> io::Result<()> {
-    crate::logger::init();
+    init_logger();
     let args: Vec<String> = std::env::args().skip(1).collect();
 
     if !args.is_empty() {
@@ -651,8 +646,8 @@ fn main() -> io::Result<()> {
         )
     });
     let cell_px = ws.as_ref().map_or(
-        crate::bsp::CellPx::DEFAULT,
-        crate::bsp::CellPx::from_winsize,
+        crate::layout::bsp::CellPx::DEFAULT,
+        crate::layout::bsp::CellPx::from_winsize,
     );
 
     // Setup EventLoop
@@ -685,12 +680,7 @@ fn main() -> io::Result<()> {
     let workspace = session.workspace_rect();
     let pty_pair = open_nonblocking_pty(workspace.grid_size())?;
     let child_pid = spawn_login_shell(pty_pair.slave, &sock_path.to_string_lossy(), 1, 1, None)?;
-    let viewport = Viewport::new(
-        workspace.x,
-        workspace.y,
-        workspace.width,
-        workspace.height,
-    );
+    let viewport = Viewport::new(workspace.x, workspace.y, workspace.width, workspace.height);
     session.add_pane(child_pid, pty_pair.master, viewport)?;
 
     // Register Host Stdin with calloop
@@ -774,6 +764,4 @@ mod tests {
         let text = b"hello world\n";
         assert_eq!(adjust_input_for_cursor_mode(text, true).as_ref(), text);
     }
-
-
 }

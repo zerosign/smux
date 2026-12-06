@@ -1,6 +1,6 @@
-use crate::cell::TerminalCell;
-use crate::clipboard::make_osc_52_wayland;
-use crate::session::Pane;
+use crate::term::cell::TerminalCell;
+use crate::input::clipboard::make_osc_52_wayland;
+use crate::mux::session::Pane;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CopyModeState {
@@ -63,7 +63,7 @@ impl CopyModeState {
 
     #[must_use]
     pub fn find_match_backward(
-        buffer: &crate::ring::Buffer,
+        buffer: &crate::term::ring::Buffer,
         query: &str,
         start_line: usize,
     ) -> Option<usize> {
@@ -85,7 +85,7 @@ impl CopyModeState {
 
     #[must_use]
     pub fn find_match_forward(
-        buffer: &crate::ring::Buffer,
+        buffer: &crate::term::ring::Buffer,
         query: &str,
         start_line: usize,
     ) -> Option<usize> {
@@ -111,15 +111,13 @@ pub fn extract_text_from_cells(cells: &[TerminalCell]) -> String {
     for cell in cells {
         // Continuation halves of a wide pair carry no content; emitting them
         // as spaces corrupts every CJK/emoji copy (docs/60 deferred item).
-        if (cell.flags & crate::cell::FLAG_WIDE_SPACER) != 0 {
+        if cell.is_wide_spacer() {
             continue;
         }
-        if cell.codepoint != 0 && cell.codepoint != 32 {
-            if let Some(ch) = char::from_u32(cell.codepoint) {
-                s.push(ch);
-            }
-        } else {
+        if cell.is_blank() {
             s.push(' ');
+        } else if let crate::term::cell::CellContent::Char(ch) = cell.content() {
+            s.push(ch);
         }
     }
     s.trim_end().to_string()
@@ -152,7 +150,8 @@ impl Pane {
     /// triplicated in the old inline handler).
     fn seek_match(&mut self, query: &str, backward: bool) -> bool {
         let head = self.buffer.head();
-        let cur_start = head.saturating_sub(self.viewport.height as usize + self.viewport.scroll_offset);
+        let cur_start =
+            head.saturating_sub(self.viewport.height as usize + self.viewport.scroll_offset);
         let found = if backward {
             CopyModeState::find_match_backward(&self.buffer, query, cur_start)
         } else {
@@ -160,7 +159,9 @@ impl Pane {
         };
         if let Some(line) = found {
             let max_scroll = head.saturating_sub(self.viewport.height as usize);
-            let new_offset = head.saturating_sub(line + self.viewport.height as usize).min(max_scroll);
+            let new_offset = head
+                .saturating_sub(line + self.viewport.height as usize)
+                .min(max_scroll);
             self.viewport.scroll_offset = new_offset;
             if let Some(cm) = &mut self.copy_mode {
                 cm.scroll_offset = new_offset;
@@ -223,7 +224,10 @@ impl Pane {
     pub fn route_copy_input(&mut self, bytes: &[u8]) -> CopyInput {
         // 1. Search prompt: printable bytes build the query; control
         //    sequences are swallowed (never injected raw into the prompt).
-        if self.copy_mode.as_ref().is_some_and(|cm| cm.search_input.is_some())
+        if self
+            .copy_mode
+            .as_ref()
+            .is_some_and(|cm| cm.search_input.is_some())
             && let Some(action) = self.route_search_input(bytes)
         {
             return action;
@@ -231,10 +235,22 @@ impl Pane {
 
         // 2. Multi-byte navigation.
         match bytes {
-            b"\x1b[A" => { self.scroll_up(1); return CopyInput::Render; }
-            b"\x1b[B" => { self.scroll_down(1); return CopyInput::Render; }
-            b"\x1b[5~" => { self.scroll_up((self.viewport.height as usize / 2).max(1)); return CopyInput::Render; }
-            b"\x1b[6~" => { self.scroll_down((self.viewport.height as usize / 2).max(1)); return CopyInput::Render; }
+            b"\x1b[A" => {
+                self.scroll_up(1);
+                return CopyInput::Render;
+            }
+            b"\x1b[B" => {
+                self.scroll_down(1);
+                return CopyInput::Render;
+            }
+            b"\x1b[5~" => {
+                self.scroll_up((self.viewport.height as usize / 2).max(1));
+                return CopyInput::Render;
+            }
+            b"\x1b[6~" => {
+                self.scroll_down((self.viewport.height as usize / 2).max(1));
+                return CopyInput::Render;
+            }
             _ => {}
         }
 
@@ -248,11 +264,26 @@ impl Pane {
                     self.exit_scrollback();
                     return CopyInput::Exit;
                 }
-                b'k' => { self.scroll_up(1); rendered = true; }
-                b'j' => { self.scroll_down(1); rendered = true; }
-                0x15 | b'u' => { self.scroll_up((self.viewport.height as usize / 2).max(1)); rendered = true; }
-                0x04 | b'd' => { self.scroll_down((self.viewport.height as usize / 2).max(1)); rendered = true; }
-                b'g' => { self.scroll_up(100_000); rendered = true; }
+                b'k' => {
+                    self.scroll_up(1);
+                    rendered = true;
+                }
+                b'j' => {
+                    self.scroll_down(1);
+                    rendered = true;
+                }
+                0x15 | b'u' => {
+                    self.scroll_up((self.viewport.height as usize / 2).max(1));
+                    rendered = true;
+                }
+                0x04 | b'd' => {
+                    self.scroll_down((self.viewport.height as usize / 2).max(1));
+                    rendered = true;
+                }
+                b'g' => {
+                    self.scroll_up(100_000);
+                    rendered = true;
+                }
 
                 b'v' | b' ' => {
                     let mut start_sel = None;
@@ -279,18 +310,23 @@ impl Pane {
                 }
                 b'n' | b'N' => {
                     let backward = byte == b'n';
-                    let query = self.copy_mode.as_ref().and_then(|cm| cm.search_query.clone());
+                    let query = self
+                        .copy_mode
+                        .as_ref()
+                        .and_then(|cm| cm.search_query.clone());
                     if let Some(q) = query
-                        && self.seek_match(&q, backward) {
-                            rendered = true;
-                        }
+                        && self.seek_match(&q, backward)
+                    {
+                        rendered = true;
+                    }
                 }
                 b'y' | b'\r' | b'\n' => {
                     let cur_abs_line = self.viewport_row_to_abs_line(
                         self.copy_mode.as_ref().map_or(0, |cm| cm.cursor_row),
                     );
                     let selection = self.copy_mode.as_ref().and_then(|cm| {
-                        cm.selection_anchor.map(|anchor| (anchor, (cm.cursor_col, cur_abs_line)))
+                        cm.selection_anchor
+                            .map(|anchor| (anchor, (cm.cursor_col, cur_abs_line)))
                     });
                     let mut text = String::new();
                     if let Some((anchor, target)) = selection {
@@ -305,7 +341,11 @@ impl Pane {
                 _ => {}
             }
         }
-        if rendered { CopyInput::Render } else { CopyInput::Nothing }
+        if rendered {
+            CopyInput::Render
+        } else {
+            CopyInput::Nothing
+        }
     }
 }
 
@@ -339,7 +379,7 @@ mod tests {
 
     #[test]
     fn test_wide_pair_text_extraction_and_ranges() {
-        use crate::cell::{FLAG_WIDE_SPACER, pair_closed_cols, pair_start_at};
+        use crate::term::cell::{FLAG_WIDE_SPACER, pair_closed_cols, pair_start_at};
         let mut cells = vec![TerminalCell::default(); 6];
         cells[0].codepoint = 'a' as u32;
         cells[0].width = 1;

@@ -46,7 +46,6 @@ impl DamageTracker {
             chunk_idx: 0,
         }
     }
-
 }
 
 /// A damaged row is a `usize` index; iterating a `&DamageTracker` is the same

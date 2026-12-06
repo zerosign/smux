@@ -23,9 +23,9 @@
 //! stale-artifact bug). `z` is recorded for future overlay-aware erasure;
 //! today the union semantics make exact z unnecessary for forcing safety.
 
-use crate::bsp::{CellPx, GridPos, GridSize, Rect};
-use crate::geom::{PxExtent, cells, nonneg_u32, nonneg_u8, param_count};
-use crate::damage::DamageTracker;
+use crate::layout::bsp::{CellPx, GridPos, GridSize, Rect};
+use crate::term::damage::DamageTracker;
+use crate::layout::geom::{PxExtent, cells, nonneg_u8, nonneg_u32, param_count};
 
 /// Max simultaneously-tracked image placements per pane. Kitty clients
 /// animate hundreds of frames but only a handful of live ids at a time;
@@ -179,8 +179,8 @@ impl GraphicsState {
     /// this is the silent-loss path, unlike client-explicit deletes. Focus is
     /// pixel-irrelevant.
     #[inline]
-    pub fn note_tree_event(&mut self, ev: crate::tree_event::TreeEvent) {
-        use crate::tree_event::TreeEvent;
+    pub fn note_tree_event(&mut self, ev: crate::mux::tree_event::TreeEvent) {
+        use crate::mux::tree_event::TreeEvent;
         match ev {
             TreeEvent::Detached { .. } | TreeEvent::Resized { .. } => self.note_screen_clear(),
             TreeEvent::Focused { .. } => {}
@@ -316,8 +316,7 @@ impl KvHeader {
                 "c" => kv.cols = n.map(|n| nonneg_u32(n.max(0))),
                 "r" => kv.rows = n.map(|n| nonneg_u32(n.max(0))),
                 "z" => {
-                    kv.z = n
-                        .map_or(0, |n| i16::try_from(n).unwrap_or(0));
+                    kv.z = n.map_or(0, |n| i16::try_from(n).unwrap_or(0));
                 }
                 _ => {}
             }
@@ -334,10 +333,8 @@ impl KvHeader {
         let cw = u32::from(cell.width.max(1));
         let ch = u32::from(cell.height.max(1));
         let extent = PxExtent::new(
-            self.cols
-                .map_or(self.w + self.x, |c| c.saturating_mul(cw)),
-            self.rows
-                .map_or(self.h + self.y, |r| r.saturating_mul(ch)),
+            self.cols.map_or(self.w + self.x, |c| c.saturating_mul(cw)),
+            self.rows.map_or(self.h + self.y, |r| r.saturating_mul(ch)),
         );
         cell.cover_rect(pos, extent, screen)
     }
@@ -346,7 +343,7 @@ impl KvHeader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bsp::{CellPx, GridSize};
+    use crate::layout::bsp::{CellPx, GridSize};
 
     fn cell() -> CellPx {
         CellPx {

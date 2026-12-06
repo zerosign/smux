@@ -2,10 +2,10 @@ use std::collections::HashMap;
 use std::simd::cmp::SimdPartialEq;
 use std::simd::{Simd, u8x16, u8x32};
 
-use crate::geom::{cells};
-use crate::cell::{FLAG_GRAPHEME, FLAG_HYPERLINK, FLAG_UL_COLOR, FLAG_WIDE_SPACER, TerminalCell};
-use crate::damage::DamageTracker;
-use crate::sink::FrameScope;
+use crate::term::cell::{CellContent, TerminalCell};
+use crate::term::damage::DamageTracker;
+use crate::layout::geom::cells;
+use crate::ui::sink::FrameScope;
 
 /// Optional per-screen sidecar metadata for `SGR 58`, `OSC 8`, and `Mode 2027` graphemes.
 /// Keeping this out of `TerminalCell` preserves its 16-byte cache-line layout.
@@ -104,7 +104,7 @@ fn should_bridge_unchanged_gap(
 ) -> bool {
     let limit = (col + JUMP_COST_THRESHOLD + 1).min(front_row.len());
     for probe in col..limit {
-        if (front_row[probe].flags & FLAG_WIDE_SPACER) != 0 {
+        if front_row[probe].is_wide_spacer() {
             return false;
         }
         if front_row[probe] != back_row[probe] {
@@ -127,15 +127,15 @@ pub fn diff_and_render_rows(
 }
 
 #[inline]
-fn emit_ul_color(ul: u32, buf: &mut crate::sink::FrameBuffer) {
+fn emit_ul_color(ul: u32, buf: &mut crate::ui::sink::FrameBuffer) {
     // Byte-direct emission (no `format!` heap allocation on the render path).
-    if let Some((r, g, b)) = crate::pen::color::unpack_rgb(ul) {
+    if let Some((r, g, b)) = crate::term::pen::color::unpack_rgb(ul) {
         buf.write_sgr58_rgb(r, g, b);
     } else if matches!(
-        crate::pen::color::tag(ul),
-        crate::pen::color::TAG_256 | crate::pen::color::TAG_ANSI
+        crate::term::pen::color::tag(ul),
+        crate::term::pen::color::TAG_256 | crate::term::pen::color::TAG_ANSI
     ) {
-        buf.write_sgr58_indexed(crate::pen::color::index(ul));
+        buf.write_sgr58_indexed(crate::term::pen::color::index(ul));
     }
 }
 
@@ -155,15 +155,17 @@ impl<'a> ActiveExtras<'a> {
         extras: Option<&RenderExtras<'a>>,
     ) {
         if !frame.pen.matches(cell.fg_color, cell.bg_color, cell.attr) {
-            frame.pen.sync(cell.fg_color, cell.bg_color, cell.attr, frame.buf);
+            frame
+                .pen
+                .sync(cell.fg_color, cell.bg_color, cell.attr, frame.buf);
             if self.ul_color != 0 {
                 self.ul_color = 0;
             }
         }
 
-        if (cell.flags & (FLAG_UL_COLOR | FLAG_HYPERLINK)) != 0 {
+        if cell.has_ul_color() || cell.has_hyperlink() {
             if let Some(ex) = extras {
-                let target_ul = if (cell.flags & FLAG_UL_COLOR) != 0 {
+                let target_ul = if cell.has_ul_color() {
                     ex.ul_colors.get(&(row, col)).copied().unwrap_or(0)
                 } else {
                     0
@@ -176,7 +178,7 @@ impl<'a> ActiveExtras<'a> {
                     }
                     self.ul_color = target_ul;
                 }
-                let target_link = if (cell.flags & FLAG_HYPERLINK) != 0 {
+                let target_link = if cell.has_hyperlink() {
                     ex.links.get(&(row, col)).copied()
                 } else {
                     None
@@ -224,17 +226,13 @@ fn try_emit_blank_run(
     frame: &mut FrameScope,
 ) -> Option<usize> {
     let cell = &front_row[col];
-    let cp = cell.codepoint;
-    if (cp != 0 && cp != 32)
-        || (cell.flags & (FLAG_UL_COLOR | FLAG_HYPERLINK | FLAG_GRAPHEME)) != 0
-    {
+    if !cell.is_blank() {
         return None;
     }
     let mut blank_end = col + 1;
     while blank_end < front_row.len() {
         let c = &front_row[blank_end];
-        if (c.codepoint != 0 && c.codepoint != 32)
-            || c.flags != 0
+        if !c.is_blank()
             || c.bg_color != cell.bg_color
             || c.attr != cell.attr
             || *c == back_row[blank_end]
@@ -261,7 +259,10 @@ pub fn diff_and_render_rows_with_extras(
     frame: &mut FrameScope,
     extras: Option<&RenderExtras<'_>>,
 ) {
-    let mut active = ActiveExtras { ul_color: 0, link: None };
+    let mut active = ActiveExtras {
+        ul_color: 0,
+        link: None,
+    };
 
     for row in damage {
         let row_start = row * cols;
@@ -290,7 +291,7 @@ pub fn diff_and_render_rows_with_extras(
             frame.ensure_sync_started();
             frame
                 .cursor
-                .move_to(crate::bsp::Pos::new(cells(col), cells(row)), frame.buf);
+                .move_to(crate::layout::bsp::Pos::new(cells(col), cells(row)), frame.buf);
 
             let run_start = col;
             while col < cols {
@@ -299,8 +300,7 @@ pub fn diff_and_render_rows_with_extras(
                 {
                     break;
                 }
-                let cell_flags = front_row[col].flags;
-                if front_row[col].width == 0 && (cell_flags & FLAG_WIDE_SPACER) != 0 {
+                if front_row[col].width == 0 && front_row[col].is_wide_spacer() {
                     // Wide character spacer: do not emit anything to host terminal
                     back_row[col] = front_row[col];
                     col += 1;
@@ -313,13 +313,14 @@ pub fn diff_and_render_rows_with_extras(
                 }
                 let cp = front_row[col].codepoint;
                 back_row[col] = front_row[col];
-                if (cell_flags & FLAG_GRAPHEME) != 0
+                if let CellContent::GraphemePoolId(pool_id) = front_row[col].content()
                     && let Some(ex) = extras
-                        && let Some(cluster) = ex.graphemes.get(cp as usize) {
-                            frame.buf.write_str(cluster);
-                            col += 1;
-                            continue;
-                        }
+                    && let Some(cluster) = ex.graphemes.get(pool_id)
+                {
+                    frame.buf.write_str(cluster);
+                    col += 1;
+                    continue;
+                }
                 // Direct ASCII fast-path: bypass char validation and utf8 encoding for standard 7-bit characters
                 if cp.wrapping_sub(32) <= (126 - 32) {
                     // Guarded range is 32..=126; the mask keeps the byte
@@ -349,9 +350,10 @@ pub fn diff_and_render_rows_with_extras(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cursor::PhysicalCursor;
-    use crate::pen::Pen;
-    use crate::sink::FrameBuffer;
+    use crate::term::cell::{FLAG_GRAPHEME, FLAG_HYPERLINK, FLAG_UL_COLOR};
+    use crate::term::cursor::PhysicalCursor;
+    use crate::term::pen::Pen;
+    use crate::ui::sink::FrameBuffer;
 
     #[test]
     fn test_simd_find_next_diff_col_positions() {
@@ -408,7 +410,7 @@ mod tests {
         let scope = FrameScope::begin(&mut buf, &mut cursor, &mut pen);
         let mut scope = scope;
         diff_and_render_rows(&front, &mut back, &damage, cols, &mut scope);
-        scope.finish(crate::bsp::Pos::ZERO, crate::cursor::CursorStyle::DEFAULT);
+        scope.finish(crate::layout::bsp::Pos::ZERO, crate::term::cursor::CursorStyle::DEFAULT);
 
         let out = String::from_utf8_lossy(buf.as_bytes());
         assert!(
@@ -428,7 +430,7 @@ mod tests {
         let mut buf2 = FrameBuffer::new();
         let mut scope2 = FrameScope::begin(&mut buf2, &mut cursor, &mut pen);
         diff_and_render_rows(&front, &mut back, &damage, cols, &mut scope2);
-        scope2.finish(crate::bsp::Pos::ZERO, crate::cursor::CursorStyle::DEFAULT);
+        scope2.finish(crate::layout::bsp::Pos::ZERO, crate::term::cursor::CursorStyle::DEFAULT);
         let out2 = String::from_utf8_lossy(buf2.as_bytes());
         assert!(
             !out2.contains("\x1b[?2026h"),
@@ -447,7 +449,7 @@ mod tests {
         let mut back = vec![TerminalCell::SPACE; cols];
 
         let mut c0 = TerminalCell::new('A', 0xFFFF_FFFF, 0x0000_0000);
-        c0.attr = crate::pen::attr::underline_with_style(3); // curly underline
+        c0.attr = crate::term::pen::attr::underline_with_style(3); // curly underline
         c0.flags = FLAG_UL_COLOR | FLAG_HYPERLINK;
         front[0] = c0;
 
@@ -460,7 +462,7 @@ mod tests {
         front[1] = c1;
 
         let mut ul_colors = HashMap::new();
-        ul_colors.insert((0, 0), crate::pen::color::rgb(255, 0, 0));
+        ul_colors.insert((0, 0), crate::term::pen::color::rgb(255, 0, 0));
         let mut links = HashMap::new();
         links.insert((0, 0), "https://example.com");
         let graphemes = vec!["👨‍💻".to_string()];
@@ -486,7 +488,7 @@ mod tests {
             &mut scope,
             Some(&extras),
         );
-        scope.finish(crate::bsp::Pos::ZERO, crate::cursor::CursorStyle::DEFAULT);
+        scope.finish(crate::layout::bsp::Pos::ZERO, crate::term::cursor::CursorStyle::DEFAULT);
 
         let out = String::from_utf8_lossy(buf.as_bytes());
         assert!(
@@ -501,10 +503,7 @@ mod tests {
             out.contains("\x1b]8;;https://example.com\x1b\\"),
             "Expected OSC 8 open, got {out:?}"
         );
-        assert!(
-            out.contains("👨‍💻"),
-            "Expected grapheme cluster, got {out:?}"
-        );
+        assert!(out.contains("👨‍💻"), "Expected grapheme cluster, got {out:?}");
         assert!(
             out.contains("\x1b[0m\x1b]8;;\x1b\\"),
             "Expected SGR 0 + OSC 8 close, got {out:?}"

@@ -4,7 +4,7 @@ use std::ptr::NonNull;
 use rustix::fs::{MemfdFlags, ftruncate, memfd_create};
 use rustix::mm::{Advice, MapFlags, ProtFlags, madvise, mmap, mmap_anonymous, munmap};
 
-use crate::cell::TerminalCell;
+use crate::term::cell::TerminalCell;
 
 /// Double-mapped virtual circular ring buffer.
 /// Maps physical memory twice contiguously into virtual address space,
@@ -37,11 +37,10 @@ impl Buffer {
         let total_bytes = (raw_total + page_size - 1) & !(page_size - 1);
 
         let name = c"smux_history";
-        let mfd = memfd_create(name, MemfdFlags::CLOEXEC)
-            .map_err(|e| io::Error::other(e.to_string()))?;
+        let mfd =
+            memfd_create(name, MemfdFlags::CLOEXEC).map_err(|e| io::Error::other(e.to_string()))?;
 
-        ftruncate(&mfd, total_bytes as u64)
-            .map_err(|e| io::Error::other(e.to_string()))?;
+        ftruncate(&mfd, total_bytes as u64).map_err(|e| io::Error::other(e.to_string()))?;
 
         let reserve_ptr = unsafe {
             mmap_anonymous(

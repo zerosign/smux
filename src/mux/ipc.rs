@@ -69,9 +69,9 @@ impl ControlParseError {
             ControlParseError::Missing(msg) => {
                 format!(r#"{{"status":"error","message":"{msg}"}}"#)
             }
-            ControlParseError::Unknown(name) => format!(
-                r#"{{"status":"error","message":"unknown command: {name}"}}"#
-            ),
+            ControlParseError::Unknown(name) => {
+                format!(r#"{{"status":"error","message":"unknown command: {name}"}}"#)
+            }
         }
     }
 }
@@ -96,7 +96,7 @@ pub enum ControlCommand {
     ListTree,
     Session,
     ListPanes { all: bool },
-    SplitPane { axis: crate::bsp::SplitAxis },
+    SplitPane { axis: crate::layout::bsp::SplitAxis },
     Focus { query: String },
     ClosePane { pane_id: Option<u32> },
     StashPane,
@@ -154,9 +154,9 @@ impl ControlCommand {
             },
             "split-pane" => ControlCommand::SplitPane {
                 axis: if parts.get(1) == Some(&"-v") {
-                    crate::bsp::SplitAxis::Horizontal
+                    crate::layout::bsp::SplitAxis::Horizontal
                 } else {
-                    crate::bsp::SplitAxis::Vertical
+                    crate::layout::bsp::SplitAxis::Vertical
                 },
             },
             "focus" | "focus-pane" => ControlCommand::Focus {
@@ -212,7 +212,10 @@ pub fn run_client_command(cmd_args: &[String]) -> std::io::Result<()> {
     let mut stream = UnixStream::connect(&sock_path).map_err(|e| {
         std::io::Error::new(
             std::io::ErrorKind::NotConnected,
-            format!("Cannot connect to smux socket at {}: {e}", sock_path.display()),
+            format!(
+                "Cannot connect to smux socket at {}: {e}",
+                sock_path.display()
+            ),
         )
     })?;
 
@@ -231,7 +234,7 @@ pub fn run_client_command(cmd_args: &[String]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bsp::SplitAxis;
+    use crate::layout::bsp::SplitAxis;
 
     #[test]
     fn parses_aliases_into_typed_commands() {
@@ -239,9 +242,15 @@ mod tests {
             ControlCommand::parse("choose-tree"),
             Ok(ControlCommand::ChooseTree)
         );
-        assert_eq!(ControlCommand::parse("select"), Ok(ControlCommand::ChooseTree));
+        assert_eq!(
+            ControlCommand::parse("select"),
+            Ok(ControlCommand::ChooseTree)
+        );
         assert_eq!(ControlCommand::parse("tree"), Ok(ControlCommand::ListTree));
-        assert_eq!(ControlCommand::parse("get-session"), Ok(ControlCommand::Session));
+        assert_eq!(
+            ControlCommand::parse("get-session"),
+            Ok(ControlCommand::Session)
+        );
         assert_eq!(
             ControlCommand::parse("list-panes -a"),
             Ok(ControlCommand::ListPanes { all: true })

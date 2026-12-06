@@ -132,9 +132,10 @@ impl PaneRecordStore {
                     self.root = Some(record);
                 } else {
                     if self.sub_records.len() >= 64
-                        && let Some(first_key) = self.sub_records.keys().next().cloned() {
-                            self.sub_records.remove(&first_key);
-                        }
+                        && let Some(first_key) = self.sub_records.keys().next().cloned()
+                    {
+                        self.sub_records.remove(&first_key);
+                    }
                     self.sub_records.insert(record.id.clone(), record);
                 }
             }
@@ -176,9 +177,8 @@ impl PaneRecordStore {
                 _ => {}
             }
         }
-        self.sub_records.retain(|_, r| {
-            matches!(r.state, ProgramState::Done | ProgramState::Error)
-        });
+        self.sub_records
+            .retain(|_, r| matches!(r.state, ProgramState::Done | ProgramState::Error));
     }
 
     pub fn on_full_reset(&mut self) {
@@ -290,9 +290,10 @@ pub fn parse_osc_7501(payload: &[u8]) -> Option<Osc7501Command> {
             "kind" => kind_str = Some(val),
             "progress" => {
                 if let Ok(p) = val.parse::<u8>()
-                    && p <= 100 {
-                        progress_val = Some(p);
-                    }
+                    && p <= 100
+                {
+                    progress_val = Some(p);
+                }
             }
             "app" => {
                 if val.len() <= 32

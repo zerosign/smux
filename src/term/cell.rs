@@ -21,6 +21,15 @@ pub struct TerminalCell {
 const _: () = assert!(std::mem::size_of::<TerminalCell>() == 16);
 const _: () = assert!(std::mem::align_of::<TerminalCell>() == 16);
 
+/// Decoded payload of a [`TerminalCell`]: either an inline Unicode scalar, an
+/// index into the pane's grapheme-cluster pool, or an invalid/empty scalar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CellContent {
+    Empty,
+    Char(char),
+    GraphemePoolId(usize),
+}
+
 impl TerminalCell {
     pub const SENTINEL: Self = Self {
         codepoint: u32::MAX,
@@ -36,8 +45,8 @@ impl TerminalCell {
         attr: 0,
         width: 1,
         flags: 0,
-        fg_color: crate::pen::color::DEFAULT_FG_UI,
-        bg_color: crate::pen::color::DEFAULT_BG,
+        fg_color: crate::term::pen::color::DEFAULT_FG_UI,
+        bg_color: crate::term::pen::color::DEFAULT_BG,
     };
 
     #[must_use]
@@ -64,6 +73,56 @@ impl TerminalCell {
         spacer.width = 0;
         spacer.flags = FLAG_WIDE_SPACER;
         spacer
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_wide_spacer(&self) -> bool {
+        (self.flags & FLAG_WIDE_SPACER) != 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_blank(&self) -> bool {
+        (self.codepoint == 0 || self.codepoint == 32) && self.flags == 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_grapheme_cluster(&self) -> bool {
+        (self.flags & FLAG_GRAPHEME) != 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn has_ul_color(&self) -> bool {
+        (self.flags & FLAG_UL_COLOR) != 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn has_hyperlink(&self) -> bool {
+        (self.flags & FLAG_HYPERLINK) != 0
+    }
+
+    /// Decodes `self.codepoint` according to `FLAG_GRAPHEME` (inline `char` vs.
+    /// grapheme pool index) so callers never inspect the raw bitfield directly.
+    #[inline]
+    #[must_use]
+    pub const fn content(&self) -> CellContent {
+        if self.is_grapheme_cluster() {
+            CellContent::GraphemePoolId(self.codepoint as usize)
+        } else if let Some(ch) = char::from_u32(self.codepoint) {
+            CellContent::Char(ch)
+        } else {
+            CellContent::Empty
+        }
+    }
+
+    #[inline]
+    pub const fn set_grapheme_pool_id(&mut self, pool_id: u32) {
+        self.codepoint = pool_id;
+        self.flags |= FLAG_GRAPHEME;
     }
 }
 
@@ -100,7 +159,6 @@ pub fn char_cells(c: char) -> usize {
 pub fn text_cells(text: &str) -> usize {
     text.chars().map(char_cells).sum()
 }
-
 
 /// Leftmost cell of the wide pair covering `col` (or `col` when standalone).
 #[inline]

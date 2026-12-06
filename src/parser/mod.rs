@@ -414,12 +414,7 @@ impl SmuxParser {
         }
     }
 
-    fn step_ground<H: TerminalHandler>(
-        &mut self,
-        bytes: &[u8],
-        i: &mut usize,
-        handler: &mut H,
-    ) {
+    fn step_ground<H: TerminalHandler>(&mut self, bytes: &[u8], i: &mut usize, handler: &mut H) {
         let len = bytes.len();
         let run = scan_ascii_run(&bytes[*i..]);
         if run > 0 {

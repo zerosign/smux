@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
-use crate::bsp::GridPos;
-use crate::osc_7501::{PaneRecordStore, parse_osc_7501};
+use crate::layout::bsp::GridPos;
+use crate::mux::osc_7501::{PaneRecordStore, parse_osc_7501};
 
 use super::ReplySink;
 use super::extras::CellExtras;
@@ -63,9 +63,9 @@ impl HostBridge {
     pub(super) fn arm_sixel(
         &mut self,
         payload: &[u8],
-        pos: crate::bsp::GridPos,
-        screen: crate::bsp::GridSize,
-        cell_px: crate::bsp::CellPx,
+        pos: crate::layout::bsp::GridPos,
+        screen: crate::layout::bsp::GridSize,
+        cell_px: crate::layout::bsp::CellPx,
     ) {
         self.sixel.arm_from_payload(payload, pos, screen, cell_px);
     }
@@ -76,12 +76,11 @@ impl HostBridge {
     pub(super) fn arm_graphics(
         &mut self,
         header: &[u8],
-        pos: crate::bsp::GridPos,
-        screen: crate::bsp::GridSize,
-        cell_px: crate::bsp::CellPx,
+        pos: crate::layout::bsp::GridPos,
+        screen: crate::layout::bsp::GridSize,
+        cell_px: crate::layout::bsp::CellPx,
     ) {
-        self.graphics
-            .note_place(header, pos, screen, cell_px);
+        self.graphics.note_place(header, pos, screen, cell_px);
     }
 
     #[inline]
@@ -109,14 +108,14 @@ impl HostBridge {
     }
 
     #[inline]
-    pub fn take_graphics_touched_rows(&mut self) -> crate::damage::DamageTracker {
+    pub fn take_graphics_touched_rows(&mut self) -> crate::term::damage::DamageTracker {
         self.graphics.take_touched_rows()
     }
 
     /// Pane-local rect currently carrying forwarded Sixel pixels (docs/63).
     #[inline]
     #[must_use]
-    pub fn sixel_overlay(&self) -> Option<crate::bsp::Rect> {
+    pub fn sixel_overlay(&self) -> Option<crate::layout::bsp::Rect> {
         self.sixel.overlay()
     }
 
@@ -129,7 +128,7 @@ impl HostBridge {
     }
 
     #[inline]
-    pub fn take_sixel_touched_rows(&mut self) -> crate::damage::DamageTracker {
+    pub fn take_sixel_touched_rows(&mut self) -> crate::term::damage::DamageTracker {
         self.sixel.take_touched_rows()
     }
 
@@ -171,7 +170,7 @@ impl HostBridge {
     /// Exhaustive inside each owner, so a third pixel source must state what
     /// detach/resize/focus mean for it.
     #[inline]
-    pub fn note_tree_event(&mut self, ev: crate::tree_event::TreeEvent) {
+    pub fn note_tree_event(&mut self, ev: crate::mux::tree_event::TreeEvent) {
         self.sixel.note_tree_event(ev);
         self.graphics.note_tree_event(ev);
     }
@@ -290,7 +289,11 @@ impl<R: ReplySink> OscHandler<'_, R> {
                 .and_then(|v| v.parse::<u8>().ok())
                 .unwrap_or(0)
                 .min(100);
-            self.host.osc9_progress = if state == 0 { None } else { Some((state, progress)) };
+            self.host.osc9_progress = if state == 0 {
+                None
+            } else {
+                Some((state, progress))
+            };
             return;
         }
         let numeric_family =
@@ -382,9 +385,10 @@ impl<R: ReplySink> OscHandler<'_, R> {
             7 => {
                 // OSC 7: Current Working Directory (\x1b]7;file://hostname/path\x1b\)
                 if let Ok(uri) = std::str::from_utf8(payload)
-                    && let Some(path) = parse_osc_7_path(uri) {
-                        self.host.cwd = Some(path);
-                    }
+                    && let Some(path) = parse_osc_7_path(uri)
+                {
+                    self.host.cwd = Some(path);
+                }
             }
             8 => {
                 // OSC 8: Hyperlinks (\x1b]8;<params>;<uri>\x1b\)
@@ -448,15 +452,13 @@ impl<R: ReplySink> OscHandler<'_, R> {
                     self.reply.write_reply(b"\x1b]10;rgb:ffff/ffff/ffff\x1b\\");
                 }
             }
-            11
-                if payload == b"?" => {
-                    let (r, g, b) =
-                        crate::pen::color::unpack_rgb(self.cursor.pen.bg).unwrap_or((0, 0, 0));
-                    let response = format!(
-                        "\x1b]11;rgb:{r:02x}{r:02x}/{g:02x}{g:02x}/{b:02x}{b:02x}\x1b\\"
-                    );
-                    self.reply.write_reply(response.as_bytes());
-                }
+            11 if payload == b"?" => {
+                let (r, g, b) =
+                    crate::term::pen::color::unpack_rgb(self.cursor.pen.bg).unwrap_or((0, 0, 0));
+                let response =
+                    format!("\x1b]11;rgb:{r:02x}{r:02x}/{g:02x}{g:02x}/{b:02x}{b:02x}\x1b\\");
+                self.reply.write_reply(response.as_bytes());
+            }
             _ => {}
         }
     }

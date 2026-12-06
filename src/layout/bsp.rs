@@ -1,4 +1,4 @@
-use crate::geom::cells;
+use crate::layout::geom::cells;
 
 pub type NodeId = usize;
 pub const NULL_NODE: NodeId = usize::MAX;
@@ -101,7 +101,6 @@ impl CellPx {
             size.height.saturating_mul(self.height as usize),
         )
     }
-
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -124,7 +123,7 @@ impl GridPos {
     #[inline]
     #[must_use]
     pub fn to_pos(self) -> Pos {
-        Pos::new(crate::geom::cells(self.col), crate::geom::cells(self.row))
+        Pos::new(crate::layout::geom::cells(self.col), crate::layout::geom::cells(self.row))
     }
 }
 
@@ -197,6 +196,79 @@ impl Rect {
     #[must_use]
     pub const fn contains(self, col: u16, row: u16) -> bool {
         col >= self.x && col < self.right() && row >= self.y && row < self.bottom()
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn contains_1based(self, col_1based: u16, row_1based: u16) -> bool {
+        col_1based > self.x
+            && col_1based <= self.right()
+            && row_1based > self.y
+            && row_1based <= self.bottom()
+    }
+
+    /// Directional focus score from `self` to `candidate` along `(dir_x, dir_y)`.
+    /// Returns `None` if `candidate` is not in that direction; lower is better.
+    #[must_use]
+    pub fn directional_focus_cost(self, candidate: Rect, dir_x: i32, dir_y: i32) -> Option<i64> {
+        #[inline]
+        fn axis_focus_cost(
+            cur_main: (u16, u16),
+            cur_cross: (u16, u16),
+            cand_main: (u16, u16),
+            cand_cross: (u16, u16),
+            forward: bool,
+        ) -> Option<i64> {
+            let cur_center = i32::from(cur_main.0) + i32::from(cur_main.1) / 2;
+            let cand_center = i32::from(cand_main.0) + i32::from(cand_main.1) / 2;
+            let in_dir = if forward {
+                cand_main.0 > cur_main.0 && cand_center > cur_center
+            } else {
+                cand_main.0 + cand_main.1 <= cur_main.0 + cur_main.1 && cand_center < cur_center
+            };
+            if !in_dir {
+                return None;
+            }
+            let edge_dist = i64::from(if forward {
+                cand_main.0.saturating_sub(cur_main.0 + cur_main.1)
+            } else {
+                cur_main.0.saturating_sub(cand_main.0 + cand_main.1)
+            });
+
+            let cur_end = cur_cross.0 + cur_cross.1;
+            let cand_end = cand_cross.0 + cand_cross.1;
+            let overlap = cur_end
+                .min(cand_end)
+                .saturating_sub(cur_cross.0.max(cand_cross.0));
+            if overlap > 0 {
+                Some(edge_dist * 10 - i64::from(overlap))
+            } else {
+                let gap = i64::from(if cand_cross.0 >= cur_end {
+                    cand_cross.0 - cur_end
+                } else {
+                    cur_cross.0 - cand_end
+                });
+                Some(100_000 + edge_dist * 10 + gap * 100)
+            }
+        }
+
+        match (dir_x, dir_y) {
+            (-1 | 1, 0) => axis_focus_cost(
+                (self.x, self.width),
+                (self.y, self.height),
+                (candidate.x, candidate.width),
+                (candidate.y, candidate.height),
+                dir_x > 0,
+            ),
+            (0, -1 | 1) => axis_focus_cost(
+                (self.y, self.height),
+                (self.x, self.width),
+                (candidate.y, candidate.height),
+                (candidate.x, candidate.width),
+                dir_y > 0,
+            ),
+            _ => None,
+        }
     }
 
     /// Clips `self` to stay within `bounds`.
@@ -309,8 +381,8 @@ impl SplitRatio {
         if total == 0 {
             return Self::HALF;
         }
-        let parts = (u32::from(cells) * u32::from(Self::DENOM) + u32::from(total) / 2)
-            / u32::from(total);
+        let parts =
+            (u32::from(cells) * u32::from(Self::DENOM) + u32::from(total) / 2) / u32::from(total);
         Self(u16::try_from(parts).unwrap_or(u16::MAX).min(Self::DENOM))
     }
 
@@ -350,6 +422,41 @@ impl SplitAxis {
         let rect = area.as_rect();
         let (_, second) = rect.split_with_divider(self, SplitRatio::HALF);
         second.grid_size()
+    }
+
+    /// Computes a clamped `SplitRatio` from a 0-based pointer position `(col_0, row_0)`
+    /// dragging the divider inside `bounds`, or `None` if `bounds` is too small.
+    #[must_use]
+    pub fn drag_ratio(self, bounds: Rect, col_0: u16, row_0: u16) -> Option<SplitRatio> {
+        let (available, offset, min_cells) = match self {
+            SplitAxis::Vertical => (
+                bounds.width.saturating_sub(1),
+                col_0.saturating_sub(bounds.x),
+                4,
+            ),
+            SplitAxis::Horizontal => (
+                bounds.height.saturating_sub(1),
+                row_0.saturating_sub(bounds.y),
+                2,
+            ),
+        };
+        (available >= min_cells * 2).then(|| {
+            SplitRatio::from_cells(offset.clamp(min_cells, available - min_cells), available)
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SplitDivider {
+    pub rect: Rect,
+    pub is_active: bool,
+}
+
+#[inline]
+const fn divider_rect(axis: SplitAxis, left_rect: Rect, split_rect: Rect) -> Rect {
+    match axis {
+        SplitAxis::Vertical => Rect::new(left_rect.right(), split_rect.y, 1, split_rect.height),
+        SplitAxis::Horizontal => Rect::new(split_rect.x, left_rect.bottom(), split_rect.width, 1),
     }
 }
 
@@ -751,22 +858,46 @@ impl BspArena {
                     return Some(res);
                 }
 
-                match split_axis {
-                    SplitAxis::Vertical => {
-                        let div_col = left_rect.x + left_rect.width;
-                        if col == div_col && row >= rect.y && row < rect.y + rect.height {
-                            return Some((node_idx, split_axis));
-                        }
-                    }
-                    SplitAxis::Horizontal => {
-                        let div_row = left_rect.y + left_rect.height;
-                        if row == div_row && col >= rect.x && col < rect.x + rect.width {
-                            return Some((node_idx, split_axis));
-                        }
-                    }
+                if divider_rect(split_axis, left_rect, *rect).contains(col, row) {
+                    return Some((node_idx, split_axis));
                 }
                 None
             }
+        }
+    }
+
+    pub fn for_each_divider(&self, active_pane_id: u32, mut f: impl FnMut(SplitDivider)) {
+        if self.root != NULL_NODE {
+            self.visit_dividers(self.root, active_pane_id, &mut f);
+        }
+    }
+
+    fn visit_dividers(
+        &self,
+        node_id: NodeId,
+        active_pane_id: u32,
+        f: &mut impl FnMut(SplitDivider),
+    ) {
+        if node_id >= self.nodes.len() {
+            return;
+        }
+        if let BspNode::Split {
+            axis,
+            left,
+            right,
+            rect,
+            ..
+        } = &self.nodes[node_id]
+        {
+            let left_rect = self.nodes[*left].rect();
+            let is_active =
+                self.contains_pane(*left, active_pane_id) || self.contains_pane(*right, active_pane_id);
+            f(SplitDivider {
+                rect: divider_rect(*axis, left_rect, *rect),
+                is_active,
+            });
+            self.visit_dividers(*left, active_pane_id, f);
+            self.visit_dividers(*right, active_pane_id, f);
         }
     }
 
@@ -822,37 +953,34 @@ impl BspArena {
             if let BspNode::Split {
                 axis, ratio, rect, ..
             } = self.nodes[parent_idx]
-                && axis == target_axis {
-                    let available = match axis {
-                        SplitAxis::Vertical => rect.width.saturating_sub(1),
-                        SplitAxis::Horizontal => rect.height.saturating_sub(1),
-                    };
-                    let min_cells = match axis {
-                        SplitAxis::Vertical => 4,
-                        SplitAxis::Horizontal => 2,
-                    };
-                    if available < 2 * min_cells {
-                        return false;
-                    }
-
-                    // `delta` is a CELL count, so the edit is done in cells
-                    // and converted to a ratio once. Applying it to the stored
-                    // ratio instead (the old float path) adjusts a quantity
-                    // that only approximates the pane's real width: "resize by
-                    // 10" drifted by whatever the ratio representation error
-                    // happened to be.
-                    let current = ratio.cells(available);
-                    let target = match dir {
-                        ResizeDirection::Right | ResizeDirection::Down => {
-                            current.saturating_add(delta)
-                        }
-                        ResizeDirection::Left | ResizeDirection::Up => {
-                            current.saturating_sub(delta)
-                        }
-                    };
-                    self.set_split_ratio(parent_idx, SplitRatio::from_cells(target, available));
-                    return true;
+                && axis == target_axis
+            {
+                let available = match axis {
+                    SplitAxis::Vertical => rect.width.saturating_sub(1),
+                    SplitAxis::Horizontal => rect.height.saturating_sub(1),
+                };
+                let min_cells = match axis {
+                    SplitAxis::Vertical => 4,
+                    SplitAxis::Horizontal => 2,
+                };
+                if available < 2 * min_cells {
+                    return false;
                 }
+
+                // `delta` is a CELL count, so the edit is done in cells
+                // and converted to a ratio once. Applying it to the stored
+                // ratio instead (the old float path) adjusts a quantity
+                // that only approximates the pane's real width: "resize by
+                // 10" drifted by whatever the ratio representation error
+                // happened to be.
+                let current = ratio.cells(available);
+                let target = match dir {
+                    ResizeDirection::Right | ResizeDirection::Down => current.saturating_add(delta),
+                    ResizeDirection::Left | ResizeDirection::Up => current.saturating_sub(delta),
+                };
+                self.set_split_ratio(parent_idx, SplitRatio::from_cells(target, available));
+                return true;
+            }
             curr = parent_idx;
         }
 
@@ -953,11 +1081,15 @@ mod tests {
             vec![(1, Rect::new(0, 0, 120, 40))]
         );
 
-        let (r1, r2) = arena.split_pane(1, 2, SplitAxis::Horizontal, SplitRatio::HALF).unwrap();
+        let (r1, r2) = arena
+            .split_pane(1, 2, SplitAxis::Horizontal, SplitRatio::HALF)
+            .unwrap();
         assert_eq!(r1, Rect::new(0, 0, 120, 20));
         assert_eq!(r2, Rect::new(0, 21, 120, 19));
 
-        let (r2_new, r3) = arena.split_pane(2, 3, SplitAxis::Vertical, SplitRatio::HALF).unwrap();
+        let (r2_new, r3) = arena
+            .split_pane(2, 3, SplitAxis::Vertical, SplitRatio::HALF)
+            .unwrap();
         assert_eq!(r2_new, Rect::new(0, 21, 60, 19));
         assert_eq!(r3, Rect::new(61, 21, 59, 19));
 
@@ -978,7 +1110,9 @@ mod tests {
     #[test]
     fn test_bsp_divider_hit_testing_and_resizing() {
         let mut arena = BspArena::new(1, Rect::new(0, 0, 120, 40));
-        let (r1, r2) = arena.split_pane(1, 2, SplitAxis::Vertical, SplitRatio::HALF).unwrap();
+        let (r1, r2) = arena
+            .split_pane(1, 2, SplitAxis::Vertical, SplitRatio::HALF)
+            .unwrap();
         // r1: (0, 0, 60, 40), r2: (61, 0, 59, 40) -> vertical divider at col 60
         assert_eq!(r1.width, 60);
         assert_eq!(r2.x, 61);
@@ -1011,7 +1145,9 @@ mod tests {
     #[test]
     fn test_toggle_split_axis_horizontal_to_vertical_and_back() {
         let mut arena = BspArena::new(1, Rect::new(0, 0, 120, 40));
-        let (r1, r2) = arena.split_pane(1, 2, SplitAxis::Horizontal, SplitRatio::HALF).unwrap();
+        let (r1, r2) = arena
+            .split_pane(1, 2, SplitAxis::Horizontal, SplitRatio::HALF)
+            .unwrap();
         assert_eq!(r1, Rect::new(0, 0, 120, 20));
         assert_eq!(r2, Rect::new(0, 21, 120, 19));
         assert_eq!(arena.parent_split_axis(1), Some(SplitAxis::Horizontal));
@@ -1038,7 +1174,9 @@ mod tests {
     #[test]
     fn test_swap_sibling_panes() {
         let mut arena = BspArena::new(1, Rect::new(0, 0, 120, 40));
-        arena.split_pane(1, 2, SplitAxis::Vertical, SplitRatio::HALF).unwrap();
+        arena
+            .split_pane(1, 2, SplitAxis::Vertical, SplitRatio::HALF)
+            .unwrap();
 
         let rects = arena.collect_leaf_rects();
         assert_eq!(rects[0], (1, Rect::new(0, 0, 60, 40)));
@@ -1056,7 +1194,9 @@ mod tests {
     fn test_toggle_split_axis_too_small_guard() {
         // Create an arena that is very narrow (only 2 columns wide)
         let mut arena = BspArena::new(1, Rect::new(0, 0, 2, 40));
-        arena.split_pane(1, 2, SplitAxis::Horizontal, SplitRatio::HALF).unwrap();
+        arena
+            .split_pane(1, 2, SplitAxis::Horizontal, SplitRatio::HALF)
+            .unwrap();
 
         // Toggling to Vertical requires at least 3 columns (available >= 2)
         let res = arena.toggle_split_axis(1);

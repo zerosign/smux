@@ -3,8 +3,8 @@ use rustix::io::{Errno, write, writev};
 use std::io::{self, IoSlice};
 use std::os::fd::OwnedFd;
 
-use crate::cursor::{CursorStyle, PhysicalCursor};
-use crate::pen::Pen;
+use crate::term::cursor::{CursorStyle, PhysicalCursor};
+use crate::term::pen::Pen;
 
 pub struct FrameBuffer {
     buf: Vec<u8>,
@@ -202,18 +202,18 @@ impl<'a> FrameScope<'a> {
         }
     }
 
-    pub fn write_sixel(&mut self, pos: crate::bsp::Pos, data: &[u8]) {
+    pub fn write_sixel(&mut self, pos: crate::layout::bsp::Pos, data: &[u8]) {
         self.ensure_sync_started();
         self.buf.write_cursor_move(pos.row + 1, pos.col + 1);
         self.buf.extend_from_slice(data);
         self.cursor.invalidate();
     }
 
-    pub fn finish(mut self, target_pos: crate::bsp::Pos, target_style: CursorStyle) {
+    pub fn finish(mut self, target_pos: crate::layout::bsp::Pos, target_style: CursorStyle) {
         self.finish_internal(target_pos, target_style);
     }
 
-    fn finish_internal(&mut self, target_pos: crate::bsp::Pos, target_style: CursorStyle) {
+    fn finish_internal(&mut self, target_pos: crate::layout::bsp::Pos, target_style: CursorStyle) {
         if self.finished {
             return;
         }
@@ -230,7 +230,7 @@ impl<'a> FrameScope<'a> {
 
 impl Drop for FrameScope<'_> {
     fn drop(&mut self) {
-        self.finish_internal(crate::bsp::Pos::ZERO, CursorStyle::DEFAULT);
+        self.finish_internal(crate::layout::bsp::Pos::ZERO, CursorStyle::DEFAULT);
     }
 }
 
@@ -246,7 +246,7 @@ fn push_decimal(buf: &mut Vec<u8>, mut n: u32) {
     let mut i = digits.len();
     loop {
         i -= 1;
-        digits[i] = b'0' + crate::geom::param32(n % 10);
+        digits[i] = b'0' + crate::layout::geom::param32(n % 10);
         n /= 10;
         if n == 0 {
             break;
@@ -310,7 +310,7 @@ impl HostStdout {
                 Ok(0) => break,
                 Ok(n) => slice = &slice[n..],
                 // Partial write: the loop condition re-issues on the remainder.
-                Err(Errno::AGAIN | Errno::INTR) => {},
+                Err(Errno::AGAIN | Errno::INTR) => {}
                 Err(e) => return Err(e.into()),
             }
         }
@@ -343,9 +343,6 @@ mod tests {
     fn rgb_components_are_never_truncated() {
         let mut frame = FrameBuffer::new();
         frame.write_rgb_fg(9999, 0, 255);
-        assert_eq!(
-            String::from_utf8_lossy(&frame.buf),
-            "\x1b[38;2;9999;0;255m"
-        );
+        assert_eq!(String::from_utf8_lossy(&frame.buf), "\x1b[38;2;9999;0;255m");
     }
 }

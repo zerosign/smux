@@ -23,7 +23,7 @@
 //!   sources) — unreachable through foot, kept as a guard.
 
 /// CSI 200 ~ — start of a bracketed paste.
-use crate::geom::{count};
+use crate::layout::geom::count;
 pub const PASTE_START: &[u8; 6] = b"\x1b[200~";
 /// CSI 201 ~ — end of a bracketed paste.
 pub const PASTE_END: &[u8; 6] = b"\x1b[201~";
@@ -172,7 +172,8 @@ impl PasteFramer {
         loop {
             if self.in_paste {
                 self.pending.extend_from_slice(&buf); // keep ALL bytes: no per-read loss
-                if let Some(i) = Self::find_subslice_from(&self.pending, self.scan_from, PASTE_END) {
+                if let Some(i) = Self::find_subslice_from(&self.pending, self.scan_from, PASTE_END)
+                {
                     // CONFIRMED: content joins the linear buffer as one
                     // annotated span; everything after the marker keeps
                     // scanning in stream order.
@@ -188,10 +189,7 @@ impl PasteFramer {
                 } else {
                     // The end marker may be split across reads: rescan the
                     // last 5 bytes (max marker prefix) on the next chunk.
-                    self.scan_from = self
-                        .pending
-                        .len()
-                        .saturating_sub(PASTE_END.len() - 1);
+                    self.scan_from = self.pending.len().saturating_sub(PASTE_END.len() - 1);
                     return Some(framed);
                 }
             } else if let Some(i) = Self::find_subslice_from(&buf, 0, PASTE_START) {
@@ -292,10 +290,7 @@ impl PasteFlush {
     /// would spin the event loop.
     pub fn take_expirations(&self) {
         let mut expirations = 0u64;
-        let _ = rustix::io::read(
-            &self.fd,
-            bytemuck::bytes_of_mut(&mut expirations),
-        );
+        let _ = rustix::io::read(&self.fd, bytemuck::bytes_of_mut(&mut expirations));
     }
 
     fn set_interval(&mut self, interval_ns: i64) {
@@ -338,7 +333,10 @@ mod tests {
         assert_eq!(r.bytes, b"abXYcd".to_vec());
         assert_eq!(r.spans, vec![PasteSpan::new(2, 4)]);
         assert_eq!(r.paste(r.spans[0]), b"XY");
-        assert_eq!(r.units().collect::<Vec<_>>(), vec![(PasteSpan::new(2, 4), b"XY".as_slice())]);
+        assert_eq!(
+            r.units().collect::<Vec<_>>(),
+            vec![(PasteSpan::new(2, 4), b"XY".as_slice())]
+        );
         assert!(!f.in_paste());
     }
 
@@ -380,7 +378,9 @@ mod tests {
     #[test]
     fn two_pastes_in_one_chunk_ordered_spans() {
         let mut f = PasteFramer::default();
-        let r = f.ingest(b"k1\x1b[200~A\x1b[201~m\x1b[200~BB\x1b[201~k2").unwrap();
+        let r = f
+            .ingest(b"k1\x1b[200~A\x1b[201~m\x1b[200~BB\x1b[201~k2")
+            .unwrap();
         assert_eq!(r.bytes, b"k1AmBBk2".to_vec());
         assert_eq!(r.spans, vec![PasteSpan::new(2, 3), PasteSpan::new(4, 6)]);
         let units: Vec<_> = r.units().map(|(_, u)| u.to_vec()).collect();

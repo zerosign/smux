@@ -1,6 +1,7 @@
 use super::sgr::xterm_256_to_rgb;
 use super::*;
-use crate::bsp::{CellPx, GridPos, GridSize};
+use crate::ui::compositor::Viewport;
+use crate::layout::bsp::{CellPx, GridPos, GridSize};
 use crate::parser::SmuxParser;
 use std::os::fd::AsRawFd;
 
@@ -372,9 +373,9 @@ fn test_vte_ris_and_decstr() {
 
     // Test DECSC (\x1b7) saves pen and DECRC (\x1b8) restores pen
     parser.advance(&mut dispatcher, b"\x1b[31m\x1b7\x1b[32m");
-    assert_eq!(dispatcher.grid.cursor.pen.fg, crate::pen::color::ansi(2)); // Green
+    assert_eq!(dispatcher.grid.cursor.pen.fg, crate::term::pen::color::ansi(2)); // Green
     parser.advance(&mut dispatcher, b"\x1b8");
-    assert_eq!(dispatcher.grid.cursor.pen.fg, crate::pen::color::ansi(1)); // Red restored
+    assert_eq!(dispatcher.grid.cursor.pen.fg, crate::term::pen::color::ansi(1)); // Red restored
 }
 
 #[test]
@@ -485,18 +486,18 @@ fn test_vte_sgr_empty_param_reset_and_bce() {
     // 1. Set TrueColor BG (e.g. #27272E) and reverse video
     parser.advance(&mut dispatcher, b"\x1b[7;48;2;39;39;46m");
     assert_eq!(
-        dispatcher.grid.cursor.pen.attr & crate::pen::attr::REVERSE,
-        crate::pen::attr::REVERSE
+        dispatcher.grid.cursor.pen.attr & crate::term::pen::attr::REVERSE,
+        crate::term::pen::attr::REVERSE
     );
     assert_eq!(
         dispatcher.grid.cursor.pen.bg,
-        crate::pen::color::rgb(39, 39, 46)
+        crate::term::pen::color::rgb(39, 39, 46)
     );
 
     // 2. Erase line (EL 0) should erase with active pen bg (BCE)
     parser.advance(&mut dispatcher, b"\x1b[K");
     let erased_cell = dispatcher.grid.screen.cells[0];
-    assert_eq!(erased_cell.bg_color, crate::pen::color::rgb(39, 39, 46));
+    assert_eq!(erased_cell.bg_color, crate::term::pen::color::rgb(39, 39, 46));
 
     // 3. Reset via empty \x1b[m (omitted parameter)
     parser.advance(&mut dispatcher, b"\x1b[m");
@@ -530,35 +531,35 @@ fn test_vte_truecolor_colon_and_semicolon_syntax() {
     parser.advance(&mut dispatcher, b"\x1b[38;2;100;150;200m");
     assert_eq!(
         dispatcher.grid.cursor.pen.fg,
-        crate::pen::color::rgb(100, 150, 200)
+        crate::term::pen::color::rgb(100, 150, 200)
     );
 
     // 2. Colon TrueColor FG with empty color space: 38:2::r:g:b (ITU T.416)
     parser.advance(&mut dispatcher, b"\x1b[38:2::10:20:30m");
     assert_eq!(
         dispatcher.grid.cursor.pen.fg,
-        crate::pen::color::rgb(10, 20, 30)
+        crate::term::pen::color::rgb(10, 20, 30)
     );
 
     // 3. Colon TrueColor FG without color space: 38:2:r:g:b
     parser.advance(&mut dispatcher, b"\x1b[38:2:50:60:70m");
     assert_eq!(
         dispatcher.grid.cursor.pen.fg,
-        crate::pen::color::rgb(50, 60, 70)
+        crate::term::pen::color::rgb(50, 60, 70)
     );
 
     // 4. Colon TrueColor BG: 48:2::r:g:b
     parser.advance(&mut dispatcher, b"\x1b[48:2::80:90:100m");
     assert_eq!(
         dispatcher.grid.cursor.pen.bg,
-        crate::pen::color::rgb(80, 90, 100)
+        crate::term::pen::color::rgb(80, 90, 100)
     );
 
     // 5. Colon 256-color FG: 38:5:idx
     parser.advance(&mut dispatcher, b"\x1b[38:5:196m");
     assert_eq!(
         dispatcher.grid.cursor.pen.fg,
-        crate::pen::color::indexed256(196)
+        crate::term::pen::color::indexed256(196)
     );
 }
 
@@ -739,8 +740,8 @@ fn test_vte_rep_sgr_undercurl_and_osc_8_9_133_777() {
     // SGR 4:3 (curly underline) + SGR 58;2;255;0;0 (red underline color)
     parser.advance(&mut dispatcher, b"\x1b[4:3;58;2;255;0;0mX\x1b[59;24m");
     let c = dispatcher.grid.cell(0, 5);
-    assert_eq!(crate::pen::attr::underline_style(c.attr), 3);
-    assert_ne!(c.attr & crate::pen::attr::UNDERLINE, 0);
+    assert_eq!(crate::term::pen::attr::underline_style(c.attr), 3);
+    assert_ne!(c.attr & crate::term::pen::attr::UNDERLINE, 0);
     assert_eq!(dispatcher.grid.extras.ul_color(), 0);
 
     // OSC 8, OSC 9;4, OSC 133, OSC 777
@@ -962,7 +963,7 @@ fn test_vte_sixel_dcs_and_mode_2027_grapheme_clustering() {
     parser.advance(&mut dispatcher, "\x1b[?2027h👨\u{200D}💻".as_bytes());
     assert!(dispatcher.grid.modes.grapheme_clustering());
     let c = dispatcher.grid.cell(0, 0);
-    assert_ne!(c.flags & crate::cell::FLAG_GRAPHEME, 0);
+    assert_ne!(c.flags & crate::term::cell::FLAG_GRAPHEME, 0);
     assert_eq!(
         dispatcher.grid.extras.grapheme_pool()[c.codepoint as usize],
         "👨\u{200D}💻"
@@ -1097,7 +1098,7 @@ fn test_vs16_promotion_basic() {
     assert_eq!(grid.cell(0, 0).codepoint, 'a' as u32);
     assert_eq!(grid.cell(0, 1).codepoint, 0x26A0);
     assert_eq!(grid.cell(0, 1).width, 2, "VS16 must promote base to wide");
-    assert_eq!(grid.cell(0, 2).flags, crate::cell::FLAG_WIDE_SPACER);
+    assert_eq!(grid.cell(0, 2).flags, crate::term::cell::FLAG_WIDE_SPACER);
     assert_eq!(grid.cell(0, 2).width, 0);
     assert_eq!(grid.cell(0, 3).codepoint, 'b' as u32);
     assert_eq!(grid.cursor_pos().col, 4);
@@ -1135,7 +1136,7 @@ fn test_vs16_after_wide_noop() {
     // VS16 after an already-wide (Emoji_Presentation) base: no double promotion.
     let (grid, _, _) = feed_streams(20, 5, &["\u{2705}\u{FE0F}"]);
     assert_eq!(grid.cell(0, 0).width, 2);
-    assert_eq!(grid.cell(0, 1).flags, crate::cell::FLAG_WIDE_SPACER);
+    assert_eq!(grid.cell(0, 1).flags, crate::term::cell::FLAG_WIDE_SPACER);
     assert_eq!(grid.cell(0, 2).codepoint, 0);
     assert_eq!(
         grid.cursor_pos().col,
@@ -1149,7 +1150,7 @@ fn test_vs16_keycap_promotion() {
     // "#️⃣": FE0F promotes '#', U+20E3 (zero-width) is then ignored.
     let (grid, _, _) = feed_streams(20, 5, &["#\u{FE0F}\u{20E3}x"]);
     assert_eq!(grid.cell(0, 0).width, 2);
-    assert_eq!(grid.cell(0, 1).flags, crate::cell::FLAG_WIDE_SPACER);
+    assert_eq!(grid.cell(0, 1).flags, crate::term::cell::FLAG_WIDE_SPACER);
     assert_eq!(grid.cell(0, 2).codepoint, 'x' as u32);
     assert_eq!(grid.cursor_pos().col, 3);
 }
@@ -1171,8 +1172,8 @@ fn test_vs16_mode2027_anchor_promotion() {
     let (grid, _, _) = feed_streams(20, 5, &["\x1b[?2027h\u{26A0}\u{FE0F}x"]);
     let anchor = grid.cell(0, 0);
     assert_eq!(
-        anchor.flags & crate::cell::FLAG_GRAPHEME,
-        crate::cell::FLAG_GRAPHEME
+        anchor.flags & crate::term::cell::FLAG_GRAPHEME,
+        crate::term::cell::FLAG_GRAPHEME
     );
     assert_eq!(
         anchor.width, 2,
@@ -1182,7 +1183,7 @@ fn test_vs16_mode2027_anchor_promotion() {
         grid.grapheme_pool()[anchor.codepoint as usize],
         "\u{26A0}\u{FE0F}"
     );
-    assert_eq!(grid.cell(0, 1).flags, crate::cell::FLAG_WIDE_SPACER);
+    assert_eq!(grid.cell(0, 1).flags, crate::term::cell::FLAG_WIDE_SPACER);
     assert_eq!(grid.cell(0, 2).codepoint, 'x' as u32);
     assert_eq!(grid.cursor_pos().col, 3);
 }
@@ -1192,7 +1193,7 @@ fn test_vs16_mode2027_stale_anchor_guard() {
     // CUP between base and VS16: append must NOT write the off-cursor anchor.
     let (grid, _, _) = feed_streams(20, 5, &["\x1b[?2027h\u{26A0}\x1b[1;10H\u{FE0F}"]);
     assert_eq!(grid.cell(0, 0).width, 1, "stale anchor stays untouched");
-    assert_eq!(grid.cell(0, 0).flags & crate::cell::FLAG_GRAPHEME, 0);
+    assert_eq!(grid.cell(0, 0).flags & crate::term::cell::FLAG_GRAPHEME, 0);
     assert_eq!(grid.cell(0, 9).codepoint, 0);
     assert_eq!(grid.cursor_pos().col, 9);
 }
@@ -1235,7 +1236,7 @@ fn test_ed0_preserves_wide_row_mask() {
         assert_eq!(dispatcher.grid.cell(0, 0).width, 2);
         assert_eq!(
             dispatcher.grid.cell(0, 1).flags,
-            crate::cell::FLAG_WIDE_SPACER
+            crate::term::cell::FLAG_WIDE_SPACER
         );
         assert_eq!(dispatcher.grid.cell(0, 2).codepoint, 'x' as u32);
         // Bulk ASCII after the erased zone: fast fill must not clobber cols 0..2.
@@ -1247,7 +1248,7 @@ fn test_ed0_preserves_wide_row_mask() {
         );
         assert_eq!(
             dispatcher.grid.cell(0, 1).flags,
-            crate::cell::FLAG_WIDE_SPACER
+            crate::term::cell::FLAG_WIDE_SPACER
         );
     }
 }
@@ -1273,7 +1274,7 @@ fn test_dch_pair_atomic() {
     assert_eq!(grid.cell(0, 1).codepoint, 'b' as u32);
     assert_eq!(grid.cell(0, 2).codepoint, 'c' as u32);
     assert_eq!(grid.cell(0, 3).codepoint, 0);
-    assert_eq!(grid.cell(0, 2).flags & crate::cell::FLAG_WIDE_SPACER, 0);
+    assert_eq!(grid.cell(0, 2).flags & crate::term::cell::FLAG_WIDE_SPACER, 0);
 }
 
 #[test]

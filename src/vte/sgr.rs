@@ -1,6 +1,6 @@
+use crate::layout::geom::param;
 use crate::parser::CsiParams;
-use crate::geom::{param};
-use crate::pen::Pen;
+use crate::term::pen::Pen;
 
 use super::extras::CellExtras;
 
@@ -9,9 +9,22 @@ use super::extras::CellExtras;
 pub fn xterm_256_to_rgb(idx: u8) -> u32 {
     if idx < 16 {
         const ANSI16: [u32; 16] = [
-            0x00_00_00_FF, 0xCC_00_00_FF, 0x4E_9A_06_FF, 0xC4_A0_00_FF, 0x34_65_A4_FF, 0x75_50_7B_FF, 0x06_98_9A_FF,
-            0xD3_D7_CF_FF, 0x55_57_53_FF, 0xEF_29_29_FF, 0x8A_E2_34_FF, 0xFC_E9_4F_FF, 0x72_9F_CF_FF, 0xAD_7F_A8_FF,
-            0x34_E2_E2_FF, 0xEE_EE_EC_FF,
+            0x00_00_00_FF,
+            0xCC_00_00_FF,
+            0x4E_9A_06_FF,
+            0xC4_A0_00_FF,
+            0x34_65_A4_FF,
+            0x75_50_7B_FF,
+            0x06_98_9A_FF,
+            0xD3_D7_CF_FF,
+            0x55_57_53_FF,
+            0xEF_29_29_FF,
+            0x8A_E2_34_FF,
+            0xFC_E9_4F_FF,
+            0x72_9F_CF_FF,
+            0xAD_7F_A8_FF,
+            0x34_E2_E2_FF,
+            0xEE_EE_EC_FF,
         ];
         return ANSI16[idx as usize];
     }
@@ -38,25 +51,24 @@ pub(super) fn parse_sgr_color(params: &CsiParams, start_idx: usize) -> Option<(u
                 let r = param(params.values[start_idx + 3]);
                 let g = param(params.values[start_idx + 4]);
                 let b = param(params.values[start_idx + 5]);
-                return Some((crate::pen::color::rgb(r, g, b), 5));
+                return Some((crate::term::pen::color::rgb(r, g, b), 5));
             } else if start_idx + 4 < params.len() && params.is_subparam(start_idx + 2) {
                 let r = param(params.values[start_idx + 2]);
                 let g = param(params.values[start_idx + 3]);
                 let b = param(params.values[start_idx + 4]);
-                return Some((crate::pen::color::rgb(r, g, b), 4));
+                return Some((crate::term::pen::color::rgb(r, g, b), 4));
             }
         }
         if start_idx + 4 < params.len() {
             let r = param(params.values[start_idx + 2]);
             let g = param(params.values[start_idx + 3]);
             let b = param(params.values[start_idx + 4]);
-            return Some((crate::pen::color::rgb(r, g, b), 4));
+            return Some((crate::term::pen::color::rgb(r, g, b), 4));
         }
-    } else if mode == 5
-        && start_idx + 2 < params.len() {
-            let idx = param(params.values[start_idx + 2]);
-            return Some((crate::pen::color::indexed256(idx), 2));
-        }
+    } else if mode == 5 && start_idx + 2 < params.len() {
+        let idx = param(params.values[start_idx + 2]);
+        return Some((crate::term::pen::color::indexed256(idx), 2));
+    }
     None
 }
 
@@ -104,12 +116,12 @@ impl SgrHandler<'_> {
                     }
                 }
                 59 => self.extras.set_ul_color(0),
-                30..=37 => self.pen.fg = crate::pen::color::ansi(param(code - 30)),
-                39 => self.pen.fg = crate::pen::color::DEFAULT_FG,
-                40..=47 => self.pen.bg = crate::pen::color::ansi(param(code - 40)),
-                49 => self.pen.bg = crate::pen::color::DEFAULT_BG,
-                90..=97 => self.pen.fg = crate::pen::color::ansi(param(8 + code - 90)),
-                100..=107 => self.pen.bg = crate::pen::color::ansi(param(8 + code - 100)),
+                30..=37 => self.pen.fg = crate::term::pen::color::ansi(param(code - 30)),
+                39 => self.pen.fg = crate::term::pen::color::DEFAULT_FG,
+                40..=47 => self.pen.bg = crate::term::pen::color::ansi(param(code - 40)),
+                49 => self.pen.bg = crate::term::pen::color::DEFAULT_BG,
+                90..=97 => self.pen.fg = crate::term::pen::color::ansi(param(8 + code - 90)),
+                100..=107 => self.pen.bg = crate::term::pen::color::ansi(param(8 + code - 100)),
                 38 => {
                     if let Some((color, consumed)) = parse_sgr_color(params, i) {
                         self.pen.fg = color;
