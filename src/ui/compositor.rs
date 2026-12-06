@@ -169,6 +169,46 @@ impl Compositor {
         &mut self.back[start..start + self.cols]
     }
 
+    /// Copies one pane-grid row into `clipped` at `row_offset`, padding the
+    /// remainder with blanks and guarding against clipped wide primaries.
+    #[inline]
+    pub fn blit_row(&mut self, clipped: Rect, row_offset: usize, src_cells: &[TerminalCell]) {
+        let screen_r = clipped.y as usize + row_offset;
+        if screen_r >= clipped.bottom() as usize {
+            return;
+        }
+        let x0 = clipped.x as usize;
+        let avail = clipped.width as usize;
+        let n = src_cells.len().min(avail);
+        let front_row = self.front_row_mut(screen_r);
+        front_row[x0..x0 + n].copy_from_slice(&src_cells[..n]);
+        if n > 0 && front_row[x0 + n - 1].width == 2 {
+            front_row[x0 + n - 1] = TerminalCell::default();
+        }
+        if n < avail {
+            front_row[x0 + n..x0 + avail].fill(TerminalCell::default());
+        }
+        self.damage.mark_row(screen_r);
+    }
+
+    /// Applies reverse-video selection colors to `cols` on `screen_r`.
+    #[inline]
+    pub fn highlight_span(
+        &mut self,
+        screen_r: usize,
+        cols: std::ops::Range<usize>,
+        bg: u32,
+        fg: u32,
+    ) {
+        let front_row = self.front_row_mut(screen_r);
+        for cell in &mut front_row[cols] {
+            cell.attr |= crate::term::pen::attr::REVERSE;
+            cell.bg_color = bg;
+            cell.fg_color = fg;
+        }
+        self.damage.mark_row(screen_r);
+    }
+
     pub fn draw_split_dividers(
         &mut self,
         bsp: &BspArena,

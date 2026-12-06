@@ -291,14 +291,6 @@ impl HostStdout {
         Ok(total - bytes.len())
     }
 
-    /// Flushes a rendered frame buffer to the host stdout fd.
-    ///
-    /// # Errors
-    /// Returns an `io::Error` if [`HostStdout::flush`] fails.
-    pub fn flush_frame(&mut self, frame: &FrameBuffer) -> io::Result<usize> {
-        self.flush(frame)
-    }
-
     /// Writes the entire `data` slice to the host stdout fd.
     ///
     /// # Errors
@@ -315,6 +307,94 @@ impl HostStdout {
             }
         }
         Ok(())
+    }
+}
+
+/// Outer terminal output sink and last-emitted wire state.
+pub struct Display {
+    pub stdout: HostStdout,
+    pub buf: FrameBuffer,
+    pub cursor: PhysicalCursor,
+    pub pen: Pen,
+    osc9: Option<(u8, u8)>,
+    pointer: Option<Box<str>>,
+}
+
+impl Display {
+    #[must_use]
+    pub fn new(stdout_fd: OwnedFd) -> Self {
+        Self {
+            stdout: HostStdout::new(stdout_fd),
+            buf: FrameBuffer::with_capacity(65536),
+            cursor: PhysicalCursor::UNKNOWN,
+            pen: Pen::DEFAULT,
+            osc9: None,
+            pointer: None,
+        }
+    }
+
+    pub fn begin_frame(&mut self) -> FrameScope<'_> {
+        FrameScope::begin(&mut self.buf, &mut self.cursor, &mut self.pen)
+    }
+
+    /// Clears the outer terminal screen and resets the tracked physical cursor.
+    pub fn clear_screen(&mut self) {
+        let _ = self.stdout.write_all(b"\x1b[2J\x1b[H");
+        self.cursor = PhysicalCursor::UNKNOWN;
+    }
+
+    /// Emits a raw escape sequence immediately to the outer terminal.
+    pub fn emit(&mut self, bytes: &[u8]) {
+        let _ = self.stdout.flush(&FrameBuffer::from_bytes(bytes));
+    }
+
+    /// Sets the outer terminal window title via OSC 2.
+    pub fn set_title(&mut self, title: &str, tty: Option<&str>) {
+        let Some(tty) = tty else {
+            return;
+        };
+        let seq = if title.is_empty() {
+            format!("\x1b]2;smux ({tty})\x07")
+        } else {
+            format!("\x1b]2;smux: {title} ({tty})\x07")
+        };
+        self.emit(seq.as_bytes());
+    }
+
+    /// Diffs and emits OSC 9 progress into the current frame buffer.
+    pub fn set_progress(&mut self, osc9: Option<(u8, u8)>) {
+        if osc9 == self.osc9 {
+            return;
+        }
+        match osc9 {
+            Some((state, percent)) => self.buf.write_osc9_progress(state, percent),
+            None => self.buf.write_osc9_progress_off(),
+        }
+        self.osc9 = osc9;
+    }
+
+    /// Diffs and emits OSC 22 pointer shape into the current frame buffer.
+    pub fn set_pointer(&mut self, pointer: Option<&str>) {
+        if pointer == self.pointer.as_deref() {
+            return;
+        }
+        match pointer {
+            Some(shape) => {
+                self.buf.write_str("\x1b]22;");
+                self.buf.write_str(shape);
+                self.buf.write_str("\x1b\\");
+            }
+            None => self.buf.write_str("\x1b]22;default\x1b\\"),
+        }
+        self.pointer = pointer.map(Box::<str>::from);
+    }
+
+    /// Flushes `self.buf` to the outer terminal fd.
+    ///
+    /// # Errors
+    /// Returns an `io::Error` if the underlying write fails.
+    pub fn flush(&mut self) -> io::Result<usize> {
+        self.stdout.flush(&self.buf)
     }
 }
 

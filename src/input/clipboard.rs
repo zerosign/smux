@@ -29,12 +29,12 @@ fn encode_base64(bytes: &[u8]) -> String {
 /// Generate Wayland OSC 52 escape sequence.
 /// foot directly listens to OSC 52 and sets the Wayland compositor clipboard (`wl_data_device`).
 #[must_use]
-pub fn make_osc_52_wayland(text: &str) -> String {
+pub fn osc_52(text: &str) -> String {
     format!("\x1b]52;c;{}\x1b\\", encode_base64(text.as_bytes()))
 }
 
 /// Optional fallback: Pipe text to `wl-copy` if available
-pub fn copy_to_wayland_pipe_fallback(text: &str) {
+pub fn wl_copy(text: &str) {
     if let Ok(mut child) = Command::new("wl-copy")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -46,13 +46,42 @@ pub fn copy_to_wayland_pipe_fallback(text: &str) {
     }
 }
 
+/// Owns the session's internal clipboard buffer and Wayland/OSC 52 export.
+#[derive(Default)]
+pub struct Clipboard {
+    buffer: String,
+}
+
+impl Clipboard {
+    #[must_use]
+    pub fn text(&self) -> &str {
+        &self.buffer
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.buffer.is_empty()
+    }
+
+    /// Stores `text` in the internal buffer, triggers the Wayland fallback,
+    /// and returns the OSC 52 escape sequence to emit to the outer terminal.
+    pub fn copy(&mut self, text: &str) -> Option<String> {
+        if text.is_empty() {
+            return None;
+        }
+        self.buffer = text.to_string();
+        wl_copy(text);
+        Some(osc_52(text))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn test_osc_52_generation() {
-        let seq = make_osc_52_wayland("Hello Wayland!");
+        let seq = osc_52("Hello Wayland!");
         assert_eq!(seq, "\x1b]52;c;SGVsbG8gV2F5bGFuZCE=\x1b\\");
     }
 }

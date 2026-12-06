@@ -1,5 +1,5 @@
 use crate::term::cell::TerminalCell;
-use crate::input::clipboard::make_osc_52_wayland;
+use crate::input::clipboard::osc_52;
 use crate::mux::session::Pane;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,7 +74,7 @@ impl CopyModeState {
         let query_lower = query.to_lowercase();
         let max_search = start_line.min(head);
         for line_idx in (0..max_search).rev() {
-            let cells = buffer.get_line(line_idx);
+            let cells = buffer.line(line_idx);
             let text = extract_text_from_cells(cells).to_lowercase();
             if text.contains(&query_lower) {
                 return Some(line_idx);
@@ -95,7 +95,7 @@ impl CopyModeState {
         let head = buffer.head();
         let query_lower = query.to_lowercase();
         for line_idx in (start_line + 1)..head {
-            let cells = buffer.get_line(line_idx);
+            let cells = buffer.line(line_idx);
             let text = extract_text_from_cells(cells).to_lowercase();
             if text.contains(&query_lower) {
                 return Some(line_idx);
@@ -126,7 +126,7 @@ pub fn extract_text_from_cells(cells: &[TerminalCell]) -> String {
 #[must_use]
 pub fn copy_selection_to_wayland(cells: &[TerminalCell]) -> String {
     let text = extract_text_from_cells(cells);
-    make_osc_52_wayland(&text)
+    osc_52(&text)
 }
 
 /// Outcome of routing one stdin chunk into a pane that is viewing
@@ -296,7 +296,7 @@ impl Pane {
                         rendered = true;
                     }
                     if let Some((col, row)) = start_sel {
-                        let abs_line = self.viewport_row_to_abs_line(row);
+                        let abs_line = self.abs_line(row);
                         if let Some(cm) = &mut self.copy_mode {
                             cm.selection_anchor = Some((col, abs_line));
                         }
@@ -321,7 +321,7 @@ impl Pane {
                     }
                 }
                 b'y' | b'\r' | b'\n' => {
-                    let cur_abs_line = self.viewport_row_to_abs_line(
+                    let cur_abs_line = self.abs_line(
                         self.copy_mode.as_ref().map_or(0, |cm| cm.cursor_row),
                     );
                     let selection = self.copy_mode.as_ref().and_then(|cm| {
@@ -330,7 +330,7 @@ impl Pane {
                     });
                     let mut text = String::new();
                     if let Some((anchor, target)) = selection {
-                        text = self.extract_selected_text(anchor, target);
+                        text = self.selected_text(anchor, target);
                     }
                     self.exit_scrollback();
                     if text.is_empty() {

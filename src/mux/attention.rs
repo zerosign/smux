@@ -16,9 +16,8 @@
 
 use std::collections::HashMap;
 
-use crate::ui::switcher::get_pane_process_name;
 use crate::mux::osc_7501::Attention;
-use crate::mux::session::{Pane, StashedPane, Tab};
+use crate::mux::workspace::{Pane, StashedPane, Tab};
 use crate::ui::sink::FrameBuffer;
 use crate::vte::host::HostEvent;
 
@@ -29,7 +28,7 @@ use crate::vte::host::HostEvent;
 pub fn attention_label(tab_id: u32, pane: &Pane) -> String {
     let raw = pane.grid.host().title();
     let base = if raw.is_empty() {
-        get_pane_process_name(&pane.pty_master).unwrap_or_else(|| "pane".to_string())
+        pane.pty.process_name().unwrap_or_else(|| "pane".to_string())
     } else {
         raw.to_string()
     };
@@ -134,7 +133,10 @@ pub fn drain<S: std::hash::BuildHasher>(
         let base = {
             let raw = stashed_pane.pane.grid.host().title();
             if raw.is_empty() {
-                get_pane_process_name(&stashed_pane.pane.pty_master)
+                stashed_pane
+                    .pane
+                    .pty
+                    .process_name()
                     .unwrap_or_else(|| "pane".to_string())
             } else {
                 raw.to_string()

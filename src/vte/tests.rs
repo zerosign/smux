@@ -1001,7 +1001,7 @@ fn test_vertical_shrink_preserves_bottom_content_and_pushes_to_scrollback() {
     assert_eq!(grid.cursor.pos.row, 4);
 
     let sb0: String = scrollback
-        .get_line(0)
+        .line(0)
         .iter()
         .take(5)
         .filter_map(|c| char::from_u32(c.codepoint))
@@ -1436,4 +1436,37 @@ fn feed_streams_in(grid: &mut PaneGrid, s: &str) {
         };
         parser.advance(&mut dispatcher, s.as_bytes());
     }
+}
+
+#[test]
+fn test_on_child_exit_clears_tui_modes_and_preserves_session_modes() {
+    let (mut grid, _, mut viewport) = feed_streams(
+        20,
+        5,
+        &[
+            "shell$",
+            "\x1b[?2004h", // session-scoped: bracketed paste
+            "\x1b[?1049h\x1b[?1000h\x1b[?1006h\x1b[?1004h\x1b[?2026h\x1b[?25l\x1b[>1u",
+            "btop",
+        ],
+    );
+    assert!(grid.is_alternate_screen());
+    assert!(grid.modes().mouse_reporting());
+    assert!(grid.modes().focus_reporting());
+    assert!(grid.modes().sync_output());
+    assert!(!grid.cursor_style().visible);
+    assert!(grid.has_foreground_child_state());
+
+    grid.on_child_exit(&mut viewport);
+
+    assert!(!grid.is_alternate_screen());
+    assert!(!grid.modes().mouse_reporting());
+    assert!(!grid.modes().focus_reporting());
+    assert!(!grid.modes().sync_output());
+    assert!(grid.cursor_style().visible);
+    assert_eq!(grid.modes().kitty_query_flags(), 0);
+    // Session-scoped modes and primary screen content survive child exit.
+    assert!(grid.modes().bracketed_paste());
+    assert_eq!(grid.cell(0, 0).codepoint, 's' as u32);
+    assert!(!grid.has_foreground_child_state());
 }

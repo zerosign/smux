@@ -3,7 +3,6 @@ use crate::term::cell::TerminalCell;
 use crate::ui::compositor::{Compositor, RowCursor, Widget};
 use crate::layout::geom::{CellSize, ColSpan, Insets, cells};
 use crate::ui::theme::Theme;
-use std::os::fd::OwnedFd;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaneSwitcherTarget {
@@ -467,23 +466,6 @@ impl Widget for PaneSwitcher {
             compositor.damage.mark_row(row_idx);
         }
     }
-}
-
-#[must_use]
-pub fn get_pane_process_name(master_fd: &OwnedFd) -> Option<String> {
-    use rustix::termios::tcgetpgrp;
-    if let Ok(pgrp) = tcgetpgrp(master_fd) {
-        let pgrp_raw: i32 = pgrp.as_raw_pid();
-        if pgrp_raw > 0
-            && let Ok(comm) = std::fs::read_to_string(format!("/proc/{pgrp_raw}/comm"))
-        {
-            let trimmed = comm.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
-            }
-        }
-    }
-    None
 }
 
 #[cfg(test)]

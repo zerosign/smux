@@ -40,6 +40,7 @@ pub struct MouseEvent {
     pub kind: MouseEventKind,
     pub col: u16,
     pub row: u16,
+    pub shift: bool,
 }
 
 #[must_use]
@@ -75,6 +76,7 @@ pub fn parse_sgr_mouse(buf: &[u8]) -> Option<(MouseEvent, usize)> {
         return None;
     }
 
+    let shift = (btn_code & 4) != 0;
     let is_drag = (btn_code & 32) != 0;
     let base_btn = btn_code & 0b1100_0011;
 
@@ -96,7 +98,15 @@ pub fn parse_sgr_mouse(buf: &[u8]) -> Option<(MouseEvent, usize)> {
         MouseEventKind::Press(button)
     };
 
-    Some((MouseEvent { kind, col, row }, cursor))
+    Some((
+        MouseEvent {
+            kind,
+            col,
+            row,
+            shift,
+        },
+        cursor,
+    ))
 }
 
 fn parse_next_u16(buf: &[u8], cursor: &mut usize) -> Option<u16> {
@@ -162,5 +172,11 @@ mod tests {
         let wheel_down_virt =
             virtualize_mouse_for_pane(&wheel_down_evt, Rect::new(10, 5, 40, 20)).unwrap();
         assert_eq!(wheel_down_virt, "\x1b[<65;10;5M");
+
+        // Shift modifier (bit 4) is tracked for selection-bypass
+        assert!(!evt.shift);
+        let (shift_evt, _) = parse_sgr_mouse(b"\x1b[<4;20;10M").unwrap();
+        assert!(shift_evt.shift);
+        assert_eq!(shift_evt.kind, MouseEventKind::Press(MouseButton::Left));
     }
 }

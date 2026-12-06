@@ -110,7 +110,7 @@ pub enum ControlCommand {
 
 impl ControlCommand {
     /// Parse a trimmed control line. This is the ONLY place that splits the
-    /// wire format; `dispatch_control_command` consumes the result.
+    /// wire format; `dispatch_command` consumes the result.
     ///
     /// # Errors
     /// Returns [`ControlParseError::Empty`] on blank input, [`ControlParseError::Missing`]

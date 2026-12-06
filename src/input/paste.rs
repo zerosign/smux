@@ -310,6 +310,68 @@ impl PasteFlush {
     }
 }
 
+/// Owns the bracketed-paste lifecycle: inbound DEC 2004 framing and the 25 ms retry timer.
+#[derive(Default)]
+pub struct Paste {
+    framer: PasteFramer,
+    flush: PasteFlush,
+}
+
+impl Paste {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn in_paste(&self) -> bool {
+        self.framer.in_paste()
+    }
+
+    /// Test-visible carry state (split-marker diagnostics).
+    #[inline]
+    #[must_use]
+    pub fn carry(&self) -> &[u8] {
+        self.framer.carry()
+    }
+
+    /// Consumes a raw stdin chunk, returning `None` on the untouched keystroke fast path.
+    #[inline]
+    pub fn ingest(&mut self, chunk: &[u8]) -> Option<Framed> {
+        self.framer.ingest(chunk)
+    }
+
+    /// Clones the underlying retry timerfd for event-loop registration.
+    ///
+    /// # Errors
+    /// Propagates the `EBADF`/`EMFILE` failure of the underlying `dup`.
+    pub fn try_clone_flush_fd(&self) -> std::io::Result<std::os::fd::OwnedFd> {
+        self.flush.try_clone_fd()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_flush_armed(&self) -> bool {
+        self.flush.is_armed()
+    }
+
+    /// Arms the 25 ms retry timer when a non-blocking PTY write hits `EAGAIN`.
+    pub fn arm_flush(&mut self) {
+        self.flush.arm();
+    }
+
+    /// Disarms the retry timer once all pending PTY outputs are drained.
+    pub fn disarm_flush(&mut self) {
+        self.flush.disarm();
+    }
+
+    /// Reads the timerfd expiration counter to clear level-triggered readiness.
+    pub fn take_flush_expirations(&self) {
+        self.flush.take_expirations();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

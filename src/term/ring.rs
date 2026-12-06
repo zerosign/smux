@@ -112,7 +112,7 @@ impl Buffer {
 
     #[inline]
     #[must_use]
-    pub fn get_line(&self, line_idx: usize) -> &[TerminalCell] {
+    pub fn line(&self, line_idx: usize) -> &[TerminalCell] {
         let norm_idx = line_idx % self.capacity_lines;
         let offset = norm_idx * (self.line_bytes / std::mem::size_of::<TerminalCell>());
         unsafe {
@@ -122,7 +122,7 @@ impl Buffer {
     }
 
     #[inline]
-    pub fn get_line_mut(&mut self, line_idx: usize) -> &mut [TerminalCell] {
+    pub fn line_mut(&mut self, line_idx: usize) -> &mut [TerminalCell] {
         let norm_idx = line_idx % self.capacity_lines;
         let offset = norm_idx * (self.line_bytes / std::mem::size_of::<TerminalCell>());
         unsafe {
@@ -189,11 +189,11 @@ mod tests {
         }
 
         assert_eq!(buffer.head(), 150);
-        let line = buffer.get_line(149);
+        let line = buffer.line(149);
         assert_eq!(line[0].codepoint, 149);
 
         // Line 50 in ring corresponds to index 150 - 100 = 50
-        let line_old = buffer.get_line(50);
+        let line_old = buffer.line(50);
         assert_eq!(line_old[0].codepoint, 50);
 
         // Verify madvise

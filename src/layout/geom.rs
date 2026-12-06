@@ -572,6 +572,20 @@ impl RowFlow {
     }
 }
 
+/// Orders two 2D `(col, row)` grid coordinates in reading order (`start <= end`).
+#[inline]
+#[must_use]
+pub const fn order_grid_points(
+    a: (usize, usize),
+    b: (usize, usize),
+) -> ((usize, usize), (usize, usize)) {
+    if a.1 < b.1 || (a.1 == b.1 && a.0 <= b.0) {
+        (a, b)
+    } else {
+        (b, a)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

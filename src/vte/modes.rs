@@ -21,10 +21,19 @@ pub(super) mod mode_bits {
     pub(crate) const FAST_PATH_BLOCKERS: u32 = INSERT_MODE;
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ModeScope {
+    /// Survives across child commands (e.g. shell prompt settings: auto-wrap, bracketed paste).
+    Session,
+    /// Scoped to a foreground child process; cleared if the child exits without teardown.
+    ForegroundChild,
+}
+
 struct ModeSpec {
     dec_num: u16,
     bit: u32,
     reset_on_soft: bool,
+    scope: ModeScope,
 }
 
 const MODE_SPECS: &[ModeSpec] = &[
@@ -32,66 +41,79 @@ const MODE_SPECS: &[ModeSpec] = &[
         dec_num: 1,
         bit: mode_bits::CURSOR_KEY_MODE,
         reset_on_soft: true,
+        scope: ModeScope::ForegroundChild,
     },
     ModeSpec {
         dec_num: 6,
         bit: mode_bits::ORIGIN_MODE,
         reset_on_soft: true,
+        scope: ModeScope::ForegroundChild,
     },
     ModeSpec {
         dec_num: 7,
         bit: mode_bits::AUTO_WRAP,
         reset_on_soft: true,
+        scope: ModeScope::Session,
     },
     ModeSpec {
         dec_num: 1000,
         bit: mode_bits::MOUSE_REPORTING,
         reset_on_soft: true,
+        scope: ModeScope::ForegroundChild,
     },
     ModeSpec {
         dec_num: 1002,
         bit: mode_bits::MOUSE_REPORTING,
         reset_on_soft: true,
+        scope: ModeScope::ForegroundChild,
     },
     ModeSpec {
         dec_num: 1003,
         bit: mode_bits::MOUSE_REPORTING,
         reset_on_soft: true,
+        scope: ModeScope::ForegroundChild,
     },
     ModeSpec {
         dec_num: 1004,
         bit: mode_bits::FOCUS_REPORTING,
         reset_on_soft: true,
+        scope: ModeScope::ForegroundChild,
     },
     ModeSpec {
         dec_num: 1006,
         bit: mode_bits::MOUSE_REPORTING,
         reset_on_soft: true,
+        scope: ModeScope::ForegroundChild,
     },
     ModeSpec {
         dec_num: 2004,
         bit: mode_bits::BRACKETED_PASTE,
         reset_on_soft: true,
+        scope: ModeScope::Session,
     },
     ModeSpec {
         dec_num: 2026,
         bit: mode_bits::SYNC_OUTPUT,
         reset_on_soft: false,
+        scope: ModeScope::ForegroundChild,
     },
     ModeSpec {
         dec_num: 2027,
         bit: mode_bits::GRAPHEME_CLUSTERING,
         reset_on_soft: true,
+        scope: ModeScope::Session,
     },
     ModeSpec {
         dec_num: 2031,
         bit: mode_bits::COLOR_SCHEME_REPORTING,
         reset_on_soft: true,
+        scope: ModeScope::Session,
     },
     ModeSpec {
         dec_num: 2048,
         bit: mode_bits::IN_BAND_RESIZE,
         reset_on_soft: true,
+        scope: ModeScope::Session,
     },
 ];
 
@@ -100,6 +122,18 @@ const fn soft_reset_mask() -> u32 {
     let mut i = 0;
     while i < MODE_SPECS.len() {
         if MODE_SPECS[i].reset_on_soft {
+            mask |= MODE_SPECS[i].bit;
+        }
+        i += 1;
+    }
+    mask
+}
+
+const fn child_reset_mask() -> u32 {
+    let mut mask = 0u32;
+    let mut i = 0;
+    while i < MODE_SPECS.len() {
+        if matches!(MODE_SPECS[i].scope, ModeScope::ForegroundChild) {
             mask |= MODE_SPECS[i].bit;
         }
         i += 1;
@@ -286,6 +320,22 @@ impl TerminalModes {
     pub fn reset_hard(&mut self) {
         *self = Self::default();
     }
+
+    #[inline]
+    #[must_use]
+    pub(super) fn has_foreground_child_state(&self) -> bool {
+        const MASK: u32 = child_reset_mask();
+        (self.flags & MASK) != 0
+            || self.modify_other_keys != 0
+            || !self.kitty_kbd_stack.is_empty()
+    }
+
+    pub(super) fn reset_foreground_child(&mut self) {
+        const CLEAR_MASK: u32 = child_reset_mask();
+        self.flags = (self.flags & !CLEAR_MASK) | (mode_bits::DEFAULT_MASK & CLEAR_MASK);
+        self.modify_other_keys = 0;
+        self.kitty_kbd_stack.clear();
+    }
 }
 
 /// Short-lived borrowing handler for DEC private modes (`DECSET`/`DECRST`/`DECRQM`/`XTSAVE`)
@@ -329,7 +379,7 @@ impl<R: ReplySink, V: super::VteViewport> ModeHandler<'_, R, V> {
         }
     }
 
-    fn exit_alt_screen(&mut self) {
+    pub(super) fn exit_alt_screen(&mut self) {
         let ScreenMode::Alternate(primary) = std::mem::take(self.alt) else {
             return;
         };

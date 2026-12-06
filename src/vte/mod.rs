@@ -346,6 +346,34 @@ impl PaneGrid {
         }
     }
 
+    #[inline]
+    #[must_use]
+    pub fn has_foreground_child_state(&self) -> bool {
+        self.alt.is_alternate()
+            || !self.cursor.style.visible
+            || self.modes.has_foreground_child_state()
+    }
+
+    /// Clears `ModeScope::ForegroundChild` modes, exits `Alternate` screen, and
+    /// restores cursor visibility when a foreground child exits without teardown.
+    pub fn on_child_exit(&mut self, viewport: &mut impl VteViewport) {
+        if self.alt.is_alternate() {
+            ModeHandler {
+                modes: &mut self.modes,
+                screen: &mut self.screen,
+                cursor: &mut self.cursor,
+                alt: &mut self.alt,
+                viewport,
+                host: &mut self.host,
+                reply: PtyReplyFd(self.pty_master_fd),
+            }
+            .exit_alt_screen();
+        }
+        self.modes.reset_foreground_child();
+        self.cursor.style.visible = true;
+        self.update_fast_ascii_flag();
+    }
+
     pub fn reset_to_initial_state(&mut self, viewport: &mut impl VteViewport) {
         self.screen.scroll_top = 0;
         self.screen.scroll_bottom = self.screen.height.saturating_sub(1);

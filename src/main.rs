@@ -22,15 +22,15 @@ use crate::input::copy_mode::CopyInput;
 use crate::mux::ipc::{create_ipc_listener, run_client_command};
 use crate::input::bindings::{Action, InputEvent, KeyEngine};
 use crate::input::mouse::parse_sgr_mouse;
-use crate::mux::pty::{TerminalGuard, open_nonblocking_pty, spawn_login_shell};
+use crate::mux::pty::{TerminalGuard, open_pty, spawn_login_shell};
 use crate::ui::scheduler::FlushMode;
-use crate::mux::session::Session;
+use crate::mux::session::{InteractionMode, Session};
 
 /// Checks whether `bytes` contains any CSI arrow sequence that would need
 /// conversion under DECCKM (cursor key mode). Returns `true` if at least one
 /// sequence `\x1b[<A|B|C|D|H|F>` is found, `false` otherwise.
 #[inline]
-fn contains_cursor_mode_flip(bytes: &[u8]) -> bool {
+fn has_decckm_toggle(bytes: &[u8]) -> bool {
     let mut i = 0;
     while i + 2 < bytes.len() {
         if bytes[i] == 0x1b && bytes[i + 1] == b'[' {
@@ -46,11 +46,11 @@ fn contains_cursor_mode_flip(bytes: &[u8]) -> bool {
 
 #[inline]
 #[must_use]
-pub fn adjust_input_for_cursor_mode(
+pub fn rewrite_decckm_keys(
     bytes: &[u8],
     cursor_key_mode: bool,
 ) -> std::borrow::Cow<'_, [u8]> {
-    if !cursor_key_mode || bytes.is_empty() || !contains_cursor_mode_flip(bytes) {
+    if !cursor_key_mode || bytes.is_empty() || !has_decckm_toggle(bytes) {
         return std::borrow::Cow::Borrowed(bytes);
     }
 
@@ -166,20 +166,26 @@ CONFIG:
 fn handle_tab_rename_input(session: &mut Session, bytes: &[u8]) {
     match bytes {
         b"\r" | b"\n" => {
-            let new_title = session.tab_renaming.take().unwrap_or_default();
+            let new_title = match std::mem::take(&mut session.interaction) {
+                InteractionMode::RenamingTab(s) => s,
+                other => {
+                    session.interaction = other;
+                    String::new()
+                }
+            };
             if !new_title.is_empty() {
-                session.tabs[session.active_tab_idx].title = new_title;
+                session.workspace.tabs[session.workspace.active_tab_idx].title = new_title;
                 session.tab_bar.mark_dirty();
-                session.update_host_window_title();
+                session.update_window_title();
             }
             session.needs_render = true;
         }
         b"\x1b" => {
-            session.tab_renaming = None;
+            session.interaction = InteractionMode::Normal;
             session.needs_render = true;
         }
         b"\x08" | b"\x7f" => {
-            if let Some(ref mut input) = session.tab_renaming {
+            if let InteractionMode::RenamingTab(ref mut input) = session.interaction {
                 input.pop();
             }
             session.needs_render = true;
@@ -192,7 +198,7 @@ fn handle_tab_rename_input(session: &mut Session, bytes: &[u8]) {
                 return;
             }
             if let Ok(s) = std::str::from_utf8(bytes) {
-                if let Some(ref mut input) = session.tab_renaming {
+                if let InteractionMode::RenamingTab(ref mut input) = session.interaction {
                     input.push_str(s);
                 }
                 session.needs_render = true;
@@ -201,7 +207,7 @@ fn handle_tab_rename_input(session: &mut Session, bytes: &[u8]) {
     }
 }
 
-fn split_pane_with_axis(
+fn split_pane(
     session: &mut Session,
     sock_path: &std::path::Path,
     axis: SplitAxis,
@@ -209,9 +215,9 @@ fn split_pane_with_axis(
     let (active_w, active_h) = session.active_pane_size();
     let size = axis.second_pane_size(GridSize::new(active_w as usize, active_h as usize));
     let cwd = session.active_pane_cwd();
-    if let Ok(pair) = open_nonblocking_pty(size) {
-        let active_tab = &session.tabs[session.active_tab_idx];
-        let new_id = session.next_pane_id;
+    if let Ok(pair) = open_pty(size) {
+        let active_tab = &session.workspace.tabs[session.workspace.active_tab_idx];
+        let new_id = session.workspace.next_pane_id;
         let child_pid = spawn_login_shell(
             pair.slave,
             &sock_path.to_string_lossy(),
@@ -219,7 +225,7 @@ fn split_pane_with_axis(
             active_tab.id,
             cwd.as_deref(),
         )?;
-        let _ = session.split_active_pane(child_pid, axis, pair.master);
+        let _ = session.split_pane(child_pid, axis, pair.master);
     }
     Ok(())
 }
@@ -231,39 +237,35 @@ fn execute_action(
     resize_step: u16,
 ) -> io::Result<()> {
     match action {
-        Action::SplitVertical => split_pane_with_axis(session, sock_path, SplitAxis::Vertical)?,
-        Action::SplitHorizontal => split_pane_with_axis(session, sock_path, SplitAxis::Horizontal)?,
+        Action::SplitVertical => split_pane(session, sock_path, SplitAxis::Vertical)?,
+        Action::SplitHorizontal => split_pane(session, sock_path, SplitAxis::Horizontal)?,
         Action::NewTab => {
-            let _ = session.create_new_tab(None);
+            let _ = session.new_tab(None);
         }
         Action::CloseTab => {
-            let _ = session.close_tab(session.active_tab_idx);
+            let _ = session.close_tab(session.workspace.active_tab_idx);
         }
         Action::NextTab => {
-            let next = (session.active_tab_idx + 1) % session.tabs.len();
-            session.switch_to_tab(next);
+            let next = session.workspace.next_tab_idx();
+            session.switch_tab(next);
         }
         Action::PrevTab => {
-            let prev = if session.active_tab_idx == 0 {
-                session.tabs.len().saturating_sub(1)
-            } else {
-                session.active_tab_idx - 1
-            };
-            session.switch_to_tab(prev);
+            let prev = session.workspace.prev_tab_idx();
+            session.switch_tab(prev);
         }
         Action::ClosePane => {
-            let target = session.tabs[session.active_tab_idx].active_pane_id;
-            session.close_pane_and_check_exit(target);
+            let target = session.workspace.tabs[session.workspace.active_tab_idx].active_pane_id;
+            session.remove_pane(target);
         }
         Action::ForceClosePane => {
-            let target = session.tabs[session.active_tab_idx].active_pane_id;
+            let target = session.workspace.tabs[session.workspace.active_tab_idx].active_pane_id;
             session.force_close_pane(target);
         }
         Action::Detach => session.should_exit = true,
-        Action::SelectTab(idx) => session.switch_to_tab(idx as usize),
+        Action::SelectTab(idx) => session.switch_tab(idx as usize),
         Action::FocusNextPane => {
             let focus_change = {
-                let active_tab = &mut session.tabs[session.active_tab_idx];
+                let active_tab = &mut session.workspace.tabs[session.workspace.active_tab_idx];
                 if active_tab.panes.len() > 1 {
                     let mut pane_ids: Vec<u32> = active_tab.panes.keys().copied().collect();
                     pane_ids.sort_unstable();
@@ -286,45 +288,45 @@ fn execute_action(
                 log::debug!("Switched active pane focus to {next_id}");
             }
         }
-        Action::FocusPaneLeft => session.focus_pane_direction(-1, 0),
-        Action::FocusPaneRight => session.focus_pane_direction(1, 0),
-        Action::FocusPaneUp => session.focus_pane_direction(0, -1),
-        Action::FocusPaneDown => session.focus_pane_direction(0, 1),
-        Action::ResizePaneLeft => session.resize_active_pane(ResizeDirection::Left, resize_step),
-        Action::ResizePaneRight => session.resize_active_pane(ResizeDirection::Right, resize_step),
-        Action::ResizePaneUp => session.resize_active_pane(ResizeDirection::Up, resize_step),
-        Action::ResizePaneDown => session.resize_active_pane(ResizeDirection::Down, resize_step),
+        Action::FocusPaneLeft => session.focus_direction(-1, 0),
+        Action::FocusPaneRight => session.focus_direction(1, 0),
+        Action::FocusPaneUp => session.focus_direction(0, -1),
+        Action::FocusPaneDown => session.focus_direction(0, 1),
+        Action::ResizePaneLeft => session.resize_pane(ResizeDirection::Left, resize_step),
+        Action::ResizePaneRight => session.resize_pane(ResizeDirection::Right, resize_step),
+        Action::ResizePaneUp => session.resize_pane(ResizeDirection::Up, resize_step),
+        Action::ResizePaneDown => session.resize_pane(ResizeDirection::Down, resize_step),
         Action::EnterCopyMode => {
-            let active_tab = &mut session.tabs[session.active_tab_idx];
+            let active_tab = &mut session.workspace.tabs[session.workspace.active_tab_idx];
             if let Some(pane) = active_tab.panes.get_mut(&active_tab.active_pane_id) {
                 pane.scroll_up(1);
                 session.needs_render = true;
             }
         }
-        Action::ToggleZoom => session.toggle_zoom_active_pane(),
+        Action::ToggleZoom => session.toggle_zoom(),
         Action::PasteBuffer => {
-            if !session.clipboard_buffer.is_empty() {
-                let content = session.clipboard_buffer.clone();
-                session.deliver_paste(content.as_bytes());
+            if !session.clipboard.is_empty() {
+                let content = session.clipboard.text().as_bytes().to_vec();
+                session.deliver_paste(&content);
             }
         }
         Action::RenameTab => {
-            session.tab_renaming = Some(String::new());
+            session.interaction = InteractionMode::RenamingTab(String::new());
             session.needs_render = true;
         }
-        Action::ChooseTree => session.open_pane_switcher(),
-        Action::Redraw => session.force_redraw_screen(),
+        Action::ChooseTree => session.open_switcher(),
+        Action::Redraw => session.redraw(),
         Action::StashPane => {
-            let _ = session.stash_active_pane();
+            let _ = session.stash_pane();
         }
         Action::ToggleSplit => {
-            let _ = session.toggle_active_split_axis();
+            let _ = session.flip_split();
         }
         Action::SwapPane => {
-            let _ = session.swap_active_pane();
+            let _ = session.swap_pane();
         }
         Action::SendLiteral(b) => {
-            let pane_id = session.tabs[session.active_tab_idx].active_pane_id;
+            let pane_id = session.workspace.tabs[session.workspace.active_tab_idx].active_pane_id;
             session.write_to_pane(pane_id, &[b]);
         }
     }
@@ -336,7 +338,7 @@ fn handle_scrollback_input(session: &mut Session, key_engine: &mut KeyEngine, by
     // Scrollback/copy-mode keymap is owned by copy_mode.rs
     // (docs/65); only Session effects remain here.
     let outcome = {
-        let active_tab = &mut session.tabs[session.active_tab_idx];
+        let active_tab = &mut session.workspace.tabs[session.workspace.active_tab_idx];
         match active_tab.panes.get_mut(&active_tab.active_pane_id) {
             Some(pane) => pane.route_copy_input(bytes),
             None => CopyInput::Nothing,
@@ -346,9 +348,33 @@ fn handle_scrollback_input(session: &mut Session, key_engine: &mut KeyEngine, by
         CopyInput::Render | CopyInput::Exit => session.needs_render = true,
         CopyInput::CopyAndExit(text) => {
             session.needs_render = true;
-            session.copy_text_to_clipboard(&text);
+            session.copy_to_clipboard(&text);
         }
         CopyInput::Nothing => {}
+    }
+}
+
+fn handle_interaction_input(
+    session: &mut Session,
+    key_engine: &mut KeyEngine,
+    bytes: &[u8],
+) -> bool {
+    match session.interaction {
+        InteractionMode::Switcher(ref mut switcher) => {
+            match switcher.handle_input(bytes) {
+                SwitcherInput::Render => session.needs_render = true,
+                SwitcherInput::Select(target) => session.select_switcher_target(target),
+                SwitcherInput::Close => session.close_switcher(),
+                SwitcherInput::Swallow => {}
+            }
+            true
+        }
+        InteractionMode::RenamingTab(_) => {
+            key_engine.reset();
+            handle_tab_rename_input(session, bytes);
+            true
+        }
+        InteractionMode::Normal | InteractionMode::DraggingSplit(_) => false,
     }
 }
 
@@ -383,29 +409,17 @@ fn handle_stdin_bytes(
 
     if bytes.starts_with(b"\x1b[<") {
         if let Some((mouse_evt, _)) = parse_sgr_mouse(bytes) {
-            session.handle_mouse_event(&mouse_evt);
+            session.handle_mouse(&mouse_evt);
         }
         return Ok(());
     }
 
-    if let Some(ref mut switcher) = session.pane_switcher {
-        match switcher.handle_input(bytes) {
-            SwitcherInput::Render => session.needs_render = true,
-            SwitcherInput::Select(target) => session.apply_pane_switcher_target(target),
-            SwitcherInput::Close => session.close_pane_switcher(),
-            SwitcherInput::Swallow => {}
-        }
-        return Ok(());
-    }
-
-    if session.tab_renaming.is_some() {
-        key_engine.reset();
-        handle_tab_rename_input(session, bytes);
+    if handle_interaction_input(session, key_engine, bytes) {
         return Ok(());
     }
 
     let is_scrolled = {
-        let active_tab = &session.tabs[session.active_tab_idx];
+        let active_tab = &session.workspace.tabs[session.workspace.active_tab_idx];
         active_tab
             .panes
             .get(&active_tab.active_pane_id)
@@ -414,7 +428,7 @@ fn handle_stdin_bytes(
 
     if !is_scrolled && key_engine.is_idle() && !key_engine.touches_root(bytes) {
         let (pane_id, cursor_key_mode) = {
-            let active_tab = &session.tabs[session.active_tab_idx];
+            let active_tab = &session.workspace.tabs[session.workspace.active_tab_idx];
             match active_tab.panes.get(&active_tab.active_pane_id) {
                 Some(pane) => (
                     Some(active_tab.active_pane_id),
@@ -424,7 +438,7 @@ fn handle_stdin_bytes(
             }
         };
         if let Some(pane_id) = pane_id {
-            let adjusted = adjust_input_for_cursor_mode(bytes, cursor_key_mode);
+            let adjusted = rewrite_decckm_keys(bytes, cursor_key_mode);
             session.write_to_pane(pane_id, &adjusted);
         }
         return Ok(());
@@ -445,14 +459,14 @@ fn handle_stdin_bytes(
     }
     if !pass_buf.is_empty() {
         let target = {
-            let active_tab = &session.tabs[session.active_tab_idx];
+            let active_tab = &session.workspace.tabs[session.workspace.active_tab_idx];
             active_tab
                 .panes
                 .get(&active_tab.active_pane_id)
                 .map(|pane| {
                     (
                         active_tab.active_pane_id,
-                        adjust_input_for_cursor_mode(
+                        rewrite_decckm_keys(
                             &pass_buf,
                             pane.grid.modes().cursor_key_mode(),
                         ),
@@ -494,8 +508,9 @@ fn run_event_loop(event_loop: &mut EventLoop<Session>, session: &mut Session) ->
         }
 
         let is_syncing = session
+            .workspace
             .tabs
-            .get(session.active_tab_idx)
+            .get(session.workspace.active_tab_idx)
             .and_then(|t| t.panes.get(&t.active_pane_id))
             .is_some_and(|p| p.grid.modes().sync_output());
 
@@ -536,13 +551,13 @@ fn register_aux_sources(
     // has pending paste output (non-blocking PTY writes that hit EAGAIN).
     // Disarmed (zero interval) whenever drained, so the loop never wakes for it.
     let flush_source = Generic::new(
-        session.flush.try_clone_fd().expect("clone flush timerfd"),
+        session.paste.try_clone_flush_fd().expect("clone flush timerfd"),
         Interest::READ,
         Mode::Level,
     );
     loop_handle
         .insert_source(flush_source, move |_readiness, _fd, session| {
-            session.flush_pending_outputs();
+            session.flush_pty_writes();
             Ok(PostAction::Continue)
         })
         .map_err(|e| io::Error::other(e.to_string()))?;
@@ -560,7 +575,7 @@ fn register_aux_sources(
                 let mut reader = BufReader::new(&stream);
                 let mut line = String::new();
                 if reader.read_line(&mut line).is_ok() {
-                    let response = session.dispatch_control_command(line.trim());
+                    let response = session.dispatch_command(line.trim());
                     let _ = stream.write_all(response.as_bytes());
                     let _ = stream.write_all(b"\n");
                 }
@@ -678,7 +693,7 @@ fn main() -> io::Result<()> {
     // Initial Login Shell — pane geometry comes from the same screen split
     // the renderer and the tab bar use (no local `rows - 1` / `base_y`).
     let workspace = session.workspace_rect();
-    let pty_pair = open_nonblocking_pty(workspace.grid_size())?;
+    let pty_pair = open_pty(workspace.grid_size())?;
     let child_pid = spawn_login_shell(pty_pair.slave, &sock_path.to_string_lossy(), 1, 1, None)?;
     let viewport = Viewport::new(workspace.x, workspace.y, workspace.width, workspace.height);
     session.add_pane(child_pid, pty_pair.master, viewport)?;
@@ -718,7 +733,7 @@ fn main() -> io::Result<()> {
 
     // Initial Render
     session.render_frame()?;
-    session.update_host_window_title();
+    session.update_window_title();
 
     // Run Event Loop
     run_event_loop(&mut event_loop, &mut session)
@@ -729,39 +744,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_adjust_input_for_cursor_mode() {
+    fn test_rewrite_decckm_keys() {
         // Normal mode (cursor_key_mode = false) preserves input untouched
         let raw = b"\x1b[A\x1b[B\x1b[C\x1b[D";
-        assert_eq!(adjust_input_for_cursor_mode(raw, false).as_ref(), raw);
+        assert_eq!(rewrite_decckm_keys(raw, false).as_ref(), raw);
 
         // Application mode (cursor_key_mode = true) translates to SS3 codes
         assert_eq!(
-            adjust_input_for_cursor_mode(b"\x1b[A", true).as_ref(),
+            rewrite_decckm_keys(b"\x1b[A", true).as_ref(),
             b"\x1bOA"
         );
         assert_eq!(
-            adjust_input_for_cursor_mode(b"\x1b[B", true).as_ref(),
+            rewrite_decckm_keys(b"\x1b[B", true).as_ref(),
             b"\x1bOB"
         );
         assert_eq!(
-            adjust_input_for_cursor_mode(b"\x1b[C", true).as_ref(),
+            rewrite_decckm_keys(b"\x1b[C", true).as_ref(),
             b"\x1bOC"
         );
         assert_eq!(
-            adjust_input_for_cursor_mode(b"\x1b[D", true).as_ref(),
+            rewrite_decckm_keys(b"\x1b[D", true).as_ref(),
             b"\x1bOD"
         );
         assert_eq!(
-            adjust_input_for_cursor_mode(b"\x1b[H", true).as_ref(),
+            rewrite_decckm_keys(b"\x1b[H", true).as_ref(),
             b"\x1bOH"
         );
         assert_eq!(
-            adjust_input_for_cursor_mode(b"\x1b[F", true).as_ref(),
+            rewrite_decckm_keys(b"\x1b[F", true).as_ref(),
             b"\x1bOF"
         );
 
         // Non-arrow input is preserved even when cursor_key_mode is true
         let text = b"hello world\n";
-        assert_eq!(adjust_input_for_cursor_mode(text, true).as_ref(), text);
+        assert_eq!(rewrite_decckm_keys(text, true).as_ref(), text);
     }
 }
