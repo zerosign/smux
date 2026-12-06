@@ -1,6 +1,6 @@
 # smux Documentation
 
-`smux` is a single-threaded Linux terminal multiplexer written in Rust (`calloop` + `rustix` + `portable_simd`), designed primarily around **foot** as its host terminal.
+`smux` is a single-threaded, **non-persistent** Linux terminal multiplexer written in Rust (`calloop` + `rustix` + `portable_simd`), designed primarily around **foot** as its host terminal. Unlike `tmux` (which runs a persistent background server with attach/detach sessions), `smux` is a single-process, sessionless alternative focused strictly on fast tiling, tabs, and pane management.
 
 ## Index
 
