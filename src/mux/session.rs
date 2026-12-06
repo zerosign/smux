@@ -3071,17 +3071,14 @@ mod tests {
         session.render_frame().unwrap();
         for r in 0..39 {
             let row = session.compositor.front_row_mut(r);
-            // Flat divider (UI decision "flat + gap, keep resize"): a space
-            // painted as a themed background line — the divider CELL is still
-            // allocated (geometry + drag zones intact), just never a glyph.
-            assert_eq!(row[60].codepoint, ' ' as u32);
+            assert_eq!(row[60].codepoint, '│' as u32);
             assert_eq!(
-                row[60].bg_color, session.theme.border_active,
+                row[60].fg_color, session.theme.border_active,
                 "col 60 must carry the divider line color on row {r}"
             );
             // Screen edges are not part of any line.
-            assert_ne!(row[0].bg_color, session.theme.border_active);
-            assert_ne!(row[119].bg_color, session.theme.border_active);
+            assert_ne!(row[0].fg_color, session.theme.border_active);
+            assert_ne!(row[119].fg_color, session.theme.border_active);
         }
 
         // 2. Horizontal split (split: Top & Bottom on active pane 2)
@@ -3120,16 +3117,15 @@ mod tests {
         let row19 = session.compositor.front_row_mut(19);
         for (c, cell) in row19.iter().enumerate().take(120).skip(61) {
             assert_eq!(
-                cell.codepoint, ' ' as u32,
-                "Col {c} on row 19 must be a blank flat divider cell"
+                cell.codepoint, '─' as u32,
+                "Col {c} on row 19 must be a horizontal divider glyph"
             );
-            assert_eq!(cell.bg_color, session.theme.border_active);
+            assert_eq!(cell.fg_color, session.theme.border_active);
         }
-        // Vertical divider still present at col 60 (line color survives the
-        // intersection: flat cells simply share the same color).
+        // Vertical divider still present at col 60
         let row10 = session.compositor.front_row_mut(10);
-        assert_eq!(row10[60].codepoint, ' ' as u32);
-        assert_eq!(row10[60].bg_color, session.theme.border_active);
+        assert_eq!(row10[60].codepoint, '│' as u32);
+        assert_eq!(row10[60].fg_color, session.theme.border_active);
     }
 
     #[test]

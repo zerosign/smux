@@ -448,6 +448,7 @@ impl SplitAxis {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SplitDivider {
+    pub axis: SplitAxis,
     pub rect: Rect,
     pub is_active: bool,
 }
@@ -893,6 +894,7 @@ impl BspArena {
             let is_active =
                 self.contains_pane(*left, active_pane_id) || self.contains_pane(*right, active_pane_id);
             f(SplitDivider {
+                axis: *axis,
                 rect: divider_rect(*axis, left_rect, *rect),
                 is_active,
             });

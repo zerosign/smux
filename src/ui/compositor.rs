@@ -1,4 +1,4 @@
-use crate::layout::bsp::{BspArena, GridSize, Rect};
+use crate::layout::bsp::{BspArena, GridSize, Rect, SplitAxis};
 use crate::term::cell::TerminalCell;
 use crate::term::damage::DamageTracker;
 use crate::layout::geom::{cells, param_count};
@@ -183,10 +183,11 @@ impl Compositor {
             } else {
                 theme.border_inactive
             };
-            // Flat divider (docs/65 UI pass): a themed background line,
-            // never a box glyph. The divider CELL remains layout-allocated,
-            // so drag hit-testing and auto-scroll zones are untouched.
-            let cell = TerminalCell::new(' ', fg, fg);
+            let glyph = match div.axis {
+                SplitAxis::Vertical => '│',
+                SplitAxis::Horizontal => '─',
+            };
+            let cell = TerminalCell::new(glyph, fg, crate::term::pen::color::DEFAULT_BG);
             for r in clipped.y as usize..clipped.bottom() as usize {
                 let c0 = clipped.x as usize;
                 let c1 = clipped.right() as usize;

@@ -100,6 +100,7 @@ pub struct KeyEngine {
 impl KeyEngine {
     pub fn build(bindings: impl IntoIterator<Item = (Vec<u8>, Action)>, resize_step: u16) -> Self {
         let mut draft: Vec<DraftNode> = vec![DraftNode::default()];
+
         for (seq, action) in bindings {
             if seq.is_empty() {
                 continue;
@@ -123,6 +124,7 @@ impl KeyEngine {
         // sorted by byte (BTreeMap), so lookups are binary searches.
         let mut nodes = Vec::with_capacity(draft.len());
         let mut edges: Vec<Edge> = Vec::new();
+
         for d in &draft {
             let start = count(edges.len());
             for (&byte, &child) in &d.kids {
