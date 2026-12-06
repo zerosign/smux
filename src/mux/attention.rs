@@ -17,7 +17,8 @@
 use std::collections::HashMap;
 
 use crate::mux::osc_7501::Attention;
-use crate::mux::workspace::{Pane, StashedPane, Tab};
+use crate::mux::pane::Pane;
+use crate::mux::tab::{StashedPane, Tab};
 use crate::ui::sink::FrameBuffer;
 use crate::vte::host::HostEvent;
 
@@ -60,7 +61,7 @@ pub fn pane_attention(pane: &Pane) -> Option<Attention> {
         .bell_latched()
         .then_some(Attention::Bell)
         .max(
-            pane.program_status
+            pane.program_status()
                 .most_urgent_state()
                 .and_then(Attention::from_state),
         )
@@ -75,10 +76,10 @@ pub fn tab_attention(tabs: &[Tab], active_tab_idx: usize) -> Vec<Option<Attentio
     tabs.iter()
         .enumerate()
         .map(|(tab_idx, tab)| {
-            tab.panes
+            tab.panes()
                 .iter()
                 .filter(|(pane_id, _)| {
-                    !(tab_idx == active_tab_idx && **pane_id == tab.active_pane_id)
+                    !(tab_idx == active_tab_idx && **pane_id == tab.active_pane_id())
                 })
                 .filter_map(|(_, pane)| pane_attention(pane))
                 .max()
@@ -110,7 +111,7 @@ pub fn drain<S: std::hash::BuildHasher>(
 ) {
     for (tab_idx, tab) in tabs.iter_mut().enumerate() {
         let tab_id = tab.id;
-        for (pane_id, pane) in &mut tab.panes {
+        for (pane_id, pane) in tab.panes_mut() {
             if (tab_idx, *pane_id) == active_visible {
                 if pane.grid.host().bell_latched() {
                     if was_same_active {

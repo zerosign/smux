@@ -1,7 +1,11 @@
 pub mod attention;
+pub mod input;
 pub mod ipc;
 pub mod osc_7501;
+pub mod pane;
 pub mod pty;
+pub mod render;
 pub mod session;
+pub mod tab;
 pub mod tree_event;
 pub mod workspace;

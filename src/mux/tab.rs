@@ -1,0 +1,614 @@
+use std::collections::HashMap;
+use std::io;
+
+use crate::layout::bsp::{BspArena, CellPx, Rect, ResizeDirection, SplitAxis, SplitRatio};
+use crate::mux::pane::Pane;
+
+pub struct StashedPane {
+    pub pane: Pane,
+    pub origin_tab_id: u32,
+    pub origin_axis: Option<SplitAxis>,
+    pub stashed_at: std::time::Instant,
+}
+
+pub struct Tab {
+    pub id: u32,
+    pub title: String,
+    panes: HashMap<u32, Pane>,
+    active_pane_id: u32,
+    bsp_arena: BspArena,
+    zoomed_pane: Option<u32>,
+}
+
+impl Tab {
+    #[must_use]
+    pub fn new(id: u32, title: String) -> Self {
+        Self {
+            id,
+            title,
+            panes: HashMap::new(),
+            active_pane_id: 0,
+            bsp_arena: BspArena::empty(),
+            zoomed_pane: None,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn active_pane_id(&self) -> u32 {
+        self.active_pane_id
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn zoomed_pane(&self) -> Option<u32> {
+        self.zoomed_pane
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn bsp_arena(&self) -> &BspArena {
+        &self.bsp_arena
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn panes(&self) -> &HashMap<u32, Pane> {
+        &self.panes
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn pane(&self, id: u32) -> Option<&Pane> {
+        self.panes.get(&id)
+    }
+
+    #[inline]
+    pub fn pane_mut(&mut self, id: u32) -> Option<&mut Pane> {
+        self.panes.get_mut(&id)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn active_pane(&self) -> Option<&Pane> {
+        self.panes.get(&self.active_pane_id)
+    }
+
+    #[inline]
+    pub fn active_pane_mut(&mut self) -> Option<&mut Pane> {
+        self.panes.get_mut(&self.active_pane_id)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn pane_count(&self) -> usize {
+        self.panes.len()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.panes.is_empty()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn contains_pane(&self, id: u32) -> bool {
+        self.panes.contains_key(&id)
+    }
+
+    #[inline]
+    pub fn panes_mut(&mut self) -> std::collections::hash_map::IterMut<'_, u32, Pane> {
+        self.panes.iter_mut()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn into_panes(self) -> HashMap<u32, Pane> {
+        self.panes
+    }
+
+    #[must_use]
+    pub fn find_divider_at(&self, col: u16, row: u16) -> Option<(usize, SplitAxis, Rect)> {
+        let (node_id, axis) = self.bsp_arena.find_divider_at(col, row)?;
+        let bounds = self.bsp_arena.nodes[node_id].rect();
+        Some((node_id, axis, bounds))
+    }
+
+    pub fn sync_viewports(&mut self) {
+        for (pane_id, rect) in self.bsp_arena.collect_leaf_rects() {
+            if let Some(pane) = self.panes.get_mut(&pane_id) {
+                pane.set_rect(rect);
+            }
+        }
+    }
+
+    pub fn apply_layout_and_notify_children(&mut self) {
+        self.sync_viewports();
+        for pane in self.panes.values_mut() {
+            let rect = pane.rect();
+            pane.resize(rect);
+        }
+    }
+
+    pub fn place_initial_pane(&mut self, mut pane: Pane, bounds: Rect) {
+        let pane_id = pane.id;
+        pane.resize(bounds);
+        self.bsp_arena = BspArena::new(pane_id, bounds);
+        self.active_pane_id = pane_id;
+        self.panes.insert(pane_id, pane);
+    }
+
+    pub fn insert_pane(&mut self, pane: Pane, rect: Rect) -> bool {
+        let pane_id = pane.id;
+        if self.bsp_arena.is_empty() {
+            self.bsp_arena = BspArena::new(pane_id, rect);
+        }
+        self.panes.insert(pane_id, pane);
+        self.active_pane_id = pane_id;
+        if self.panes.len() > 1 {
+            self.apply_layout_and_notify_children();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Splits the active pane in BSP tree, returning the new pane's rect.
+    ///
+    /// # Errors
+    /// Returns an `io::Error` if BSP splitting fails.
+    pub fn split_pane_tree(&mut self, new_pane_id: u32, axis: SplitAxis) -> io::Result<Rect> {
+        let (_r1, r2) = self
+            .bsp_arena
+            .split_pane(self.active_pane_id, new_pane_id, axis, SplitRatio::HALF)
+            .map_err(io::Error::other)?;
+        Ok(r2)
+    }
+
+    pub fn insert_split_pane(&mut self, pane: Pane) {
+        let new_pane_id = pane.id;
+        self.panes.insert(new_pane_id, pane);
+        self.active_pane_id = new_pane_id;
+        self.apply_layout_and_notify_children();
+    }
+
+    pub fn remove_pane(&mut self, pane_id: u32) -> (Option<Pane>, u32, bool) {
+        let removed = self.panes.remove(&pane_id);
+        self.active_pane_id = self
+            .bsp_arena
+            .remove_pane(pane_id)
+            .or_else(|| self.panes.keys().next().copied())
+            .unwrap_or(0);
+        let next_active = self.active_pane_id;
+        self.apply_layout_and_notify_children();
+        let tab_empty = self.panes.is_empty();
+        (removed, next_active, tab_empty)
+    }
+
+    /// Removes `pane_id` for stashing, returning `(pane, origin_axis)`.
+    pub fn stash_remove_pane(&mut self, pane_id: u32) -> Option<(Pane, Option<SplitAxis>)> {
+        let origin_axis = self.bsp_arena.parent_split_axis(pane_id);
+        let pane = self.panes.remove(&pane_id)?;
+        self.active_pane_id = self
+            .bsp_arena
+            .remove_pane(pane_id)
+            .or_else(|| self.panes.keys().next().copied())
+            .unwrap_or(0);
+        self.apply_layout_and_notify_children();
+        Some((pane, origin_axis))
+    }
+
+    /// Attempts to restore `pane` as a split of the active pane; returns `Some(pane)`
+    /// unchanged if the remaining space is too small to split.
+    pub fn restore_split_pane(&mut self, pane: Pane, axis: SplitAxis) -> Option<Pane> {
+        let pane_id = pane.id;
+        if self
+            .bsp_arena
+            .split_pane(self.active_pane_id, pane_id, axis, SplitRatio::HALF)
+            .is_ok()
+        {
+            self.active_pane_id = pane_id;
+            self.panes.insert(pane_id, pane);
+            self.apply_layout_and_notify_children();
+            None
+        } else {
+            Some(pane)
+        }
+    }
+
+    pub fn resize_pane(&mut self, dir: ResizeDirection, delta: u16) -> bool {
+        if self.panes.len() <= 1 || self.zoomed_pane.is_some() {
+            return false;
+        }
+        if self.bsp_arena.resize_pane(self.active_pane_id, dir, delta) {
+            self.apply_layout_and_notify_children();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn resize_all(&mut self, bounds: Rect) {
+        self.bsp_arena.compute_layout(bounds);
+        if let Some(active_id) = self.zoomed_pane {
+            if let Some(pane) = self.panes.get_mut(&active_id) {
+                pane.resize(bounds);
+            }
+        } else {
+            self.apply_layout_and_notify_children();
+        }
+    }
+
+    pub fn set_split_ratio(&mut self, node_id: usize, ratio: SplitRatio) {
+        self.bsp_arena.set_split_ratio(node_id, ratio);
+        self.apply_layout_and_notify_children();
+    }
+
+    pub fn toggle_zoom(&mut self, bounds: Rect) -> bool {
+        if self.panes.len() <= 1 {
+            return false;
+        }
+        if self.zoomed_pane.take().is_some() {
+            self.apply_layout_and_notify_children();
+        } else {
+            let active_id = self.active_pane_id;
+            self.zoomed_pane = Some(active_id);
+            if let Some(pane) = self.panes.get_mut(&active_id) {
+                pane.resize(bounds);
+            }
+        }
+        true
+    }
+
+    pub fn clear_zoom(&mut self) {
+        self.zoomed_pane = None;
+    }
+
+    pub fn focus_pane(&mut self, pane_id: u32) -> Option<u32> {
+        if self.active_pane_id == pane_id || !self.panes.contains_key(&pane_id) {
+            return None;
+        }
+        let prev_id = self.active_pane_id;
+        self.active_pane_id = pane_id;
+        Some(prev_id)
+    }
+
+    pub fn focus_pane_if_present(&mut self, pane_id: u32) {
+        if self.panes.contains_key(&pane_id) {
+            self.active_pane_id = pane_id;
+        }
+    }
+
+    pub fn focus_direction(&mut self, dir_x: i32, dir_y: i32) -> Option<(u32, u32)> {
+        if self.panes.len() <= 1 {
+            return None;
+        }
+        let cur_id = self.active_pane_id;
+        let cur_rect = self.panes.get(&cur_id).map(Pane::rect)?;
+
+        let mut best_id = None;
+        let mut min_cost = i64::MAX;
+
+        for (&pane_id, pane) in &self.panes {
+            if pane_id == cur_id {
+                continue;
+            }
+            if let Some(c) = cur_rect.directional_focus_cost(pane.rect(), dir_x, dir_y)
+                && c < min_cost
+            {
+                min_cost = c;
+                best_id = Some(pane_id);
+            }
+        }
+
+        let id = best_id?;
+        let prev_id = self.active_pane_id;
+        self.zoomed_pane = None;
+        self.active_pane_id = id;
+        Some((prev_id, id))
+    }
+
+    pub fn focus_next(&mut self) -> Option<(u32, u32)> {
+        if self.panes.len() <= 1 {
+            return None;
+        }
+        let mut pane_ids: Vec<u32> = self.panes.keys().copied().collect();
+        pane_ids.sort_unstable();
+        let pos = pane_ids
+            .iter()
+            .position(|&id| id == self.active_pane_id)?;
+        let prev_id = self.active_pane_id;
+        let next_id = pane_ids[(pos + 1) % pane_ids.len()];
+        self.active_pane_id = next_id;
+        Some((prev_id, next_id))
+    }
+
+    /// Toggles the active split axis between Horizontal and Vertical.
+    ///
+    /// # Errors
+    /// Returns an error string if there is no active pane or [`BspArena::toggle_split_axis`] fails.
+    pub fn flip_split(&mut self) -> Result<SplitAxis, String> {
+        if self.active_pane_id == 0 {
+            return Err("No active pane".to_string());
+        }
+        let new_axis = self
+            .bsp_arena
+            .toggle_split_axis(self.active_pane_id)
+            .map_err(|e| e.to_string())?;
+        self.apply_layout_and_notify_children();
+        Ok(new_axis)
+    }
+
+    /// Swaps the active pane with its immediate sibling in the split tree.
+    ///
+    /// # Errors
+    /// Returns an error string if there is no active pane or [`BspArena::swap_sibling_panes`] fails.
+    pub fn swap_pane(&mut self) -> Result<u32, String> {
+        if self.active_pane_id == 0 {
+            return Err("No active pane".to_string());
+        }
+        self.bsp_arena
+            .swap_sibling_panes(self.active_pane_id)
+            .map_err(|e| e.to_string())?;
+        self.apply_layout_and_notify_children();
+        Ok(self.active_pane_id)
+    }
+
+    pub fn set_cell_px(&mut self, cell_px: CellPx) {
+        for pane in self.panes.values_mut() {
+            pane.set_cell_px(cell_px);
+        }
+    }
+
+    pub fn invalidate_panes(&mut self) {
+        for pane in self.panes.values_mut() {
+            pane.mark_damaged();
+        }
+    }
+
+    pub fn flush_pty_writes(&mut self) -> bool {
+        let mut any_pending = false;
+        for pane in self.panes.values_mut() {
+            if pane.pty.flush() {
+                any_pending = true;
+            }
+        }
+        any_pending
+    }
+
+    pub fn apply_theme(&mut self, is_light: bool, notif: &[u8]) {
+        for pane in self.panes.values_mut() {
+            pane.grid.host_mut().set_light_theme(is_light);
+            if pane.grid.modes().color_scheme_reporting() {
+                let _ = rustix::io::write(&pane.pty.master, notif);
+            }
+        }
+    }
+}
+
+/// Non-empty ordered list of tabs with active-tab selection and monotonic ID allocation.
+pub struct Tabs {
+    items: Vec<Tab>,
+    active_idx: usize,
+    /// Monotonic tab id allocator (id 1 is the initial tab).
+    next_id: u32,
+}
+
+impl Default for Tabs {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Tabs {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            items: vec![Tab::new(1, "#1".to_string())],
+            active_idx: 0,
+            next_id: 2,
+        }
+    }
+
+    pub fn alloc_id(&mut self) -> u32 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn as_slice(&self) -> &[Tab] {
+        &self.items
+    }
+
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [Tab] {
+        &mut self.items
+    }
+
+    #[inline]
+    pub fn iter(&self) -> std::slice::Iter<'_, Tab> {
+        self.items.iter()
+    }
+
+    #[inline]
+    pub fn iter_mut(&mut self) -> std::slice::IterMut<'_, Tab> {
+        self.items.iter_mut()
+    }
+
+    #[cfg(test)]
+    pub fn as_mut_vec(&mut self) -> &mut Vec<Tab> {
+        &mut self.items
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn get(&self, idx: usize) -> Option<&Tab> {
+        self.items.get(idx)
+    }
+
+    #[inline]
+    pub fn get_mut(&mut self, idx: usize) -> Option<&mut Tab> {
+        self.items.get_mut(idx)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn active_idx(&self) -> usize {
+        self.active_idx
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    #[must_use]
+    pub fn next_idx(&self) -> usize {
+        (self.active_idx + 1) % self.items.len()
+    }
+
+    #[must_use]
+    pub fn prev_idx(&self) -> usize {
+        if self.active_idx == 0 {
+            self.items.len().saturating_sub(1)
+        } else {
+            self.active_idx - 1
+        }
+    }
+
+    #[must_use]
+    pub fn idx_by_id(&self, id: u32) -> Option<usize> {
+        self.items.iter().position(|t| t.id == id)
+    }
+
+    #[must_use]
+    pub fn by_id_mut(&mut self, id: u32) -> Option<&mut Tab> {
+        self.items.iter_mut().find(|t| t.id == id)
+    }
+
+    #[must_use]
+    pub fn find_pane(&self, pane_id: u32) -> Option<&Pane> {
+        self.items.iter().find_map(|t| t.pane(pane_id))
+    }
+
+    pub fn find_pane_mut(&mut self, pane_id: u32) -> Option<&mut Pane> {
+        self.items.iter_mut().find_map(|t| t.pane_mut(pane_id))
+    }
+
+    #[must_use]
+    pub fn locate_pane(&self, pane_id: u32) -> Option<usize> {
+        self.items.iter().position(|t| t.contains_pane(pane_id))
+    }
+
+    #[must_use]
+    pub fn all_empty(&self) -> bool {
+        self.items.iter().all(Tab::is_empty)
+    }
+
+    #[must_use]
+    pub fn total_panes(&self) -> usize {
+        self.items.iter().map(Tab::pane_count).sum()
+    }
+
+    #[must_use]
+    pub fn idx_by_title(&self, query: &str) -> Option<(usize, u32)> {
+        let query_clean = query.trim_start_matches('#');
+        self.items.iter().enumerate().find_map(|(pos, t)| {
+            (t.title.eq_ignore_ascii_case(query)
+                || t.title.trim_start_matches('#').eq_ignore_ascii_case(query_clean))
+            .then_some((pos, t.id))
+        })
+    }
+
+    pub fn focus_pane_by_id(&mut self, pane_id: u32) -> Option<(usize, u32)> {
+        for (tab_idx, tab) in self.items.iter_mut().enumerate() {
+            if tab.contains_pane(pane_id) {
+                tab.focus_pane_if_present(pane_id);
+                return Some((tab_idx, tab.id));
+            }
+        }
+        None
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn active(&self) -> &Tab {
+        &self.items[self.active_idx]
+    }
+
+    #[inline]
+    pub fn active_mut(&mut self) -> &mut Tab {
+        &mut self.items[self.active_idx]
+    }
+
+    pub fn push(&mut self, tab: Tab) -> usize {
+        let idx = self.items.len();
+        self.items.push(tab);
+        idx
+    }
+
+    pub fn push_and_activate(&mut self, tab: Tab) -> usize {
+        let idx = self.push(tab);
+        self.active_idx = idx;
+        idx
+    }
+
+    pub fn rename_active(&mut self, title: String) {
+        self.items[self.active_idx].title = title;
+    }
+
+    /// Switches `active_idx` to `idx`, returning `(prev_pane_id, next_pane_id)`.
+    pub fn switch(&mut self, idx: usize) -> Option<(u32, u32)> {
+        if idx >= self.items.len() {
+            return None;
+        }
+        let prev_pane = self.items.get(self.active_idx).map_or(0, |t| t.active_pane_id);
+        self.active_idx = idx;
+        let next_pane = self.items.get(self.active_idx).map_or(0, |t| t.active_pane_id);
+        Some((prev_pane, next_pane))
+    }
+
+    /// Removes tab `idx` when multiple tabs exist, returning `(removed_tab, new_active_idx)`.
+    pub fn remove(&mut self, idx: usize) -> Option<(Tab, usize)> {
+        if self.items.len() <= 1 || idx >= self.items.len() {
+            return None;
+        }
+        let tab = self.items.remove(idx);
+        let new_idx = if self.active_idx > idx {
+            self.active_idx - 1
+        } else if self.active_idx >= self.items.len() {
+            self.items.len() - 1
+        } else {
+            self.active_idx
+        };
+        Some((tab, new_idx))
+    }
+}
+
+impl<'a> IntoIterator for &'a Tabs {
+    type Item = &'a Tab;
+    type IntoIter = std::slice::Iter<'a, Tab>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut Tabs {
+    type Item = &'a mut Tab;
+    type IntoIter = std::slice::IterMut<'a, Tab>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter_mut()
+    }
+}

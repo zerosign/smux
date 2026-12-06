@@ -1,450 +1,26 @@
 use std::collections::HashMap;
 use std::io;
-use std::os::fd::{AsRawFd, OwnedFd};
 
-use calloop::RegistrationToken;
+use crate::layout::bsp::{CellPx, Rect, SplitAxis, SplitRatio};
+use crate::mux::pane::Drain;
+pub use crate::mux::pane::Pane;
+pub use crate::mux::tab::{StashedPane, Tab, Tabs};
 
-use crate::input::copy_mode::CopyModeState;
-use crate::layout::bsp::{BspArena, CellPx, Rect, ResizeDirection, SplitAxis};
-use crate::mux::osc_7501::PaneRecordStore;
-use crate::term::cell::TerminalCell;
-use crate::term::ring::Buffer;
-use crate::ui::compositor::{Compositor, Viewport};
-use crate::vte::{PaneGrid, VteDispatcher};
-
-pub struct Pane {
-    pub id: u32,
-    pub pty: crate::mux::pty::PtySession,
-    pub token: Option<RegistrationToken>,
-    pub pidfd_token: Option<RegistrationToken>,
-    pub buffer: Buffer,
-    pub viewport: Viewport,
-    pub program_status: PaneRecordStore,
-    pub copy_mode: Option<CopyModeState>,
-    pub grid: PaneGrid,
-    pub parser: crate::parser::SmuxParser,
-    pub cell_px: CellPx,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Drain {
-    Active { bytes: usize, yielded: bool },
-    Closed { bytes: usize },
-}
-
-impl Pane {
-    /// Creates a new [`Pane`] with an allocated scrollback ring buffer and VTE grid.
-    ///
-    /// # Errors
-    /// Returns an `io::Error` if allocating the `memfd`-backed scrollback [`Buffer`] fails.
-    pub fn new(
-        id: u32,
-        child_pid: u32,
-        pty_master: OwnedFd,
-        viewport: Viewport,
-        scrollback_limit: usize,
-    ) -> io::Result<Self> {
-        let buffer = Buffer::new(scrollback_limit, viewport.width as usize)?;
-        let pty_raw_fd = pty_master.as_raw_fd();
-        let grid = PaneGrid::new(viewport.rect().grid_size(), pty_raw_fd);
-        let parser = crate::parser::SmuxParser::new();
-        Ok(Self {
-            id,
-            pty: crate::mux::pty::PtySession::new(child_pid, pty_master),
-            token: None,
-            pidfd_token: None,
-            buffer,
-            viewport,
-            program_status: PaneRecordStore::new(),
-            copy_mode: None,
-            grid,
-            parser,
-            cell_px: CellPx::DEFAULT,
-        })
-    }
-
-    fn sync_foreground_child(&mut self) {
-        if self
-            .pty
-            .child_exited(self.grid.has_foreground_child_state())
-        {
-            self.grid.on_child_exit(&mut self.viewport);
-        }
-    }
-
-    #[inline]
-    pub fn notify_focus(&self, focused: bool) {
-        if self.grid.modes().focus_reporting() {
-            let seq: &[u8] = if focused { b"\x1b[I" } else { b"\x1b[O" };
-            let _ = rustix::io::write(&self.pty.master, seq);
-        }
-    }
-
-    #[inline]
-    #[must_use]
-    pub fn rect(&self) -> Rect {
-        self.viewport.rect()
-    }
-
-    pub fn set_cell_px(&mut self, cell_px: CellPx) {
-        self.cell_px = cell_px;
-        self.grid.set_cell_px(cell_px);
-        self.pty.resize(self.rect(), self.cell_px);
-    }
-
-    pub fn apply_rect(&mut self, rect: Rect) {
-        self.viewport.set_rect(rect);
-        self.grid.resize(rect.grid_size(), &mut self.buffer);
-        self.pty.resize(rect, self.cell_px);
-    }
-
-    pub fn scroll_up(&mut self, lines: usize) {
-        if self.copy_mode.is_none() {
-            self.copy_mode = Some(CopyModeState::new(
-                self.viewport.cursor_col as usize,
-                self.viewport.cursor_row as usize,
-            ));
-        }
-        let head = self.buffer.head();
-        let total_lines = head + self.grid.height();
-        let vh = self.viewport.height as usize;
-        let max_scroll = total_lines.saturating_sub(vh);
-        self.viewport.scroll_offset = (self.viewport.scroll_offset + lines).min(max_scroll);
-        if let Some(cm) = &mut self.copy_mode {
-            cm.scroll_offset = self.viewport.scroll_offset;
-        }
-        self.viewport.damage.mark_all(self.grid.height());
-    }
-
-    pub fn scroll_down(&mut self, lines: usize) {
-        self.viewport.scroll_offset = self.viewport.scroll_offset.saturating_sub(lines);
-        if let Some(cm) = &mut self.copy_mode {
-            cm.scroll_offset = self.viewport.scroll_offset;
-        }
-        if self.viewport.scroll_offset == 0
-            && self
-                .copy_mode
-                .as_ref()
-                .is_none_or(|cm| cm.selection_anchor.is_none())
-        {
-            self.copy_mode = None;
-        }
-        self.viewport.damage.mark_all(self.viewport.height as usize);
-    }
-
-    pub fn exit_scrollback(&mut self) {
-        self.viewport.scroll_offset = 0;
-        self.copy_mode = None;
-        self.viewport.damage.mark_all(self.viewport.height as usize);
-    }
-
-    #[inline]
-    #[must_use]
-    pub fn abs_line(&self, r: usize) -> usize {
-        let head = self.buffer.head();
-        let scroll_offset = self.viewport.scroll_offset;
-        let vh = self.viewport.height as usize;
-        let total_lines = head + self.grid.height();
-        let start_line = total_lines.saturating_sub(vh + scroll_offset);
-        start_line + r
-    }
-
-    #[inline]
-    #[must_use]
-    pub fn line_cells(&self, abs_line: usize) -> &[TerminalCell] {
-        let head = self.buffer.head();
-        if abs_line < head {
-            self.buffer.line(abs_line)
-        } else {
-            let grid_row = abs_line - head;
-            if grid_row < self.grid.height() {
-                self.grid.row_cells(grid_row)
-            } else {
-                &[]
-            }
-        }
-    }
-
-    #[must_use]
-    pub fn selected_text(&self, start: (usize, usize), end: (usize, usize)) -> String {
-        let (p1, p2) = crate::layout::geom::order_grid_points(start, end);
-
-        let mut lines = Vec::new();
-        for abs_line in p1.1..=p2.1 {
-            let row_cells = self.line_cells(abs_line);
-            let col_start = if abs_line == p1.1 { p1.0 } else { 0 };
-            let col_end = if abs_line == p2.1 {
-                (p2.0 + 1).min(row_cells.len())
-            } else {
-                row_cells.len()
-            };
-            // Whole-pair selection: a range ending on a wide primary would
-            // otherwise yank half a glyph (docs/60 deferred item, resolved).
-            let (col_start, col_end) =
-                crate::term::cell::pair_closed_cols(row_cells, col_start, col_end);
-
-            if col_start < col_end && col_start < row_cells.len() {
-                let slice = &row_cells[col_start..col_end];
-                lines.push(crate::input::copy_mode::extract_text_from_cells(slice));
-            } else {
-                lines.push(String::new());
-            }
-        }
-        lines.join("\n")
-    }
-
-    #[must_use]
-    pub fn selected_cells(
-        &self,
-        start: (usize, usize),
-        end: (usize, usize),
-    ) -> Vec<TerminalCell> {
-        let (p1, p2) = crate::layout::geom::order_grid_points(start, end);
-
-        let mut res = Vec::new();
-        for abs_line in p1.1..=p2.1 {
-            let row_cells = self.line_cells(abs_line);
-            let col_start = if abs_line == p1.1 { p1.0 } else { 0 };
-            let col_end = if abs_line == p2.1 {
-                (p2.0 + 1).min(row_cells.len())
-            } else {
-                row_cells.len()
-            };
-
-            if col_start < col_end && col_start < row_cells.len() {
-                res.extend_from_slice(&row_cells[col_start..col_end]);
-            }
-        }
-        res
-    }
-
-    /// Starts a mouse drag selection at 1-based screen `(col, row)`.
-    pub fn begin_selection(&mut self, col: u16, row: u16) {
-        let local = self.rect().screen_1based_to_local(col, row);
-        let abs_line = self.abs_line(local.row);
-        // Clicks landing on a wide pair's continuation half anchor on the primary (docs/60).
-        let local_col = crate::term::cell::pair_start_at(self.line_cells(abs_line), local.col);
-        let cm = self
-            .copy_mode
-            .get_or_insert_with(|| CopyModeState::new(local.col, local.row));
-        cm.cursor_col = local_col;
-        cm.cursor_row = local.row;
-        cm.selection_anchor = Some((local_col, abs_line));
-        self.viewport.damage.mark_all(self.viewport.height as usize);
-    }
-
-    /// Extends an active mouse drag selection to 1-based screen `(col, row)`,
-    /// auto-scrolling when dragging past the top or bottom edge.
-    pub fn extend_selection(&mut self, col: u16, row: u16) {
-        let pane_rect = self.rect();
-        if row <= pane_rect.y + 1 {
-            self.scroll_up(1);
-        } else if row >= pane_rect.bottom() && self.viewport.scroll_offset > 0 {
-            self.scroll_down(1);
-        }
-
-        let local = pane_rect.screen_1based_to_local(col, row);
-        let abs_line = self.abs_line(local.row);
-        let cm = self
-            .copy_mode
-            .get_or_insert_with(|| CopyModeState::new(local.col, local.row));
-        cm.cursor_col = local.col;
-        cm.cursor_row = local.row;
-        if cm.selection_anchor.is_none() {
-            cm.selection_anchor = Some((local.col, abs_line));
-        }
-        self.viewport.damage.mark_all(self.viewport.height as usize);
-    }
-
-    /// Finishes a mouse drag selection, returning the selected text if non-empty.
-    pub fn finish_selection(&mut self) -> Option<String> {
-        let is_live = self.viewport.scroll_offset == 0;
-        let cur_row = self.copy_mode.as_ref().map_or(0, |cm| cm.cursor_row);
-        let cur_abs_line = self.abs_line(cur_row);
-        let selection = self.copy_mode.as_ref().and_then(|cm| {
-            cm.selection_anchor
-                .map(|anchor| (anchor, (cm.cursor_col, cur_abs_line)))
-        });
-
-        let mut copied = None;
-        if let Some((anchor, target)) = selection {
-            if anchor != target {
-                let text = self.selected_text(anchor, target);
-                if !text.is_empty() {
-                    copied = Some(text);
-                }
-            } else if !is_live && let Some(cm) = &mut self.copy_mode {
-                cm.selection_anchor = None;
-                self.viewport.damage.mark_all(self.viewport.height as usize);
-            }
-        }
-        if is_live {
-            self.copy_mode = None;
-            self.viewport.damage.mark_all(self.viewport.height as usize);
-        }
-        copied
-    }
-
-    /// Drains up to `max_reads` chunks from `self.pty` using the reusable `read_buf`.
-    pub(crate) fn drain(&mut self, read_buf: &mut [u8], max_reads: usize) -> Drain {
-        let mut total = 0;
-        let mut closed = false;
-        let mut reads = 0;
-
-        while reads < max_reads {
-            match self.pty.read(read_buf) {
-                Ok(n) if n > 0 => {
-                    reads += 1;
-                    total += n;
-                    let slice = &read_buf[..n];
-
-                    let mut dispatcher = VteDispatcher {
-                        grid: &mut self.grid,
-                        scrollback: &mut self.buffer,
-                        viewport: &mut self.viewport,
-                        status_store: &mut self.program_status,
-                    };
-
-                    self.parser.advance(&mut dispatcher, slice);
-                }
-                // EAGAIN is "nothing right now" — the pane stays live. EOF
-                // (`Ok(0)`), EIO (slave closed) and any other error mean the
-                // stream is over, so they share one exit instead of three arms
-                // that had to be kept in sync by hand.
-                Err(rustix::io::Errno::AGAIN) => break,
-                Ok(_) | Err(_) => {
-                    closed = true;
-                    break;
-                }
-            }
-        }
-
-        if closed {
-            Drain::Closed { bytes: total }
-        } else {
-            if total > 0 {
-                self.sync_foreground_child();
-            }
-            Drain::Active {
-                bytes: total,
-                yielded: reads == max_reads,
-            }
-        }
-    }
-
-    pub(crate) fn highlight_selection(
-        &self,
-        clipped: Rect,
-        compositor: &mut Compositor,
-        bg: u32,
-        fg: u32,
-    ) {
-        let Some(ref cm) = self.copy_mode else {
-            return;
-        };
-        let Some(anchor) = cm.selection_anchor else {
-            return;
-        };
-        let target = (cm.cursor_col, self.abs_line(cm.cursor_row));
-        let (p1, p2) = crate::layout::geom::order_grid_points(anchor, target);
-        let x0 = clipped.x as usize;
-        let w = clipped.width as usize;
-        let inner_h = clipped.height as usize;
-        for r in 0..inner_h {
-            let r_abs_line = self.abs_line(r);
-            if r_abs_line < p1.1 || r_abs_line > p2.1 {
-                continue;
-            }
-            let c_start = if r_abs_line == p1.1 { p1.0 } else { 0 };
-            let c_end = if r_abs_line == p2.1 {
-                (p2.0 + 1).min(w)
-            } else {
-                w
-            };
-            let (c_start, c_end) = {
-                let cells = self.line_cells(r_abs_line);
-                let (s, e) = crate::term::cell::pair_closed_cols(cells, c_start, c_end);
-                (s.min(w), e.min(w))
-            };
-            if c_start >= c_end || c_start >= w {
-                continue;
-            }
-            let screen_r = clipped.y as usize + r;
-            compositor.highlight_span(screen_r, x0 + c_start..x0 + c_end, bg, fg);
-        }
-    }
-}
-
-pub struct StashedPane {
-    pub pane: Pane,
-    pub origin_tab_id: u32,
-    pub origin_axis: Option<SplitAxis>,
-    pub stashed_at: std::time::Instant,
-}
-
-pub struct Tab {
-    pub id: u32,
-    pub title: String,
-    pub panes: HashMap<u32, Pane>,
-    pub active_pane_id: u32,
-    pub bsp_arena: BspArena,
-    pub zoomed_pane: Option<u32>,
-}
-
-impl Tab {
-    #[must_use]
-    pub fn new(id: u32, title: String) -> Self {
-        Self {
-            id,
-            title,
-            panes: HashMap::new(),
-            active_pane_id: 0,
-            bsp_arena: BspArena::empty(),
-            zoomed_pane: None,
-        }
-    }
-
-    pub fn sync_viewports(&mut self) {
-        for (pane_id, rect) in self.bsp_arena.collect_leaf_rects() {
-            if let Some(pane) = self.panes.get_mut(&pane_id) {
-                pane.viewport.set_rect(rect);
-            }
-        }
-    }
-
-    pub fn apply_layout_and_notify_children(&mut self) {
-        self.sync_viewports();
-        for pane in self.panes.values_mut() {
-            let rect = pane.rect();
-            pane.apply_rect(rect);
-        }
-    }
-
-    pub fn resize_pane(&mut self, dir: ResizeDirection, delta: u16) -> bool {
-        if self.panes.len() <= 1 || self.zoomed_pane.is_some() {
-            return false;
-        }
-        if self.bsp_arena.resize_pane(self.active_pane_id, dir, delta) {
-            self.apply_layout_and_notify_children();
-            true
-        } else {
-            false
-        }
-    }
-}
-
-/// Owns the tab tree, active selection, monotonic ID allocators, stashed panes,
+/// Owns the tab collection, monotonic pane ID allocator, stashed panes,
 /// and child-PID lookup table.
 pub struct Workspace {
-    pub tabs: Vec<Tab>,
-    pub active_tab_idx: usize,
-    /// Monotonic tab id allocator (id 1 is the initial tab).
-    pub next_tab_id: u32,
-    pub next_pane_id: u32,
+    tabs: Tabs,
+    next_pane_id: u32,
     /// Session-wide pool of stashed / parked background panes.
-    pub stashed: HashMap<u32, StashedPane>,
+    stashed: HashMap<u32, StashedPane>,
     /// Maps child process PID -> pane ID for SIGCHLD-based exit detection.
-    pub pid_to_pane: HashMap<u32, u32>,
+    pid_to_pane: HashMap<u32, u32>,
+}
+
+pub enum FocusMatch {
+    Pane { pane_id: u32, tab_id: u32, tab_idx: usize },
+    Tab { tab_id: u32, tab_idx: usize },
+    Process { pane_id: u32, tab_id: u32, tab_idx: usize, process: String },
 }
 
 impl Default for Workspace {
@@ -457,9 +33,7 @@ impl Workspace {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            tabs: vec![Tab::new(1, "#1".to_string())],
-            active_tab_idx: 0,
-            next_tab_id: 2,
+            tabs: Tabs::new(),
             next_pane_id: 1,
             stashed: HashMap::new(),
             pid_to_pane: HashMap::new(),
@@ -467,9 +41,7 @@ impl Workspace {
     }
 
     pub fn alloc_tab_id(&mut self) -> u32 {
-        let id = self.next_tab_id;
-        self.next_tab_id += 1;
-        id
+        self.tabs.alloc_id()
     }
 
     pub fn alloc_pane_id(&mut self) -> u32 {
@@ -480,76 +52,320 @@ impl Workspace {
 
     #[inline]
     #[must_use]
+    pub const fn next_pane_id(&self) -> u32 {
+        self.next_pane_id
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn tabs(&self) -> &[Tab] {
+        self.tabs.as_slice()
+    }
+
+    #[cfg(test)]
+    pub fn tabs_mut(&mut self) -> &mut Vec<Tab> {
+        self.tabs.as_mut_vec()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn tab(&self, idx: usize) -> Option<&Tab> {
+        self.tabs.get(idx)
+    }
+
+    #[inline]
+    pub fn tab_mut(&mut self, idx: usize) -> Option<&mut Tab> {
+        self.tabs.get_mut(idx)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn active_tab_idx(&self) -> usize {
+        self.tabs.active_idx()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn tab_count(&self) -> usize {
+        self.tabs.len()
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn stashed(&self) -> &HashMap<u32, StashedPane> {
+        &self.stashed
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn pid_to_pane(&self) -> &HashMap<u32, u32> {
+        &self.pid_to_pane
+    }
+
+    #[must_use]
+    pub fn tab_idx_by_id(&self, id: u32) -> Option<usize> {
+        self.tabs.idx_by_id(id)
+    }
+
+    pub fn push_tab(&mut self, tab: Tab) -> usize {
+        self.tabs.push(tab)
+    }
+
+    pub fn rename_active_tab(&mut self, title: String) {
+        self.tabs.rename_active(title);
+    }
+
+    /// Switches `active_tab_idx` to `idx`, returning `(prev_pane_id, next_pane_id)`.
+    pub fn switch_tab(&mut self, idx: usize) -> Option<(u32, u32)> {
+        self.tabs.switch(idx)
+    }
+
+    /// Removes tab `idx` when multiple tabs exist, returning `(removed_tab, new_active_idx)`.
+    pub fn remove_tab(&mut self, idx: usize) -> Option<(Tab, usize)> {
+        self.tabs.remove(idx)
+    }
+
+    pub fn track_pid(&mut self, pid: u32, pane_id: u32) {
+        if pid > 0 {
+            self.pid_to_pane.insert(pid, pane_id);
+        }
+    }
+
+    pub fn untrack_pid(&mut self, pid: u32) {
+        self.pid_to_pane.remove(&pid);
+    }
+
+    pub fn take_pane_for_pid(&mut self, pid: u32) -> Option<u32> {
+        self.pid_to_pane.remove(&pid)
+    }
+
+    pub fn remove_stashed(&mut self, pane_id: u32) -> Option<StashedPane> {
+        self.stashed.remove(&pane_id)
+    }
+
+    pub fn set_cell_px(&mut self, cell_px: CellPx) {
+        for tab in &mut self.tabs {
+            tab.set_cell_px(cell_px);
+        }
+    }
+
+    pub fn resize_all(&mut self, bounds: Rect) {
+        for tab in &mut self.tabs {
+            tab.resize_all(bounds);
+        }
+    }
+
+    pub fn invalidate_active_panes(&mut self) {
+        self.tabs.active_mut().invalidate_panes();
+    }
+
+    pub fn mark_all_panes_damaged(&mut self) {
+        for tab in &mut self.tabs {
+            tab.invalidate_panes();
+        }
+        for stashed in self.stashed.values_mut() {
+            stashed.pane.mark_damaged();
+        }
+    }
+
+    pub fn flush_pty_writes(&mut self) -> bool {
+        let mut any_pending = false;
+        for tab in &mut self.tabs {
+            if tab.flush_pty_writes() {
+                any_pending = true;
+            }
+        }
+        any_pending
+    }
+
+    pub fn apply_theme(&mut self, is_light: bool) {
+        let notif = if is_light {
+            b"\x1b[?997;2n"
+        } else {
+            b"\x1b[?997;1n"
+        };
+        for tab in &mut self.tabs {
+            tab.apply_theme(is_light, notif);
+        }
+        for stashed in self.stashed.values_mut() {
+            stashed.pane.grid.host_mut().set_light_theme(is_light);
+            if stashed.pane.grid.modes().color_scheme_reporting() {
+                let _ = rustix::io::write(&stashed.pane.pty.master, notif);
+            }
+        }
+    }
+
+    pub fn set_split_ratio(&mut self, node_id: usize, ratio: SplitRatio) {
+        self.active_tab_mut().set_split_ratio(node_id, ratio);
+    }
+
+    pub fn focus_pane_in_active_tab(&mut self, pane_id: u32) -> Option<u32> {
+        self.active_tab_mut().focus_pane(pane_id)
+    }
+
+    pub fn focus_pane_at(&mut self, tab_idx: usize, pane_id: u32) -> Option<(u32, u32)> {
+        let (prev_id, _) = self.tabs.switch(tab_idx)?;
+        self.tabs.active_mut().focus_pane_if_present(pane_id);
+        Some((prev_id, pane_id))
+    }
+
+    pub fn find_focus_target(&mut self, query: &str) -> Option<FocusMatch> {
+        if let Ok(num) = query.parse::<u32>() {
+            if let Some((tab_idx, tab_id)) = self.tabs.focus_pane_by_id(num) {
+                return Some(FocusMatch::Pane { pane_id: num, tab_id, tab_idx });
+            }
+            if let Some(pos) = self.tabs.idx_by_id(num) {
+                return Some(FocusMatch::Tab { tab_id: num, tab_idx: pos });
+            }
+        }
+
+        if let Some((tab_idx, tab_id)) = self.tabs.idx_by_title(query) {
+            return Some(FocusMatch::Tab { tab_id, tab_idx });
+        }
+
+        for (tab_idx, tab) in self.tabs.iter_mut().enumerate() {
+            let mut matched_pane = None;
+            for (&p_id, pane) in tab.panes() {
+                let proc_name = pane.display_process();
+                if let Some(name) = proc_name
+                    && name.eq_ignore_ascii_case(query)
+                {
+                    matched_pane = Some((p_id, name));
+                    break;
+                }
+            }
+            if let Some((pane_id, process)) = matched_pane {
+                let tab_id = tab.id;
+                tab.focus_pane_if_present(pane_id);
+                return Some(FocusMatch::Process {
+                    pane_id,
+                    tab_id,
+                    tab_idx,
+                    process,
+                });
+            }
+        }
+        None
+    }
+
+    pub(crate) fn drain_pane(&mut self, pane_id: u32, buf: &mut [u8], max_reads: usize) -> Option<(bool, Drain)> {
+        if let Some(pane) = self.tabs.find_pane_mut(pane_id) {
+            Some((true, pane.drain(buf, max_reads)))
+        } else if let Some(stashed) = self.stashed.get_mut(&pane_id) {
+            Some((false, stashed.pane.drain(buf, max_reads)))
+        } else {
+            None
+        }
+    }
+
+    pub fn drain_attention(
+        &mut self,
+        active_visible: (usize, u32),
+        was_same_active: bool,
+        buf: &mut crate::ui::sink::FrameBuffer,
+    ) {
+        crate::mux::attention::drain(
+            self.tabs.as_mut_slice(),
+            &mut self.stashed,
+            active_visible,
+            was_same_active,
+            buf,
+        );
+    }
+
+    pub fn insert_pane_in_active_tab(&mut self, pane: Pane, rect: Rect) -> bool {
+        self.active_tab_mut().insert_pane(pane, rect)
+    }
+
+    /// Splits the active pane in BSP tree, returning the new pane's rect.
+    ///
+    /// # Errors
+    /// Returns an `io::Error` if BSP splitting fails.
+    pub fn split_pane_tree(&mut self, new_pane_id: u32, axis: SplitAxis) -> io::Result<Rect> {
+        self.active_tab_mut().split_pane_tree(new_pane_id, axis)
+    }
+
+    pub fn insert_split_pane(&mut self, pane: Pane) {
+        self.active_tab_mut().insert_split_pane(pane);
+    }
+
+    pub fn remove_pane_in_tab(&mut self, tab_idx: usize, pane_id: u32) -> (Option<Pane>, u32, bool) {
+        let Some(tab) = self.tabs.get_mut(tab_idx) else {
+            return (None, 0, false);
+        };
+        tab.remove_pane(pane_id)
+    }
+
+    pub fn toggle_zoom(&mut self, bounds: Rect) -> bool {
+        self.active_tab_mut().toggle_zoom(bounds)
+    }
+
+    pub fn write_to_pane(&mut self, pane_id: u32, data: &[u8]) -> Option<bool> {
+        self.active_tab_mut()
+            .pane_mut(pane_id)
+            .map(|p| p.pty.write(data))
+    }
+
+    #[inline]
+    #[must_use]
     pub fn active_tab(&self) -> &Tab {
-        &self.tabs[self.active_tab_idx]
+        self.tabs.active()
     }
 
     #[inline]
     pub fn active_tab_mut(&mut self) -> &mut Tab {
-        &mut self.tabs[self.active_tab_idx]
+        self.tabs.active_mut()
     }
 
     #[must_use]
     pub fn active_pane(&self) -> Option<&Pane> {
-        let tab = self.active_tab();
-        tab.panes.get(&tab.active_pane_id)
+        self.active_tab().active_pane()
     }
 
     pub fn active_pane_mut(&mut self) -> Option<&mut Pane> {
-        let tab = self.active_tab_mut();
-        let active_id = tab.active_pane_id;
-        tab.panes.get_mut(&active_id)
+        self.active_tab_mut().active_pane_mut()
     }
 
     /// Looks up a live or stashed pane by id.
     #[must_use]
     pub fn pane(&self, pane_id: u32) -> Option<&Pane> {
         self.tabs
-            .iter()
-            .find_map(|t| t.panes.get(&pane_id))
+            .find_pane(pane_id)
             .or_else(|| self.stashed.get(&pane_id).map(|s| &s.pane))
     }
 
     /// Mutably looks up a live or stashed pane by id.
     pub fn pane_mut(&mut self, pane_id: u32) -> Option<&mut Pane> {
         self.tabs
-            .iter_mut()
-            .find_map(|t| t.panes.get_mut(&pane_id))
+            .find_pane_mut(pane_id)
             .or_else(|| self.stashed.get_mut(&pane_id).map(|s| &mut s.pane))
     }
 
     /// Returns the index of the tab that owns `pane_id`, if any.
     #[must_use]
     pub fn locate_pane(&self, pane_id: u32) -> Option<usize> {
-        self.tabs
-            .iter()
-            .position(|tab| tab.panes.contains_key(&pane_id))
+        self.tabs.locate_pane(pane_id)
     }
 
     /// Returns `true` when every tab has zero panes.
     #[must_use]
     pub fn all_empty(&self) -> bool {
-        self.tabs.iter().all(|tab| tab.panes.is_empty())
+        self.tabs.all_empty()
     }
 
     #[must_use]
     pub fn next_tab_idx(&self) -> usize {
-        (self.active_tab_idx + 1) % self.tabs.len()
+        self.tabs.next_idx()
     }
 
     #[must_use]
     pub fn prev_tab_idx(&self) -> usize {
-        if self.active_tab_idx == 0 {
-            self.tabs.len().saturating_sub(1)
-        } else {
-            self.active_tab_idx - 1
-        }
+        self.tabs.prev_idx()
     }
 
     #[must_use]
     pub fn active_pane_size(&self) -> (u16, u16) {
-        self.active_pane()
-            .map_or((80, 24), |p| (p.viewport.width, p.viewport.height))
+        self.active_pane().map_or((80, 24), Pane::size)
     }
 
     #[must_use]
@@ -570,32 +386,121 @@ impl Workspace {
     }
 
     pub fn focus_direction(&mut self, dir_x: i32, dir_y: i32) -> Option<(u32, u32)> {
-        let active_tab = self.active_tab_mut();
-        if active_tab.panes.len() <= 1 {
-            return None;
+        self.active_tab_mut().focus_direction(dir_x, dir_y)
+    }
+
+    pub fn focus_next_pane(&mut self) -> Option<(u32, u32)> {
+        self.active_tab_mut().focus_next()
+    }
+
+    /// Toggles the active split axis between Horizontal and Vertical.
+    ///
+    /// # Errors
+    /// Returns an error string if there is no active pane or [`BspArena::toggle_split_axis`] fails.
+    pub fn flip_split(&mut self) -> Result<SplitAxis, String> {
+        self.active_tab_mut().flip_split()
+    }
+
+    /// Swaps the active pane with its immediate sibling in the split tree.
+    ///
+    /// # Errors
+    /// Returns an error string if there is no active pane or [`BspArena::swap_sibling_panes`] fails.
+    pub fn swap_pane(&mut self) -> Result<u32, String> {
+        self.active_tab_mut().swap_pane()
+    }
+
+    /// Validates and returns `(active_tab_idx, active_pane_id)` eligible for stashing.
+    ///
+    /// # Errors
+    /// Returns an error string if no pane can be stashed.
+    pub fn validate_stash(&self) -> Result<(usize, u32), String> {
+        if self.tabs.is_empty() {
+            return Err("No active tab".to_string());
         }
-        let cur_id = active_tab.active_pane_id;
-        let cur_rect = active_tab.panes.get(&cur_id).map(Pane::rect)?;
+        let total_visible_panes = self.tabs.total_panes();
+        if total_visible_panes <= 1 {
+            return Err("Cannot stash the only remaining visible pane in session".to_string());
+        }
+        let active_tab_idx = self.tabs.active_idx();
+        let active_tab = self.tabs.active();
+        let target_pane_id = active_tab.active_pane_id();
+        if target_pane_id == 0 || !active_tab.contains_pane(target_pane_id) {
+            return Err("No active pane to stash".to_string());
+        }
+        Ok((active_tab_idx, target_pane_id))
+    }
 
-        let mut best_id = None;
-        let mut min_cost = i64::MAX;
+    /// Moves `(active_tab_idx, target_pane_id)` into `self.stashed` and collapses its split.
+    /// Returns `(origin_axis, tab_now_empty_with_siblings)`.
+    ///
+    /// # Panics
+    /// Panics only if `target_pane_id` is missing from `tabs[active_tab_idx]`.
+    pub fn stash_pane_at(&mut self, active_tab_idx: usize, target_pane_id: u32) -> (Option<SplitAxis>, bool) {
+        let tab_count = self.tabs.len();
+        let active_tab = self.tabs.get_mut(active_tab_idx).expect("active_tab_idx valid");
+        let (pane, origin_axis) = active_tab
+            .stash_remove_pane(target_pane_id)
+            .expect("target_pane_id present in active tab");
+        let tab_id = active_tab.id;
+        let close_empty = active_tab.is_empty() && tab_count > 1;
+        self.stashed.insert(
+            target_pane_id,
+            StashedPane {
+                pane,
+                origin_tab_id: tab_id,
+                origin_axis,
+                stashed_at: std::time::Instant::now(),
+            },
+        );
+        (origin_axis, close_empty)
+    }
 
-        for (&pane_id, pane) in &active_tab.panes {
-            if pane_id == cur_id {
-                continue;
-            }
-            if let Some(c) = cur_rect.directional_focus_cost(pane.rect(), dir_x, dir_y)
-                && c < min_cost
-            {
-                min_cost = c;
-                best_id = Some(pane_id);
-            }
+    /// Restores a stashed pane into the active tab or a new fallback tab.
+    ///
+    /// # Errors
+    /// Returns an error string if `pane_id` is not in `self.stashed`.
+    pub fn restore_pane(&mut self, pane_id: u32, bounds: Rect) -> Result<u32, String> {
+        let stashed = self
+            .stashed
+            .remove(&pane_id)
+            .ok_or_else(|| format!("Stashed pane #{pane_id} not found"))?;
+        let preferred_axis = stashed.origin_axis;
+        let pane = stashed.pane;
+
+        if self.tabs.is_empty() {
+            let new_id = self.alloc_tab_id();
+            let mut tab = Tab::new(new_id, format!("#{new_id}"));
+            tab.place_initial_pane(pane, bounds);
+            self.tabs.push_and_activate(tab);
+            return Ok(pane_id);
         }
 
-        let id = best_id?;
-        let prev_id = active_tab.active_pane_id;
-        active_tab.zoomed_pane = None;
-        active_tab.active_pane_id = id;
-        Some((prev_id, id))
+        if self.tabs.active().is_empty() {
+            self.tabs.active_mut().place_initial_pane(pane, bounds);
+            return Ok(pane_id);
+        }
+
+        self.tabs.active_mut().clear_zoom();
+        let (active_w, active_h) = self.active_pane_size();
+        let axis = preferred_axis.unwrap_or_else(|| {
+            if active_w >= active_h.saturating_mul(2) {
+                SplitAxis::Vertical
+            } else {
+                SplitAxis::Horizontal
+            }
+        });
+
+        if let Some(pane) = self.tabs.active_mut().restore_split_pane(pane, axis) {
+            log::info!(
+                "Pane space too small to split; restoring stashed pane #{pane_id} to a new tab"
+            );
+            let new_id = self.alloc_tab_id();
+            let mut tab = Tab::new(new_id, format!("#{new_id}"));
+            tab.place_initial_pane(pane, bounds);
+            self.tabs.push_and_activate(tab);
+        } else {
+            log::info!("Restored stashed pane #{pane_id} (axis: {axis:?}) as split in active tab");
+        }
+        Ok(pane_id)
     }
 }

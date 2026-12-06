@@ -603,6 +603,12 @@ pub struct KeybindsFile {
     pub keys: BTreeMap<String, String>,
 }
 
+impl Default for KeyEngine {
+    fn default() -> Self {
+        Self::build(std::iter::empty(), 5)
+    }
+}
+
 impl KeyEngine {
     /// Path to the user config, if determinable.
     pub fn config_path() -> Option<std::path::PathBuf> {

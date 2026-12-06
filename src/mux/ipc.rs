@@ -1,3 +1,9 @@
+use crate::layout::bsp::{GridSize, SplitAxis};
+use crate::mux::attention;
+use crate::mux::session::Session;
+use crate::mux::workspace::FocusMatch;
+use crate::ui::theme::Theme;
+
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
@@ -229,6 +235,284 @@ pub fn run_client_command(cmd_args: &[String]) -> std::io::Result<()> {
 
     print!("{response}");
     Ok(())
+}
+
+impl Session {
+    fn cmd_list_tabs(&self) -> String {
+        let attention =
+            attention::tab_attention(self.workspace.tabs(), self.workspace.active_tab_idx());
+        let mut list = Vec::new();
+        for (idx, tab) in self.workspace.tabs().iter().enumerate() {
+            let att = attention
+                .get(idx)
+                .copied()
+                .flatten()
+                .map_or_else(|| "null".to_string(), |a| format!(r#""{}""#, a.as_str()));
+            list.push(format!(
+                r#"{{"id":{},"title":"{}","active":{},"attention":{}}}"#,
+                tab.id,
+                tab.title,
+                idx == self.workspace.active_tab_idx(),
+                att
+            ));
+        }
+        format!(r#"{{"status":"ok","tabs":[{}]}}"#, list.join(","))
+    }
+
+    fn cmd_list_tree(&self) -> String {
+        let mut tabs_json = Vec::new();
+        for (tab_idx, tab) in self.workspace.tabs().iter().enumerate() {
+            let mut panes_json = Vec::new();
+            let mut pane_ids: Vec<u32> = tab.panes().keys().copied().collect();
+            pane_ids.sort_unstable();
+            for &p_id in &pane_ids {
+                let pane = &tab.panes()[&p_id];
+                let proc_name =
+                    pane.pty.process_name().unwrap_or_else(|| "shell".to_string());
+                let att = attention::pane_attention(pane)
+                    .map_or_else(|| "null".to_string(), |a| format!(r#""{}""#, a.as_str()));
+                panes_json.push(format!(
+                    r#"{{"id":{},"active":{},"process":"{}","width":{},"height":{},"attention":{}}}"#,
+                    p_id,
+                    p_id == tab.active_pane_id(),
+                    proc_name,
+                    pane.viewport().width,
+                    pane.viewport().height,
+                    att
+                ));
+            }
+            tabs_json.push(format!(
+                r#"{{"id":{},"title":"{}","active":{},"panes":[{}]}}"#,
+                tab.id,
+                tab.title,
+                tab_idx == self.workspace.active_tab_idx(),
+                panes_json.join(",")
+            ));
+        }
+        let meta = self.host.json_fields();
+        format!(
+            r#"{{"status":"ok",{meta},"session":{{{meta}}},"tree":[{}]}}"#,
+            tabs_json.join(",")
+        )
+    }
+
+    fn cmd_list_panes(&self, all: bool) -> String {
+        let mut list = Vec::new();
+        if all {
+            for (tab_idx, tab) in self.workspace.tabs().iter().enumerate() {
+                let is_active_tab = tab_idx == self.workspace.active_tab_idx();
+                let mut pids: Vec<u32> = tab.panes().keys().copied().collect();
+                pids.sort_unstable();
+                for id in pids {
+                    let pane = &tab.panes()[&id];
+                    let proc_name = pane.pty.process_name()
+                        .unwrap_or_else(|| "shell".to_string());
+                    list.push(format!(
+                        r#"{{"id":{},"tab_id":{},"process":"{}","x":{},"y":{},"width":{},"height":{},"active":{}}}"#,
+                        id,
+                        tab.id,
+                        proc_name,
+                        pane.viewport().x,
+                        pane.viewport().y,
+                        pane.viewport().width,
+                        pane.viewport().height,
+                        is_active_tab && id == tab.active_pane_id(),
+                    ));
+                }
+            }
+        } else {
+            let active_tab = self.workspace.active_tab();
+            for (id, pane) in active_tab.panes() {
+                list.push(format!(
+                    r#"{{"id":{},"x":{},"y":{},"width":{},"height":{},"active":{},"bytes":{},"cursor_col":{},"cursor_row":{}}}"#,
+                    id,
+                    pane.viewport().x,
+                    pane.viewport().y,
+                    pane.viewport().width,
+                    pane.viewport().height,
+                    *id == active_tab.active_pane_id(),
+                    self.bytes_ingested,
+                    pane.grid.cursor_col(),
+                    pane.grid.cursor_row(),
+                ));
+            }
+        }
+        let meta = self.host.json_fields();
+        format!(
+            r#"{{"status":"ok",{meta},"session":{{{meta}}},"panes":[{}]}}"#,
+            list.join(",")
+        )
+    }
+
+    fn cmd_split_pane(&mut self, axis: SplitAxis) -> String {
+        let new_pane_id = self.workspace.next_pane_id();
+        let tab_id = self.workspace.active_tab().id;
+        let (active_w, active_h) = self.active_pane_size();
+        let size = axis.second_pane_size(GridSize::new(active_w as usize, active_h as usize));
+        let cwd = self.active_pane_cwd();
+        match crate::mux::pty::open_pty(size) {
+            Ok(pair) => {
+                let child_pid = match crate::mux::pty::spawn_login_shell(
+                    pair.slave,
+                    &self.host.sock_path,
+                    new_pane_id,
+                    tab_id,
+                    cwd.as_deref(),
+                ) {
+                    Ok(pid) => pid,
+                    Err(e) => return format!(r#"{{"status":"error","message":"{e}"}}"#),
+                };
+                match self.split_pane(child_pid, axis, pair.master) {
+                    Ok(id) => format!(r#"{{"status":"ok","pane_id":{id}}}"#),
+                    Err(e) => format!(r#"{{"status":"error","message":"{e}"}}"#),
+                }
+            }
+            Err(e) => format!(r#"{{"status":"error","message":"{e}"}}"#),
+        }
+    }
+
+    fn cmd_focus(&mut self, query: &str) -> String {
+        let Some(hit) = self.workspace.find_focus_target(query) else {
+            return format!(r#"{{"status":"error","message":"target '{query}' not found"}}"#);
+        };
+        let (tab_idx, reply) = match hit {
+            FocusMatch::Pane { pane_id, tab_id, tab_idx } => (
+                tab_idx,
+                format!(r#"{{"status":"ok","focused_pane":{pane_id},"tab_id":{tab_id}}}"#),
+            ),
+            FocusMatch::Tab { tab_id, tab_idx } => {
+                (tab_idx, format!(r#"{{"status":"ok","focused_tab":{tab_id}}}"#))
+            }
+            FocusMatch::Process { pane_id, tab_id, tab_idx, process } => (
+                tab_idx,
+                format!(
+                    r#"{{"status":"ok","focused_pane":{pane_id},"process":"{process}","tab_id":{tab_id}}}"#
+                ),
+            ),
+        };
+        self.switch_tab(tab_idx);
+        self.close_switcher();
+        self.needs_render = true;
+        reply
+    }
+
+    fn cmd_set_theme(&mut self, name: &str) -> String {
+        let Some(t) = Theme::from_name(name) else {
+            return r#"{"status":"error","message":"unknown theme name"}"#.to_string();
+        };
+        let is_light = t.name == "light";
+        self.theme = t;
+        self.workspace.apply_theme(is_light);
+        self.invalidate_all();
+        self.needs_render = true;
+        format!(r#"{{"status":"ok","theme":"{}"}}"#, self.theme.name)
+    }
+
+    fn cmd_close_tab(&mut self, tab_id: Option<u32>) -> String {
+        if self.workspace.tab_count() <= 1 {
+            return r#"{"status":"error","message":"cannot close last tab"}"#.to_string();
+        }
+        let target_id = tab_id.unwrap_or_else(|| self.workspace.active_tab().id);
+        if let Some(pos) = self.workspace.tab_idx_by_id(target_id) {
+            self.close_tab(pos);
+            return r#"{"status":"ok"}"#.to_string();
+        }
+        r#"{"status":"error","message":"tab not found"}"#.to_string()
+    }
+
+    fn cmd_list_stashed(&self) -> String {
+        let mut list = Vec::new();
+        for (&pid, stashed) in self.workspace.stashed() {
+            let proc_name = stashed.pane.pty.process_name()
+                .unwrap_or_else(|| "task".to_string());
+            list.push(format!(
+                r#"{{"id":{},"process":"{}","origin_tab_id":{},"stashed_secs_ago":{}}}"#,
+                pid,
+                proc_name,
+                stashed.origin_tab_id,
+                stashed.stashed_at.elapsed().as_secs()
+            ));
+        }
+        format!(r#"{{"status":"ok","stashed_panes":[{}]}}"#, list.join(","))
+    }
+
+    /// Dispatch one line of the control plane. docs/65 Rule 3 at the socket
+    /// boundary: [`ControlCommand::parse`] tokenizes once; the handlers below
+    /// only ever see typed fields, so no branch re-inspects raw input.
+    pub fn dispatch_command(&mut self, cmd_line: &str) -> String {
+        let cmd = match ControlCommand::parse(cmd_line) {
+            Ok(cmd) => cmd,
+            Err(err) => return err.to_json(),
+        };
+
+        match cmd {
+            ControlCommand::ListTabs => self.cmd_list_tabs(),
+            ControlCommand::NewTab { title } => match self.new_tab(title.as_deref()) {
+                Ok(new_id) => format!(r#"{{"status":"ok","tab_id":{new_id}}}"#),
+                Err(e) => format!(r#"{{"status":"error","message":"{e}"}}"#),
+            },
+            ControlCommand::RenameTab { title } => {
+                self.workspace.rename_active_tab(title.clone());
+                self.tab_bar.mark_dirty();
+                self.needs_render = true;
+                self.update_window_title();
+                format!(r#"{{"status":"ok","title":"{title}"}}"#)
+            }
+            ControlCommand::SelectTab { tab_id } => {
+                if let Some(target_id) = tab_id
+                    && let Some(pos) = self.workspace.tab_idx_by_id(target_id)
+                {
+                    self.switch_tab(pos);
+                    return r#"{"status":"ok"}"#.to_string();
+                }
+                r#"{"status":"error","message":"tab not found"}"#.to_string()
+            }
+            ControlCommand::CloseTab { tab_id } => self.cmd_close_tab(tab_id),
+            ControlCommand::ChooseTree => {
+                self.open_switcher();
+                r#"{"status":"ok","message":"choose-tree opened"}"#.to_string()
+            }
+            ControlCommand::ListTree => self.cmd_list_tree(),
+            ControlCommand::Session => {
+                let meta = self.host.json_fields();
+                format!(r#"{{"status":"ok",{meta},"session":{{{meta}}}}}"#)
+            }
+            ControlCommand::ListPanes { all } => self.cmd_list_panes(all),
+            ControlCommand::SplitPane { axis } => self.cmd_split_pane(axis),
+            ControlCommand::Focus { query } => self.cmd_focus(&query),
+            ControlCommand::ClosePane { pane_id } => {
+                let pid = pane_id.unwrap_or_else(|| self.workspace.active_tab().active_pane_id());
+                self.remove_pane(pid);
+                format!(r#"{{"status":"ok","closed_pane":{pid}}}"#)
+            }
+            ControlCommand::StashPane => match self.stash_pane() {
+                Ok(pid) => format!(r#"{{"status":"ok","stashed_pane":{pid}}}"#),
+                Err(e) => format!(r#"{{"status":"error","message":"{e}"}}"#),
+            },
+            ControlCommand::RestorePane { pane_id } => match self.restore_pane(pane_id) {
+                Ok(p) => format!(r#"{{"status":"ok","restored_pane":{p}}}"#),
+                Err(e) => format!(r#"{{"status":"error","message":"{e}"}}"#),
+            },
+            ControlCommand::FlipSplit => match self.flip_split() {
+                Ok(new_axis) => format!(r#"{{"status":"ok","new_axis":"{new_axis:?}"}}"#),
+                Err(e) => format!(r#"{{"status":"error","message":"{e}"}}"#),
+            },
+            ControlCommand::SwapPane => match self.swap_pane() {
+                Ok(()) => r#"{"status":"ok","message":"swapped sibling panes"}"#.to_string(),
+                Err(e) => format!(r#"{{"status":"error","message":"{e}"}}"#),
+            },
+            ControlCommand::ListStashed => self.cmd_list_stashed(),
+            ControlCommand::SetTheme { name } => self.cmd_set_theme(&name),
+            ControlCommand::SendKeys { keys } => {
+                if let Some(pane) = self.workspace.active_pane() {
+                    let _ = rustix::io::write(&pane.pty.master, keys.as_bytes());
+                    let _ = rustix::io::write(&pane.pty.master, b"\r");
+                    return r#"{"status":"ok"}"#.to_string();
+                }
+                r#"{"status":"error","message":"active pane not found"}"#.to_string()
+            }
+        }
+    }
 }
 
 #[cfg(test)]
