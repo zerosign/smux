@@ -186,9 +186,55 @@ impl ScreenBuffer {
         }
     }
 
+    /// Wide-Pair Invariant: clears the whole pair overlapping `(row, col)` without division.
+    #[inline]
+    pub(super) fn break_pair_at_col(&mut self, row: usize, col: usize) -> bool {
+        let idx = self.row_start(row) + col;
+        let Some(cell) = self.cells.get(idx) else {
+            return false;
+        };
+        if cell.is_wide_spacer() {
+            self.cells[idx] = TerminalCell::default();
+            if col > 0 {
+                self.cells[idx - 1] = TerminalCell::default();
+                return true;
+            }
+            return false;
+        }
+        if cell.width == 2 && col + 1 < self.width {
+            self.cells[idx + 1] = TerminalCell::default();
+            return true;
+        }
+        false
+    }
+
+    /// Wide-Pair Invariant: writes `primary` (width 2) at `(row, col)` plus spacer at `col + 1`.
+    #[inline]
+    pub(super) fn place_wide_pair_at(
+        &mut self,
+        row: usize,
+        col: usize,
+        mut primary: TerminalCell,
+    ) -> bool {
+        if row >= self.height || col + 1 >= self.width {
+            return false;
+        }
+        if self.is_row_wide(row) {
+            self.break_pair_at_col(row, col);
+            self.break_pair_at_col(row, col + 1);
+        }
+        let idx = self.row_start(row) + col;
+        primary.width = 2;
+        let spacer = wide_spacer_for(&primary);
+        self.cells[idx] = primary;
+        self.cells[idx + 1] = spacer;
+        true
+    }
+
     /// Wide-Pair Invariant: clears the whole pair overlapping `idx` (primary and
     /// its continuation). Returns true when a cell besides `idx` was also wiped
     /// (so the caller extends damage/erasures accordingly).
+    #[inline]
     pub(super) fn break_pair_at(&mut self, idx: usize) -> bool {
         let Some(cell) = self.cells.get(idx) else {
             return false;
@@ -212,6 +258,7 @@ impl ScreenBuffer {
     /// plus a continuation spacer at `idx + 1`, breaking any pair half-covered
     /// by the write. Returns false when the pair would be clipped by the row's
     /// right edge (nothing written then; caller keeps single-width fallback).
+    #[inline]
     pub(super) fn place_wide_pair(&mut self, idx: usize, mut primary: TerminalCell) -> bool {
         if idx >= self.cells.len() || idx % self.width + 1 >= self.width {
             return false;

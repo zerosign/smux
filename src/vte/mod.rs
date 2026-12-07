@@ -1186,6 +1186,92 @@ impl<V: VteViewport> VteDispatcher<'_, V> {
         }
         true
     }
+
+    fn write_utf8_row_chunk(
+        &mut self,
+        cur_row: usize,
+        chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    ) -> Option<char> {
+        let width = self.grid.screen.width;
+        let start_col = self.grid.cursor.pos.col;
+        if start_col >= width || self.grid.row_start(cur_row) + width > self.grid.screen.cells.len()
+        {
+            return None;
+        }
+
+        let r_start = self.grid.row_start(cur_row);
+        let phys_r = self.grid.screen.row_map[cur_row];
+        let check_extras = self.grid.needs_cell_extras(phys_r);
+        let mut row_wide = self.grid.screen.is_row_wide(cur_row);
+        let template = self.grid.cursor.pen.ascii_template;
+        let mut col = start_col;
+        let mut last_ch = None;
+        let mut last_anchor_col = start_col;
+        let mut fallback = None;
+
+        while col < width {
+            let Some(&c) = chars.peek() else {
+                break;
+            };
+            if c == VS16 || is_grapheme_extender(c) {
+                fallback = chars.next();
+                break;
+            }
+            let w = fast_char_width(c);
+            if w == 0 {
+                fallback = chars.next();
+                break;
+            }
+            if w == 2 {
+                if col + 1 >= width {
+                    break;
+                }
+                chars.next();
+                let mut cell = template;
+                cell.codepoint = c as u32;
+                cell.width = 2;
+                if self.grid.screen.place_wide_pair_at(cur_row, col, cell) {
+                    self.grid.mark_row_wide(cur_row);
+                    row_wide = true;
+                    if check_extras {
+                        self.grid.record_cell_extras(phys_r, col);
+                    }
+                    last_ch = Some(c);
+                    last_anchor_col = col;
+                    col += 2;
+                }
+                continue;
+            }
+            chars.next();
+            let mut cell = template;
+            cell.codepoint = c as u32;
+            cell.width = 1;
+            if row_wide {
+                self.grid.screen.break_pair_at_col(cur_row, col);
+            }
+            self.grid.screen.cells[r_start + col] = cell;
+            if check_extras {
+                self.grid.record_cell_extras(phys_r, col);
+            }
+            last_ch = Some(c);
+            last_anchor_col = col;
+            col += 1;
+        }
+
+        if col > start_col {
+            self.grid.host.note_sixel_span_write(cur_row, start_col, col);
+            self.viewport.mark_row(cur_row);
+            self.grid.cursor.pos.col = col;
+            self.grid.last_graphic_char = last_ch;
+            if self.grid.modes.grapheme_clustering() {
+                self.grid
+                    .extras
+                    .note_grapheme_anchor(phys_r, last_anchor_col);
+            }
+            self.sync_cursor();
+        }
+        fallback
+    }
 }
 
 impl<V: VteViewport> TerminalHandler for VteDispatcher<'_, V> {
@@ -1269,7 +1355,16 @@ impl<V: VteViewport> TerminalHandler for VteDispatcher<'_, V> {
 
         let mut chars = text.chars().peekable();
         while let Some(&next_c) = chars.peek() {
-            if next_c == VS16 || is_grapheme_extender(next_c) || fast_char_width(next_c) != 1 {
+            if next_c == VS16
+                || is_grapheme_extender(next_c)
+                || (self.grid.modes.grapheme_clustering() && self.grid.extras.has_pending_zwj())
+            {
+                chars.next();
+                self.print_char(next_c);
+                continue;
+            }
+            let next_w = fast_char_width(next_c);
+            if next_w == 0 || (next_w == 2 && self.grid.screen.width < 2) {
                 chars.next();
                 self.print_char(next_c);
                 continue;
@@ -1277,7 +1372,9 @@ impl<V: VteViewport> TerminalHandler for VteDispatcher<'_, V> {
             if self.grid.cursor.pos.row >= self.grid.screen.height {
                 self.grid.cursor.pos.row = self.grid.screen.height.saturating_sub(1);
             }
-            if self.grid.cursor.pos.col >= self.grid.screen.width {
+            if self.grid.cursor.pos.col >= self.grid.screen.width
+                || (next_w == 2 && self.grid.cursor.pos.col + 1 >= self.grid.screen.width)
+            {
                 self.grid.cursor.pos.col = 0;
                 if self.grid.cursor.pos.row == self.grid.screen.scroll_bottom {
                     self.grid.scroll_up_one_line(self.scrollback, self.viewport);
@@ -1287,61 +1384,7 @@ impl<V: VteViewport> TerminalHandler for VteDispatcher<'_, V> {
             }
 
             let cur_row = self.grid.cursor.pos.row;
-            let width = self.grid.screen.width;
-            let start_col = self.grid.cursor.pos.col;
-            let avail = width.saturating_sub(start_col);
-            if avail == 0 {
-                break;
-            }
-
-            let r_start = self.grid.row_start(cur_row);
-            if r_start + width > self.grid.screen.cells.len() {
-                break;
-            }
-
-            let phys_r = self.grid.screen.row_map[cur_row];
-            let check_extras = self.grid.needs_cell_extras(phys_r);
-            let template = self.grid.cursor.pen.ascii_template;
-            let mut col = start_col;
-            let mut last_ch = None;
-            let mut fallback = None;
-
-            while col < width {
-                let Some(&c) = chars.peek() else {
-                    break;
-                };
-                if c == VS16 || is_grapheme_extender(c) || fast_char_width(c) != 1 {
-                    fallback = chars.next();
-                    break;
-                }
-                chars.next();
-                let mut cell = template;
-                cell.codepoint = c as u32;
-                cell.width = 1;
-                let idx = r_start + col;
-                self.grid.screen.break_pair_at(idx);
-                self.grid.screen.cells[idx] = cell;
-                if check_extras {
-                    self.grid.record_cell_extras(phys_r, col);
-                }
-                last_ch = Some(c);
-                col += 1;
-            }
-
-            if col > start_col {
-                self.grid.host.note_sixel_span_write(cur_row, start_col, col);
-                self.viewport.mark_row(cur_row);
-                self.grid.cursor.pos.col = col;
-                self.grid.last_graphic_char = last_ch;
-                if self.grid.modes.grapheme_clustering() {
-                    self.grid
-                        .extras
-                        .note_grapheme_anchor(phys_r, col.saturating_sub(1));
-                }
-                self.sync_cursor();
-            }
-
-            if let Some(c) = fallback {
+            if let Some(c) = self.write_utf8_row_chunk(cur_row, &mut chars) {
                 self.print_char(c);
             }
         }

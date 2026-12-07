@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::num::{NonZeroU16, NonZeroU32};
 
 use crate::layout::bsp::GridPos;
 use crate::term::cell::{CellContent, FLAG_HYPERLINK, FLAG_UL_COLOR, TerminalCell};
@@ -75,10 +76,148 @@ fn visible_screen_pos(
     (vis_r < rect.height as usize).then_some((rect.y as usize + vis_r, rect.x as usize + col))
 }
 
+const DENSE_THRESHOLD: usize = 8;
+
+/// Per-row storage that starts sparse (`<= 8` entries) and promotes to `O(1)`
+/// dense column indexing on rows with many `SGR 58` / `OSC 8` cells.
+enum RowEntries<V: Copy> {
+    Sparse(Vec<(u16, V)>),
+    Dense { cells: Vec<Option<V>>, count: usize },
+}
+
+impl<V: Copy> Default for RowEntries<V> {
+    fn default() -> Self {
+        Self::Sparse(Vec::new())
+    }
+}
+
+impl<V: Copy> RowEntries<V> {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Sparse(v) => v.len(),
+            Self::Dense { count, .. } => *count,
+        }
+    }
+
+    #[inline]
+    fn set(&mut self, col: usize, val: V) -> isize {
+        match self {
+            Self::Sparse(v) => {
+                let Ok(col_u16) = u16::try_from(col) else {
+                    return 0;
+                };
+                if let Some((_, existing)) = v.iter_mut().find(|(c, _)| *c == col_u16) {
+                    *existing = val;
+                    return 0;
+                }
+                if v.len() < DENSE_THRESHOLD {
+                    v.push((col_u16, val));
+                    return 1;
+                }
+                let max_col = v.iter().map(|&(c, _)| c as usize).max().unwrap_or(0).max(col);
+                let mut cells = vec![None; max_col + 1];
+                let mut count = 0;
+                for &(c, existing) in v.iter() {
+                    cells[c as usize] = Some(existing);
+                    count += 1;
+                }
+                cells[col] = Some(val);
+                count += 1;
+                *self = Self::Dense { cells, count };
+                1
+            }
+            Self::Dense { cells, count } => {
+                if col >= cells.len() {
+                    cells.resize(col + 1, None);
+                }
+                let delta = isize::from(cells[col].is_none());
+                cells[col] = Some(val);
+                if delta > 0 {
+                    *count += 1;
+                }
+                delta
+            }
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, col: usize) -> usize {
+        match self {
+            Self::Sparse(v) => {
+                let Ok(col_u16) = u16::try_from(col) else {
+                    return 0;
+                };
+                if let Some(pos) = v.iter().position(|(c, _)| *c == col_u16) {
+                    v.swap_remove(pos);
+                    1
+                } else {
+                    0
+                }
+            }
+            Self::Dense { cells, count } => {
+                if col < cells.len() && cells[col].take().is_some() {
+                    *count -= 1;
+                    1
+                } else {
+                    0
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) -> usize {
+        match self {
+            Self::Sparse(v) => {
+                let n = v.len();
+                v.clear();
+                n
+            }
+            Self::Dense { cells, count } => {
+                let n = *count;
+                if n > 0 {
+                    cells.fill(None);
+                    *count = 0;
+                }
+                n
+            }
+        }
+    }
+
+    #[inline]
+    fn clear_range(&mut self, range: std::ops::Range<usize>) -> usize {
+        match self {
+            Self::Sparse(v) => {
+                let before = v.len();
+                v.retain(|&(c, _)| !range.contains(&(c as usize)));
+                before - v.len()
+            }
+            Self::Dense { cells, count } => {
+                let start = range.start.min(cells.len());
+                let end = range.end.min(cells.len());
+                let mut removed = 0;
+                for slot in &mut cells[start..end] {
+                    if slot.take().is_some() {
+                        removed += 1;
+                    }
+                }
+                *count -= removed;
+                removed
+            }
+        }
+    }
+}
+
 /// Per-physical-row sparse map for rare per-cell metadata (`SGR 58`, `OSC 8`).
 /// Avoids screen-wide `SipHash` and `HashMap::retain` scans on row clears/writes.
 struct RowCellMap<V: Copy> {
-    rows: Vec<Vec<(u16, V)>>,
+    rows: Vec<RowEntries<V>>,
     len: usize,
 }
 
@@ -104,17 +243,11 @@ impl<V: Copy> RowCellMap<V> {
 
     #[inline]
     fn set(&mut self, phys_r: usize, col: usize, val: V) {
-        let Ok(col_u16) = u16::try_from(col) else {
-            return;
-        };
         if phys_r >= self.rows.len() {
-            self.rows.resize_with(phys_r + 1, Vec::new);
+            self.rows.resize_with(phys_r + 1, RowEntries::default);
         }
-        let row = &mut self.rows[phys_r];
-        if let Some((_, existing)) = row.iter_mut().find(|(c, _)| *c == col_u16) {
-            *existing = val;
-        } else {
-            row.push((col_u16, val));
+        let delta = self.rows[phys_r].set(col, val);
+        if delta > 0 {
             self.len += 1;
         }
     }
@@ -124,16 +257,10 @@ impl<V: Copy> RowCellMap<V> {
         if self.len == 0 {
             return;
         }
-        let Ok(col_u16) = u16::try_from(col) else {
-            return;
-        };
         let Some(row) = self.rows.get_mut(phys_r) else {
             return;
         };
-        if let Some(pos) = row.iter().position(|(c, _)| *c == col_u16) {
-            row.swap_remove(pos);
-            self.len -= 1;
-        }
+        self.len -= row.remove(col);
     }
 
     #[inline]
@@ -146,26 +273,24 @@ impl<V: Copy> RowCellMap<V> {
 
     #[inline]
     fn clear_row(&mut self, phys_r: usize) {
-        let Some(row) = self.rows.get_mut(phys_r) else {
+        if self.len == 0 {
             return;
-        };
-        if !row.is_empty() {
-            self.len -= row.len();
-            row.clear();
+        }
+        if let Some(row) = self.rows.get_mut(phys_r) {
+            self.len -= row.clear();
         }
     }
 
     #[inline]
     fn clear_range(&mut self, phys_r: usize, range: std::ops::Range<usize>) {
-        let Some(row) = self.rows.get_mut(phys_r) else {
-            return;
-        };
-        if row.is_empty() {
+        if self.len == 0 {
             return;
         }
-        let before = row.len();
-        row.retain(|&(c, _)| !range.contains(&(c as usize)));
-        self.len -= before - row.len();
+        if let Some(row) = self.rows.get_mut(phys_r)
+            && !row.is_empty()
+        {
+            self.len -= row.clear_range(range);
+        }
     }
 
     fn shift_up(&mut self, delta: usize) {
@@ -183,11 +308,27 @@ impl<V: Copy> RowCellMap<V> {
         self.len = 0;
     }
 
-    fn iter_all(&self) -> impl Iterator<Item = (usize, usize, V)> + '_ {
-        self.rows
-            .iter()
-            .enumerate()
-            .flat_map(|(r, entries)| entries.iter().map(move |&(c, v)| (r, c as usize, v)))
+    fn for_each_entry(&self, mut f: impl FnMut(usize, usize, V)) {
+        if self.len == 0 {
+            return;
+        }
+        for (phys_r, row) in self.rows.iter().enumerate() {
+            match row {
+                RowEntries::Sparse(v) => {
+                    for &(c, val) in v {
+                        f(phys_r, c as usize, val);
+                    }
+                }
+                RowEntries::Dense { cells, count } if *count > 0 => {
+                    for (c, slot) in cells.iter().enumerate() {
+                        if let Some(val) = *slot {
+                            f(phys_r, c, val);
+                        }
+                    }
+                }
+                RowEntries::Dense { .. } => {}
+            }
+        }
     }
 }
 
@@ -195,10 +336,10 @@ impl<V: Copy> RowCellMap<V> {
 #[derive(Default)]
 pub struct CellExtras {
     ul_color: u32,
-    ul_colors: RowCellMap<u32>,
+    ul_colors: RowCellMap<NonZeroU32>,
     hyperlinks: Vec<String>,
     active_hyperlink: Option<u16>,
-    hyperlink_cells: RowCellMap<u16>,
+    hyperlink_cells: RowCellMap<NonZeroU16>,
     graphemes: Option<Box<GraphemeState>>,
 }
 
@@ -315,18 +456,19 @@ impl CellExtras {
         screen_ul: &mut HashMap<(usize, usize), u32>,
         screen_links: &mut HashMap<(usize, usize), &'a str>,
     ) {
-        for (phys_r, c, ul) in self.ul_colors.iter_all() {
+        self.ul_colors.for_each_entry(|phys_r, c, ul| {
             if let Some(pos) = visible_screen_pos(row_map, rect, phys_r, c) {
-                screen_ul.insert(pos, ul);
+                screen_ul.insert(pos, ul.get());
             }
-        }
-        for (phys_r, c, link_id) in self.hyperlink_cells.iter_all() {
+        });
+        self.hyperlink_cells.for_each_entry(|phys_r, c, link_id| {
+            let idx = (link_id.get() - 1) as usize;
             if let Some(pos) = visible_screen_pos(row_map, rect, phys_r, c)
-                && let Some(url) = self.hyperlinks.get(link_id as usize)
+                && let Some(url) = self.hyperlinks.get(idx)
             {
                 screen_links.insert(pos, url.as_str());
             }
-        }
+        });
     }
 
     #[cfg(test)]
@@ -356,9 +498,12 @@ impl CellExtras {
 
     #[inline]
     pub fn record_cell(&mut self, phys_r: usize, col: usize) {
-        let ul = (self.ul_color != 0).then_some(self.ul_color);
+        let ul = NonZeroU32::new(self.ul_color);
         self.ul_colors.sync(phys_r, col, ul);
-        self.hyperlink_cells.sync(phys_r, col, self.active_hyperlink);
+        let link = self
+            .active_hyperlink
+            .and_then(|id| id.checked_add(1).and_then(NonZeroU16::new));
+        self.hyperlink_cells.sync(phys_r, col, link);
     }
 
     pub(super) fn shift_rows_up(&mut self, delta: usize) {
