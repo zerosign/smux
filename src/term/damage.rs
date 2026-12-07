@@ -20,10 +20,30 @@ impl DamageTracker {
         }
     }
 
+    #[inline]
+    pub fn mark_range(&mut self, rows: std::ops::RangeInclusive<usize>) {
+        let start = *rows.start();
+        let end = (*rows.end()).min(255);
+        if start > end {
+            return;
+        }
+        let first_word = start / 64;
+        let last_word = end / 64;
+        let start_mask = !0u64 << (start % 64);
+        let end_mask = !0u64 >> (63 - (end % 64));
+        if first_word == last_word {
+            self.mask[first_word] |= start_mask & end_mask;
+        } else {
+            self.mask[first_word] |= start_mask;
+            self.mask[(first_word + 1)..last_word].fill(!0u64);
+            self.mask[last_word] |= end_mask;
+        }
+    }
+
+    #[inline]
     pub fn mark_all(&mut self, rows: usize) {
-        let capped = rows.min(256);
-        for row in 0..capped {
-            self.mark_row(row);
+        if rows > 0 {
+            self.mark_range(0..=rows - 1);
         }
     }
 

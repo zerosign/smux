@@ -75,14 +75,130 @@ fn visible_screen_pos(
     (vis_r < rect.height as usize).then_some((rect.y as usize + vis_r, rect.x as usize + col))
 }
 
+/// Per-physical-row sparse map for rare per-cell metadata (`SGR 58`, `OSC 8`).
+/// Avoids screen-wide `SipHash` and `HashMap::retain` scans on row clears/writes.
+struct RowCellMap<V: Copy> {
+    rows: Vec<Vec<(u16, V)>>,
+    len: usize,
+}
+
+impl<V: Copy> Default for RowCellMap<V> {
+    fn default() -> Self {
+        Self {
+            rows: Vec::new(),
+            len: 0,
+        }
+    }
+}
+
+impl<V: Copy> RowCellMap<V> {
+    #[inline]
+    const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    fn has_row(&self, phys_r: usize) -> bool {
+        self.len != 0 && self.rows.get(phys_r).is_some_and(|r| !r.is_empty())
+    }
+
+    #[inline]
+    fn set(&mut self, phys_r: usize, col: usize, val: V) {
+        let Ok(col_u16) = u16::try_from(col) else {
+            return;
+        };
+        if phys_r >= self.rows.len() {
+            self.rows.resize_with(phys_r + 1, Vec::new);
+        }
+        let row = &mut self.rows[phys_r];
+        if let Some((_, existing)) = row.iter_mut().find(|(c, _)| *c == col_u16) {
+            *existing = val;
+        } else {
+            row.push((col_u16, val));
+            self.len += 1;
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, phys_r: usize, col: usize) {
+        if self.len == 0 {
+            return;
+        }
+        let Ok(col_u16) = u16::try_from(col) else {
+            return;
+        };
+        let Some(row) = self.rows.get_mut(phys_r) else {
+            return;
+        };
+        if let Some(pos) = row.iter().position(|(c, _)| *c == col_u16) {
+            row.swap_remove(pos);
+            self.len -= 1;
+        }
+    }
+
+    #[inline]
+    fn sync(&mut self, phys_r: usize, col: usize, val: Option<V>) {
+        match val {
+            Some(v) => self.set(phys_r, col, v),
+            None => self.remove(phys_r, col),
+        }
+    }
+
+    #[inline]
+    fn clear_row(&mut self, phys_r: usize) {
+        let Some(row) = self.rows.get_mut(phys_r) else {
+            return;
+        };
+        if !row.is_empty() {
+            self.len -= row.len();
+            row.clear();
+        }
+    }
+
+    #[inline]
+    fn clear_range(&mut self, phys_r: usize, range: std::ops::Range<usize>) {
+        let Some(row) = self.rows.get_mut(phys_r) else {
+            return;
+        };
+        if row.is_empty() {
+            return;
+        }
+        let before = row.len();
+        row.retain(|&(c, _)| !range.contains(&(c as usize)));
+        self.len -= before - row.len();
+    }
+
+    fn shift_up(&mut self, delta: usize) {
+        if delta == 0 || self.len == 0 {
+            return;
+        }
+        let drop = delta.min(self.rows.len());
+        for row in self.rows.drain(..drop) {
+            self.len -= row.len();
+        }
+    }
+
+    fn clear(&mut self) {
+        self.rows.clear();
+        self.len = 0;
+    }
+
+    fn iter_all(&self) -> impl Iterator<Item = (usize, usize, V)> + '_ {
+        self.rows
+            .iter()
+            .enumerate()
+            .flat_map(|(r, entries)| entries.iter().map(move |&(c, v)| (r, c as usize, v)))
+    }
+}
+
 /// Sparse sidecar storage for `SGR 58`, `OSC 8` hyperlinks, and `Mode 2027` grapheme clusters.
 #[derive(Default)]
 pub struct CellExtras {
     ul_color: u32,
-    ul_colors: HashMap<(usize, usize), u32>,
+    ul_colors: RowCellMap<u32>,
     hyperlinks: Vec<String>,
     active_hyperlink: Option<u16>,
-    hyperlink_cells: HashMap<(usize, usize), u16>,
+    hyperlink_cells: RowCellMap<u16>,
     graphemes: Option<Box<GraphemeState>>,
 }
 
@@ -119,8 +235,11 @@ impl CellExtras {
     }
 
     #[inline]
-    pub(super) fn has_cell_maps(&self) -> bool {
-        !self.ul_colors.is_empty() || !self.hyperlink_cells.is_empty()
+    pub(super) fn needs_cell_sync(&self, phys_r: usize) -> bool {
+        self.ul_color != 0
+            || self.active_hyperlink.is_some()
+            || self.ul_colors.has_row(phys_r)
+            || self.hyperlink_cells.has_row(phys_r)
     }
 
     pub(super) fn set_hyperlink(&mut self, uri: &str) {
@@ -196,12 +315,12 @@ impl CellExtras {
         screen_ul: &mut HashMap<(usize, usize), u32>,
         screen_links: &mut HashMap<(usize, usize), &'a str>,
     ) {
-        for (&(phys_r, c), &ul) in &self.ul_colors {
+        for (phys_r, c, ul) in self.ul_colors.iter_all() {
             if let Some(pos) = visible_screen_pos(row_map, rect, phys_r, c) {
                 screen_ul.insert(pos, ul);
             }
         }
-        for (&(phys_r, c), &link_id) in &self.hyperlink_cells {
+        for (phys_r, c, link_id) in self.hyperlink_cells.iter_all() {
             if let Some(pos) = visible_screen_pos(row_map, rect, phys_r, c)
                 && let Some(url) = self.hyperlinks.get(link_id as usize)
             {
@@ -225,46 +344,26 @@ impl CellExtras {
 
     #[inline]
     pub fn clear_row(&mut self, phys_r: usize) {
-        if !self.ul_colors.is_empty() {
-            self.ul_colors.retain(|&(r, _), _| r != phys_r);
-        }
-        if !self.hyperlink_cells.is_empty() {
-            self.hyperlink_cells.retain(|&(r, _), _| r != phys_r);
-        }
+        self.ul_colors.clear_row(phys_r);
+        self.hyperlink_cells.clear_row(phys_r);
+    }
+
+    #[inline]
+    pub fn clear_row_range(&mut self, phys_r: usize, range: std::ops::Range<usize>) {
+        self.ul_colors.clear_range(phys_r, range.clone());
+        self.hyperlink_cells.clear_range(phys_r, range);
     }
 
     #[inline]
     pub fn record_cell(&mut self, phys_r: usize, col: usize) {
-        if self.ul_color != 0 {
-            self.ul_colors.insert((phys_r, col), self.ul_color);
-        } else if !self.ul_colors.is_empty() {
-            self.ul_colors.remove(&(phys_r, col));
-        }
-        if let Some(id) = self.active_hyperlink {
-            self.hyperlink_cells.insert((phys_r, col), id);
-        } else if !self.hyperlink_cells.is_empty() {
-            self.hyperlink_cells.remove(&(phys_r, col));
-        }
+        let ul = (self.ul_color != 0).then_some(self.ul_color);
+        self.ul_colors.sync(phys_r, col, ul);
+        self.hyperlink_cells.sync(phys_r, col, self.active_hyperlink);
     }
 
     pub(super) fn shift_rows_up(&mut self, delta: usize) {
-        if delta == 0 {
-            return;
-        }
-        if !self.ul_colors.is_empty() {
-            self.ul_colors = self
-                .ul_colors
-                .drain()
-                .filter_map(|((r, c), v)| r.checked_sub(delta).map(|nr| ((nr, c), v)))
-                .collect();
-        }
-        if !self.hyperlink_cells.is_empty() {
-            self.hyperlink_cells = self
-                .hyperlink_cells
-                .drain()
-                .filter_map(|((r, c), v)| r.checked_sub(delta).map(|nr| ((nr, c), v)))
-                .collect();
-        }
+        self.ul_colors.shift_up(delta);
+        self.hyperlink_cells.shift_up(delta);
     }
 
     pub fn clear_screen_cells(&mut self) {

@@ -81,6 +81,7 @@ pub struct PaneGrid {
 /// sync) without coupling `vte/` to `ui::compositor::Viewport`.
 pub trait VteViewport {
     fn mark_row(&mut self, row: usize);
+    fn mark_range(&mut self, rows: std::ops::RangeInclusive<usize>);
     fn mark_all(&mut self, rows: usize);
     fn sync_cursor(&mut self, pos: crate::layout::bsp::GridPos);
 }
@@ -192,6 +193,17 @@ impl PaneGrid {
     #[inline]
     pub fn clear_row_extras(&mut self, phys_r: usize) {
         self.extras.clear_row(phys_r);
+    }
+
+    #[inline]
+    pub fn clear_row_extras_range(&mut self, phys_r: usize, range: std::ops::Range<usize>) {
+        self.extras.clear_row_range(phys_r, range);
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn needs_cell_extras(&self, phys_r: usize) -> bool {
+        self.extras.needs_cell_sync(phys_r)
     }
 
     #[inline]
@@ -426,10 +438,12 @@ impl PaneGrid {
         }
         let empty = self.erase_cell();
         self.screen.row_cells_mut(row)[start..end].fill(empty);
+        let phys_r = self.screen.row_map[row];
         if start == 0 && end == self.screen.width {
-            let phys_r = self.screen.row_map[row];
             self.clear_row_extras(phys_r);
             self.screen.clear_row_wide(row);
+        } else {
+            self.clear_row_extras_range(phys_r, start..end);
         }
         self.host.note_sixel_span_write(row, start, end);
         viewport.mark_row(row);
@@ -458,9 +472,7 @@ impl PaneGrid {
                 self.screen.mark_row_wide(r);
             }
         }
-        for r in top..=bottom {
-            viewport.mark_row(r);
-        }
+        viewport.mark_range(top..=bottom);
     }
 
     #[inline]
@@ -1224,10 +1236,8 @@ impl<V: VteViewport> TerminalHandler for VteDispatcher<'_, V> {
                     self.grid.cursor.pos.col + to_write,
                 );
                 self.viewport.mark_row(cur_row);
-                if self.grid.cursor.pen.ascii_template.flags != 0
-                    || self.grid.extras.has_cell_maps()
-                {
-                    let phys_r = self.grid.screen.row_map[cur_row];
+                let phys_r = self.grid.screen.row_map[cur_row];
+                if self.grid.needs_cell_extras(phys_r) {
                     let base_col = self.grid.cursor.pos.col;
                     for offset in 0..to_write {
                         self.grid.record_cell_extras(phys_r, base_col + offset);
@@ -1290,8 +1300,7 @@ impl<V: VteViewport> TerminalHandler for VteDispatcher<'_, V> {
             }
 
             let phys_r = self.grid.screen.row_map[cur_row];
-            let check_extras = self.grid.cursor.pen.ascii_template.flags != 0
-                || self.grid.extras.has_cell_maps();
+            let check_extras = self.grid.needs_cell_extras(phys_r);
             let template = self.grid.cursor.pen.ascii_template;
             let mut col = start_col;
             let mut last_ch = None;
@@ -1426,8 +1435,10 @@ impl<V: VteViewport> TerminalHandler for VteDispatcher<'_, V> {
             }
 
             let phys_r = self.grid.screen.row_map[self.grid.cursor.pos.row];
-            self.grid
-                .record_cell_extras(phys_r, self.grid.cursor.pos.col);
+            if self.grid.needs_cell_extras(phys_r) {
+                self.grid
+                    .record_cell_extras(phys_r, self.grid.cursor.pos.col);
+            }
             if self.grid.modes.grapheme_clustering() {
                 self.grid
                     .extras

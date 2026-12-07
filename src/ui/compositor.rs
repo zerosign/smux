@@ -61,6 +61,11 @@ impl crate::vte::VteViewport for Viewport {
     }
 
     #[inline]
+    fn mark_range(&mut self, rows: std::ops::RangeInclusive<usize>) {
+        self.damage.mark_range(rows);
+    }
+
+    #[inline]
     fn mark_all(&mut self, rows: usize) {
         self.damage.mark_all(rows);
     }
