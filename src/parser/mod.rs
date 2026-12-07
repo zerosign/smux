@@ -95,6 +95,26 @@ pub struct SmuxParser {
     utf8_expected: u8,
 }
 
+#[derive(Clone, Copy)]
+enum GroundByte {
+    Esc,
+    Control,
+    PrintableAscii,
+    Utf8,
+}
+
+impl GroundByte {
+    #[inline]
+    const fn classify(b: u8) -> Self {
+        match b {
+            0x1B => Self::Esc,
+            0x00..=0x1F | 0x7F => Self::Control,
+            0x20..=0x7E => Self::PrintableAscii,
+            0x80..=0xFF => Self::Utf8,
+        }
+    }
+}
+
 impl Default for SmuxParser {
     fn default() -> Self {
         Self::new()
@@ -464,39 +484,38 @@ impl SmuxParser {
 
     fn step_ground<H: TerminalHandler>(&mut self, bytes: &[u8], i: &mut usize, handler: &mut H) {
         let len = bytes.len();
-        let run = scan_ascii_run(&bytes[*i..]);
-        if run > 0 {
-            handler.print_ascii_run(&bytes[*i..*i + run]);
-            *i += run;
-            if *i >= len {
-                return;
-            }
-        }
-
         let b = bytes[*i];
-        *i += 1;
-
-        if b == 0x1B {
-            self.intermediates = [0; 4];
-            self.inter_len = 0;
-            self.state = ParserState::Escape;
-            if *i < len && bytes[*i] == b'[' {
+        match GroundByte::classify(b) {
+            GroundByte::PrintableAscii => {
+                let run = scan_ascii_run(&bytes[*i..]);
+                handler.print_ascii_run(&bytes[*i..*i + run]);
+                *i += run;
+            }
+            GroundByte::Esc => {
                 *i += 1;
-                self.params.reset();
-                self.state = ParserState::CsiEntry;
+                self.intermediates = [0; 4];
+                self.inter_len = 0;
+                self.state = ParserState::Escape;
+                if *i < len && bytes[*i] == b'[' {
+                    *i += 1;
+                    self.params.reset();
+                    self.state = ParserState::CsiEntry;
+                }
             }
-        } else if b < 0x20 || b == 0x7F {
-            if b != 0x7F {
-                handler.execute(b);
+            GroundByte::Control => {
+                *i += 1;
+                if b != 0x7F {
+                    handler.execute(b);
+                }
             }
-        } else if b >= 0x80 {
-            if self.utf8_len == 0 {
-                self.handle_utf8_run(bytes, i, handler);
-            } else {
-                self.handle_utf8_byte(b, handler);
+            GroundByte::Utf8 => {
+                *i += 1;
+                if self.utf8_len == 0 {
+                    self.handle_utf8_run(bytes, i, handler);
+                } else {
+                    self.handle_utf8_byte(b, handler);
+                }
             }
-        } else {
-            handler.print_char(b as char);
         }
     }
 

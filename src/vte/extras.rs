@@ -272,6 +272,18 @@ impl<V: Copy> RowCellMap<V> {
     }
 
     #[inline]
+    fn sync_range(&mut self, phys_r: usize, range: std::ops::Range<usize>, val: Option<V>) {
+        match val {
+            Some(v) => {
+                for col in range {
+                    self.set(phys_r, col, v);
+                }
+            }
+            None => self.clear_range(phys_r, range),
+        }
+    }
+
+    #[inline]
     fn clear_row(&mut self, phys_r: usize) {
         if self.len == 0 {
             return;
@@ -504,6 +516,16 @@ impl CellExtras {
             .active_hyperlink
             .and_then(|id| id.checked_add(1).and_then(NonZeroU16::new));
         self.hyperlink_cells.sync(phys_r, col, link);
+    }
+
+    #[inline]
+    pub fn sync_row_range(&mut self, phys_r: usize, range: std::ops::Range<usize>) {
+        let ul = NonZeroU32::new(self.ul_color);
+        self.ul_colors.sync_range(phys_r, range.clone(), ul);
+        let link = self
+            .active_hyperlink
+            .and_then(|id| id.checked_add(1).and_then(NonZeroU16::new));
+        self.hyperlink_cells.sync_range(phys_r, range, link);
     }
 
     pub(super) fn shift_rows_up(&mut self, delta: usize) {

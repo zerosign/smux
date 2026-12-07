@@ -212,6 +212,11 @@ impl PaneGrid {
     }
 
     #[inline]
+    pub fn sync_row_extras_range(&mut self, phys_r: usize, range: std::ops::Range<usize>) {
+        self.extras.sync_row_range(phys_r, range);
+    }
+
+    #[inline]
     pub fn update_fast_ascii_flag(&mut self) {
         self.fast_ascii_eligible = self.charset.is_ascii() && !self.modes.blocks_fast_ascii();
     }
@@ -1325,9 +1330,8 @@ impl<V: VteViewport> TerminalHandler for VteDispatcher<'_, V> {
                 let phys_r = self.grid.screen.row_map[cur_row];
                 if self.grid.needs_cell_extras(phys_r) {
                     let base_col = self.grid.cursor.pos.col;
-                    for offset in 0..to_write {
-                        self.grid.record_cell_extras(phys_r, base_col + offset);
-                    }
+                    self.grid
+                        .sync_row_extras_range(phys_r, base_col..base_col + to_write);
                 }
                 self.grid.cursor.pos.col += to_write;
                 self.grid.last_graphic_char = Some(chunk[to_write - 1] as char);
