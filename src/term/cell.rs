@@ -138,8 +138,18 @@ pub fn char_cells(c: char) -> usize {
     if (0x20..=0x7E).contains(&cp) {
         return 1;
     }
-    // Fast-path 2: Box Drawing & Block Elements (0x2500..=0x259F)
-    if (0x2500..=0x259F).contains(&cp) {
+    // C1 control characters are non-printing (0 cells).
+    if (0x80..=0x9F).contains(&cp) {
+        return 0;
+    }
+    // Fast-path 2: Common width-1 blocks (Latin-1/Ext, Cyrillic letters, Box/Block, Braille)
+    if (0x00A1..=0x00AC).contains(&cp)
+        || (0x00AE..=0x024F).contains(&cp)
+        || (0x0400..=0x0482).contains(&cp)
+        || (0x048A..=0x04FF).contains(&cp)
+        || (0x2500..=0x259F).contains(&cp)
+        || (0x2800..=0x28FF).contains(&cp)
+    {
         return 1;
     }
     // Fast-path 3: Common CJK Unified Ideographs + Hangul syllables
@@ -148,7 +158,7 @@ pub fn char_cells(c: char) -> usize {
     }
     // Fallback to unicode_width for full East Asian Width tables,
     // combining marks, emojis.
-    unicode_width::UnicodeWidthChar::width(c).unwrap_or(1)
+    unicode_width::UnicodeWidthChar::width(c).unwrap_or(0)
 }
 
 /// Display width of a whole string in CELLS. Never `str::len()` (bytes) —

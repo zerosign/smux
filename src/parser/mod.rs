@@ -12,13 +12,20 @@ pub mod params;
 pub mod scan;
 
 pub use params::{CsiParams, MAX_PARAMS};
-pub use scan::scan_ascii_run;
+pub use scan::{scan_ascii_run, scan_non_control_run};
 
 /// Callback interface for terminal dispatch.
 /// Monomorphized at compile-time with zero virtual method overhead (`vtable`).
 pub trait TerminalHandler {
     /// Vectorized bulk blit for contiguous runs of printable ASCII characters (`0x20..=0x7E`).
     fn print_ascii_run(&mut self, text: &[u8]);
+
+    /// Batched dispatch for a validated UTF-8 slice free of C0/DEL control bytes.
+    fn print_utf8_run(&mut self, text: &str) {
+        for c in text.chars() {
+            self.print_char(c);
+        }
+    }
 
     /// Single character output for multi-byte UTF-8 codepoints or non-ASCII characters.
     fn print_char(&mut self, c: char);
@@ -414,6 +421,47 @@ impl SmuxParser {
         }
     }
 
+    #[inline(never)]
+    fn handle_utf8_run<H: TerminalHandler>(
+        &mut self,
+        bytes: &[u8],
+        i: &mut usize,
+        handler: &mut H,
+    ) {
+        let start = *i - 1;
+        let non_ctrl = scan_non_control_run(&bytes[start..]);
+        if non_ctrl > 0 {
+            let slice = &bytes[start..start + non_ctrl];
+            let res = if non_ctrl >= 16 {
+                simdutf8::compat::from_utf8(slice).map_err(|e| e.valid_up_to())
+            } else {
+                std::str::from_utf8(slice).map_err(|e| e.valid_up_to())
+            };
+            match res {
+                Ok(s) => {
+                    handler.print_utf8_run(s);
+                    *i = start + non_ctrl;
+                    return;
+                }
+                Err(valid) if valid > 0 => {
+                    if let Ok(s) = std::str::from_utf8(&slice[..valid]) {
+                        handler.print_utf8_run(s);
+                        *i = start + valid;
+                        if *i >= bytes.len() {
+                            return;
+                        }
+                        let next_b = bytes[*i];
+                        *i += 1;
+                        self.handle_utf8_byte(next_b, handler);
+                        return;
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        self.handle_utf8_byte(bytes[start], handler);
+    }
+
     fn step_ground<H: TerminalHandler>(&mut self, bytes: &[u8], i: &mut usize, handler: &mut H) {
         let len = bytes.len();
         let run = scan_ascii_run(&bytes[*i..]);
@@ -442,7 +490,11 @@ impl SmuxParser {
                 handler.execute(b);
             }
         } else if b >= 0x80 {
-            self.handle_utf8_byte(b, handler);
+            if self.utf8_len == 0 {
+                self.handle_utf8_run(bytes, i, handler);
+            } else {
+                self.handle_utf8_byte(b, handler);
+            }
         } else {
             handler.print_char(b as char);
         }
