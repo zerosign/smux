@@ -259,6 +259,21 @@ pub fn diff_and_render_rows_with_extras(
     frame: &mut FrameScope,
     extras: Option<&RenderExtras<'_>>,
 ) {
+    if extras.is_some() {
+        diff_rows_inner::<true>(front, back, damage, cols, frame, extras);
+    } else {
+        diff_rows_inner::<false>(front, back, damage, cols, frame, None);
+    }
+}
+
+fn diff_rows_inner<const HAS_EXTRAS: bool>(
+    front: &[TerminalCell],
+    back: &mut [TerminalCell],
+    damage: &DamageTracker,
+    cols: usize,
+    frame: &mut FrameScope,
+    extras: Option<&RenderExtras<'_>>,
+) {
     let mut active = ActiveExtras {
         ul_color: 0,
         link: None,
@@ -306,14 +321,22 @@ pub fn diff_and_render_rows_with_extras(
                     col += 1;
                     continue;
                 }
-                active.sync(&front_row[col], row, col, frame, extras);
+                if HAS_EXTRAS {
+                    active.sync(&front_row[col], row, col, frame, extras);
+                } else {
+                    let cell = &front_row[col];
+                    frame
+                        .pen
+                        .sync(cell.fg_color, cell.bg_color, cell.attr, frame.buf);
+                }
                 if let Some(next_col) = try_emit_blank_run(front_row, back_row, col, frame) {
                     col = next_col;
                     continue;
                 }
                 let cp = front_row[col].codepoint;
                 back_row[col] = front_row[col];
-                if let CellContent::GraphemePoolId(pool_id) = front_row[col].content()
+                if HAS_EXTRAS
+                    && let CellContent::GraphemePoolId(pool_id) = front_row[col].content()
                     && let Some(ex) = extras
                     && let Some(cluster) = ex.graphemes.get(pool_id)
                 {
@@ -344,7 +367,9 @@ pub fn diff_and_render_rows_with_extras(
         }
     }
 
-    active.finish(frame);
+    if HAS_EXTRAS {
+        active.finish(frame);
+    }
 }
 
 #[cfg(test)]

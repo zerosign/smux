@@ -12,7 +12,7 @@ use crate::ui::compositor::{Compositor, Viewport};
 use crate::input::bindings::KeyEngine;
 use crate::layout::geom::ScreenLayout;
 use crate::input::paste::{PASTE_END, PASTE_START};
-use crate::ui::scheduler::FrameScheduler;
+use crate::ui::scheduler::{FrameScheduler, PerformanceConfig};
 use crate::ui::sink::Display;
 use crate::ui::tabbar::{TabBar, TabBarPosition};
 use crate::ui::theme::Theme;
@@ -119,6 +119,8 @@ pub struct Session {
     pub pty_yielded: bool,
     /// Frame-pacing scheduler for render debouncing.
     pub scheduler: FrameScheduler,
+    /// Configurable scheduler and PTY drain tuning parameters.
+    pub perf: PerformanceConfig,
     /// Active visual theme palette across all smux UI elements.
     pub theme: Theme,
     /// (`tab_idx`, `pane_id`) visible at the end of the previous rendered frame;
@@ -184,6 +186,7 @@ impl Session {
             bytes_ingested: 0,
             pty_yielded: false,
             scheduler: FrameScheduler::default(),
+            perf: PerformanceConfig::default(),
             theme: Theme::default(),
             prev_active_key: None,
             last_input_at: None,
@@ -195,6 +198,12 @@ impl Session {
     pub fn set_cell_px(&mut self, cell_px: CellPx) {
         self.cell_px = cell_px;
         self.workspace.set_cell_px(cell_px);
+    }
+
+    pub fn apply_key_config(&mut self, keys: KeyEngine) {
+        self.perf = keys.performance.clamped();
+        self.scheduler.apply_config(self.perf);
+        self.keys = keys;
     }
 
     #[inline]
@@ -729,11 +738,9 @@ impl Session {
     }
 
     pub fn handle_pty_read(&mut self, pane_id: u32) {
-        const MAX_PTY_READS_PER_TICK: usize = 8;
-
         let Some((found_in_tab, drain)) =
             self.workspace
-                .drain_pane(pane_id, &mut self.pty_buf, MAX_PTY_READS_PER_TICK)
+                .drain_pane(pane_id, &mut self.pty_buf, self.perf.max_pty_reads_per_tick)
         else {
             return;
         };

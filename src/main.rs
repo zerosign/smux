@@ -116,7 +116,7 @@ fn run_event_loop(event_loop: &mut EventLoop<Session>, session: &mut Session) ->
         let timeout = if session.pty_yielded {
             Some(std::time::Duration::ZERO)
         } else if session.needs_render || recently_active {
-            Some(std::time::Duration::from_millis(8))
+            Some(session.perf.batch_debounce())
         } else {
             None
         };
@@ -146,7 +146,7 @@ fn run_event_loop(event_loop: &mut EventLoop<Session>, session: &mut Session) ->
                 }
                 FlushMode::BatchDebounced => {
                     // Drain coalesced PTY packets to prevent rendering incomplete frame bursts
-                    for _ in 0..16 {
+                    for _ in 0..session.perf.batch_drain_iters {
                         let prev_bytes = session.bytes_ingested;
                         event_loop
                             .dispatch(Some(std::time::Duration::ZERO), session)
@@ -338,7 +338,7 @@ fn main() -> io::Result<()> {
     for w in keybind_warnings {
         eprintln!("smux: keybindings: {w}");
     }
-    session.keys = key_engine;
+    session.apply_key_config(key_engine);
 
     loop_handle
         .insert_source(stdin_source, move |_readiness, fd, session| {

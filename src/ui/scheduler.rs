@@ -1,5 +1,54 @@
 use std::time::{Duration, Instant};
 
+/// Configurable frame-pacing and PTY drain parameters (`[performance]` in config).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct PerformanceConfig {
+    /// Debounce interval in ms for bulk streaming (`1..=33`, default `8`).
+    pub batch_debounce_ms: u64,
+    /// Minimum interval in ms for interactive fast-path renders (`0..=16`, default `1`).
+    pub fast_path_min_ms: u64,
+    /// Max 64 KB PTY reads per event-loop tick per pane (`1..=64`, default `8`).
+    pub max_pty_reads_per_tick: usize,
+    /// Max non-blocking coalescing dispatch passes per `BatchDebounced` flush (`1..=64`, default `16`).
+    pub batch_drain_iters: usize,
+}
+
+impl Default for PerformanceConfig {
+    fn default() -> Self {
+        Self {
+            batch_debounce_ms: 8,
+            fast_path_min_ms: 1,
+            max_pty_reads_per_tick: 8,
+            batch_drain_iters: 16,
+        }
+    }
+}
+
+impl PerformanceConfig {
+    #[must_use]
+    pub fn clamped(self) -> Self {
+        Self {
+            batch_debounce_ms: self.batch_debounce_ms.clamp(1, 33),
+            fast_path_min_ms: self.fast_path_min_ms.clamp(0, 16),
+            max_pty_reads_per_tick: self.max_pty_reads_per_tick.clamp(1, 64),
+            batch_drain_iters: self.batch_drain_iters.clamp(1, 64),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn batch_debounce(&self) -> Duration {
+        Duration::from_millis(self.batch_debounce_ms)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn fast_path_min(&self) -> Duration {
+        Duration::from_millis(self.fast_path_min_ms)
+    }
+}
+
 /// Decision returned to the event loop flusher.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlushMode {
@@ -44,15 +93,27 @@ impl Default for FrameScheduler {
 impl FrameScheduler {
     #[must_use]
     pub fn new(now: Instant) -> Self {
+        Self::with_config(now, PerformanceConfig::default())
+    }
+
+    #[must_use]
+    pub fn with_config(now: Instant, cfg: PerformanceConfig) -> Self {
+        let cfg = cfg.clamped();
         Self {
             energy: 0,
             last_render_time: now,
             last_update_time: now,
-            fast_path_min_interval: Duration::from_millis(1), // 1ms ceiling ensures sub-millisecond typing
-            batch_debounce_interval: Duration::from_millis(8), // ~125 FPS bulk stream batching
-            energy_fast_path_threshold: 300,                  // Threshold to qualify for fast-path
+            fast_path_min_interval: cfg.fast_path_min(),
+            batch_debounce_interval: cfg.batch_debounce(),
+            energy_fast_path_threshold: 300, // Threshold to qualify for fast-path
             human_typing_threshold_bytes: 16, // Max bytes for single human key/arrow sequence
         }
+    }
+
+    pub fn apply_config(&mut self, cfg: PerformanceConfig) {
+        let cfg = cfg.clamped();
+        self.fast_path_min_interval = cfg.fast_path_min();
+        self.batch_debounce_interval = cfg.batch_debounce();
     }
 
     /// Hook: Called when the host terminal receives keyboard input on stdin.

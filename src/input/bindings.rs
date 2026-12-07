@@ -95,6 +95,7 @@ pub struct KeyEngine {
     /// Bytes consumed by the current partial match, for dead-end replay.
     pending_buf: Vec<u8>,
     pub resize_step: u16,
+    pub performance: crate::ui::scheduler::PerformanceConfig,
 }
 
 impl KeyEngine {
@@ -151,6 +152,7 @@ impl KeyEngine {
             pending_action: None,
             pending_buf: Vec::new(),
             resize_step,
+            performance: crate::ui::scheduler::PerformanceConfig::default(),
         }
     }
 
@@ -598,6 +600,8 @@ pub struct SettingsFile {
 pub struct KeybindsFile {
     #[serde(default)]
     pub settings: SettingsFile,
+    #[serde(default)]
+    pub performance: crate::ui::scheduler::PerformanceConfig,
     /// sequence spec -> action name, e.g. "C-s Up" = "resize-up"
     #[serde(default)]
     pub keys: BTreeMap<String, String>,
@@ -677,7 +681,9 @@ impl KeyEngine {
             }
         }
 
-        (Self::build(map, resize_step), warnings)
+        let mut engine = Self::build(map, resize_step);
+        engine.performance = file.performance.clamped();
+        (engine, warnings)
     }
 }
 
@@ -961,5 +967,22 @@ unbind = ["C-b +"]
             drive(&mut e, b"\x02z"),
             vec![InputEvent::Execute(Action::ToggleZoom)]
         );
+    }
+
+    #[test]
+    fn test_performance_config_layering_and_clamping() {
+        let text = r"
+[performance]
+batch-debounce-ms = 4
+fast-path-min-ms = 0
+max-pty-reads-per-tick = 128
+batch-drain-iters = 0
+";
+        let (e, warnings) = KeyEngine::build_from_config_text(text);
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert_eq!(e.performance.batch_debounce_ms, 4);
+        assert_eq!(e.performance.fast_path_min_ms, 0);
+        assert_eq!(e.performance.max_pty_reads_per_tick, 64); // clamped
+        assert_eq!(e.performance.batch_drain_iters, 1); // clamped
     }
 }

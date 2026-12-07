@@ -234,14 +234,53 @@ impl Drop for FrameScope<'_> {
     }
 }
 
+struct DecEntry {
+    bytes: [u8; 3],
+    len: u8,
+}
+
+const DEC_U8_LUT: [DecEntry; 256] = {
+    const DIGITS: &[u8; 10] = b"0123456789";
+    let mut table = [const {
+        DecEntry {
+            bytes: [0; 3],
+            len: 0,
+        }
+    }; 256];
+    let mut n = 0usize;
+    while n < 256 {
+        let mut bytes = [0u8; 3];
+        let len = if n >= 100 {
+            bytes[0] = DIGITS[n / 100];
+            bytes[1] = DIGITS[(n / 10) % 10];
+            bytes[2] = DIGITS[n % 10];
+            3
+        } else if n >= 10 {
+            bytes[0] = DIGITS[n / 10];
+            bytes[1] = DIGITS[n % 10];
+            2
+        } else {
+            bytes[0] = DIGITS[n];
+            1
+        };
+        table[n] = DecEntry { bytes, len };
+        n += 1;
+    }
+    table
+};
+
 /// Appends `n` in decimal — no leading zeros, `"0"` for zero.
 ///
-/// One writer for every integer that reaches the wire. The two hand-unrolled
-/// digit ladders this replaces emitted identical bytes for `u16` and `u32`,
-/// and each step carried an `as u8` whose safety (`digit < 10`) was invisible
-/// at the call site; the digit conversion is now checked in one place.
+/// One writer for every integer that reaches the wire. Values `< 256` (all RGB
+/// channels and 256-color indices) hit a 1 KB lookup table; larger values fall
+/// back to a short digit loop.
 #[inline]
 fn push_decimal(buf: &mut Vec<u8>, mut n: u32) {
+    if n < 256 {
+        let entry = &DEC_U8_LUT[n as usize];
+        buf.extend_from_slice(&entry.bytes[..entry.len as usize]);
+        return;
+    }
     let mut digits = [0u8; 10];
     let mut i = digits.len();
     loop {

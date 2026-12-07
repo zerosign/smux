@@ -199,6 +199,9 @@ impl Pen {
 
     #[inline]
     pub fn sync(&mut self, fg: u32, bg: u32, attr: u16, out: &mut FrameBuffer) {
+        if self.fg == fg && self.bg == bg && self.attr == attr {
+            return;
+        }
         if self.attr != attr {
             out.write_str("\x1b[0m");
             self.attr = 0;
