@@ -389,7 +389,7 @@ impl PaneSwitcher {
 
 impl Widget for PaneSwitcher {
     #[inline]
-    fn bounds(&self) -> Rect {
+    fn bound(&self) -> Rect {
         self.bounds
     }
 

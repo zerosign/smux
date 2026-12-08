@@ -306,7 +306,7 @@ impl Session {
             let hit_pane_id = active_tab
                 .panes()
                 .iter()
-                .find(|(_, pane)| pane.rect().contains_1based(col, row))
+                .find(|(_, pane)| pane.bound().contains_1based(col, row))
                 .map(|(&id, _)| id);
 
             match hit_pane_id {
@@ -338,7 +338,7 @@ impl Session {
         };
 
         // 3. Child application virtualization vs Buffer scrolling
-        let pane_rect = pane.rect();
+        let pane_rect = pane.bound();
 
         if !event.shift && pane.grid.modes().mouse_reporting() {
             if let Some(sgr_seq) = virtualize_mouse_for_pane(event, pane_rect) {

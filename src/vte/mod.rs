@@ -15,7 +15,7 @@ use std::simd::prelude::SimdUint;
 use crate::term::cell::TerminalCell;
 use crate::term::cursor::CursorStyle;
 use crate::layout::geom::{cells, param, param_count};
-use crate::mux::osc_7501::PaneRecordStore;
+use crate::mux::osc_7501::ProgramStatus;
 use crate::parser::{CsiParams, TerminalHandler};
 use crate::term::pen::Pen;
 use crate::term::ring::Buffer;
@@ -550,7 +550,7 @@ pub struct VteDispatcher<'a, V: VteViewport> {
     pub grid: &'a mut PaneGrid,
     pub scrollback: &'a mut Buffer,
     pub viewport: &'a mut V,
-    pub status_store: &'a mut PaneRecordStore,
+    pub status_store: &'a mut ProgramStatus,
 }
 
 impl<V: VteViewport> VteDispatcher<'_, V> {

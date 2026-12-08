@@ -5,7 +5,7 @@ use calloop::RegistrationToken;
 
 use crate::input::copy_mode::{BufferPos, CopyModeState, Selection};
 use crate::layout::bsp::{CellPx, GridPos, Rect};
-use crate::mux::osc_7501::PaneRecordStore;
+use crate::mux::osc_7501::ProgramStatus;
 use crate::term::cell::TerminalCell;
 use crate::term::ring::Buffer;
 use crate::ui::compositor::{Compositor, Viewport};
@@ -18,7 +18,7 @@ pub struct Pane {
     pub(crate) pidfd_token: Option<RegistrationToken>,
     buffer: Buffer,
     viewport: Viewport,
-    program_status: PaneRecordStore,
+    program_status: ProgramStatus,
     copy_mode: Option<CopyModeState>,
     pub grid: PaneGrid,
     parser: crate::parser::SmuxParser,
@@ -43,9 +43,9 @@ impl Pane {
         viewport: Viewport,
         scrollback_limit: usize,
     ) -> io::Result<Self> {
-        let buffer = Buffer::new(scrollback_limit, viewport.width as usize)?;
+        let buffer = Buffer::new(scrollback_limit, viewport.bound().width as usize)?;
         let pty_raw_fd = pty_master.as_raw_fd();
-        let grid = PaneGrid::new(viewport.rect().grid_size(), pty_raw_fd);
+        let grid = PaneGrid::new(viewport.bound().grid_size(), pty_raw_fd);
         let parser = crate::parser::SmuxParser::new();
         Ok(Self {
             id,
@@ -54,7 +54,7 @@ impl Pane {
             pidfd_token: None,
             buffer,
             viewport,
-            program_status: PaneRecordStore::new(),
+            program_status: ProgramStatus::new(),
             copy_mode: None,
             grid,
             parser,
@@ -81,20 +81,20 @@ impl Pane {
 
     #[inline]
     #[must_use]
-    pub fn rect(&self) -> Rect {
-        self.viewport.rect()
+    pub fn bound(&self) -> Rect {
+        self.viewport.bound()
     }
 
     #[inline]
     #[must_use]
     pub const fn size(&self) -> (u16, u16) {
-        (self.viewport.width, self.viewport.height)
+        (self.viewport.bound().width, self.viewport.bound().height)
     }
 
     #[inline]
     #[must_use]
     pub const fn is_scrolled_back(&self) -> bool {
-        self.viewport.scroll_offset > 0
+        self.viewport.scroll_offset() > 0
     }
 
     #[inline]
@@ -105,12 +105,9 @@ impl Pane {
 
     #[must_use]
     pub fn display_process(&self) -> Option<String> {
-        self.pty.process_name().or_else(|| {
-            self.program_status
-                .root
-                .as_ref()
-                .and_then(|r| r.app.clone().or_else(|| r.title.clone()))
-        })
+        self.pty
+            .process_name()
+            .or_else(|| self.program_status.display_name().map(str::to_owned))
     }
 
     #[inline]
@@ -143,7 +140,7 @@ impl Pane {
 
     #[inline]
     #[must_use]
-    pub const fn program_status(&self) -> &PaneRecordStore {
+    pub const fn program_status(&self) -> &ProgramStatus {
         &self.program_status
     }
 
@@ -159,18 +156,13 @@ impl Pane {
     }
 
     #[inline]
-    pub fn set_rect(&mut self, rect: Rect) {
-        self.viewport.set_rect(rect);
-    }
-
-    #[inline]
     pub fn mark_damaged(&mut self) {
-        self.viewport.damage.mark_all(self.viewport.height as usize);
+        self.viewport.mark_damaged();
     }
 
     #[inline]
     pub fn clear_damage(&mut self) {
-        self.viewport.damage.clear();
+        self.viewport.clear_damage();
     }
 
     #[inline]
@@ -181,40 +173,40 @@ impl Pane {
     }
 
     pub(crate) fn scroll_to(&mut self, offset: usize) {
-        self.viewport.scroll_offset = offset;
+        self.viewport.scroll_to(offset);
         self.mark_damaged();
     }
 
     pub fn set_cell_px(&mut self, cell_px: CellPx) {
         self.cell_px = cell_px;
         self.grid.set_cell_px(cell_px);
-        self.pty.resize(self.rect(), self.cell_px);
+        self.pty.resize(self.bound(), self.cell_px);
     }
 
     pub fn resize(&mut self, rect: Rect) {
-        self.viewport.set_rect(rect);
+        self.viewport.resize(rect);
         self.grid.resize(rect.grid_size(), &mut self.buffer);
         self.pty.resize(rect, self.cell_px);
     }
 
     pub fn scroll_up(&mut self, lines: usize) {
         if self.copy_mode.is_none() {
-            self.copy_mode = Some(CopyModeState::new(
-                self.viewport.cursor_col as usize,
-                self.viewport.cursor_row as usize,
-            ));
+            let cursor = self.viewport.cursor();
+            self.copy_mode = Some(CopyModeState::new(cursor.col, cursor.row));
         }
         let head = self.buffer.head();
         let total_lines = head + self.grid.height();
-        let vh = self.viewport.height as usize;
+        let vh = self.viewport.bound().height as usize;
         let max_scroll = total_lines.saturating_sub(vh);
-        self.viewport.scroll_offset = (self.viewport.scroll_offset + lines).min(max_scroll);
-        self.viewport.damage.mark_all(self.grid.height());
+        self.viewport
+            .scroll_to((self.viewport.scroll_offset() + lines).min(max_scroll));
+        self.viewport.mark_damaged();
     }
 
     pub fn scroll_down(&mut self, lines: usize) {
-        self.viewport.scroll_offset = self.viewport.scroll_offset.saturating_sub(lines);
-        if self.viewport.scroll_offset == 0
+        self.viewport
+            .scroll_to(self.viewport.scroll_offset().saturating_sub(lines));
+        if self.viewport.scroll_offset() == 0
             && self
                 .copy_mode
                 .as_ref()
@@ -222,21 +214,21 @@ impl Pane {
         {
             self.copy_mode = None;
         }
-        self.viewport.damage.mark_all(self.viewport.height as usize);
+        self.viewport.mark_damaged();
     }
 
     pub fn exit_scrollback(&mut self) {
-        self.viewport.scroll_offset = 0;
+        self.viewport.scroll_to(0);
         self.copy_mode = None;
-        self.viewport.damage.mark_all(self.viewport.height as usize);
+        self.viewport.mark_damaged();
     }
 
     #[inline]
     #[must_use]
     pub fn abs_line(&self, r: usize) -> usize {
         let head = self.buffer.head();
-        let scroll_offset = self.viewport.scroll_offset;
-        let vh = self.viewport.height as usize;
+        let scroll_offset = self.viewport.scroll_offset();
+        let vh = self.viewport.bound().height as usize;
         let total_lines = head + self.grid.height();
         let start_line = total_lines.saturating_sub(vh + scroll_offset);
         start_line + r
@@ -295,7 +287,7 @@ impl Pane {
 
     /// Starts a mouse drag selection at 1-based screen `(col, row)`.
     pub fn begin_selection(&mut self, col: u16, row: u16) {
-        let local = self.rect().screen_1based_to_local(col, row);
+        let local = self.bound().screen_1based_to_local(col, row);
         let abs_line = self.abs_line(local.row);
         // Clicks landing on a wide pair's continuation half anchor on the primary (docs/60).
         let local_col = crate::term::cell::pair_start_at(self.line_cells(abs_line), local.col);
@@ -304,16 +296,16 @@ impl Pane {
             .get_or_insert_with(|| CopyModeState::new(local.col, local.row));
         cm.set_cursor(GridPos::new(local_col, local.row));
         cm.set_anchor(BufferPos::new(local_col, abs_line));
-        self.viewport.damage.mark_all(self.viewport.height as usize);
+        self.viewport.mark_damaged();
     }
 
     /// Extends an active mouse drag selection to 1-based screen `(col, row)`,
     /// auto-scrolling when dragging past the top or bottom edge.
     pub fn extend_selection(&mut self, col: u16, row: u16) {
-        let pane_rect = self.rect();
+        let pane_rect = self.bound();
         if row <= pane_rect.y + 1 {
             self.scroll_up(1);
-        } else if row >= pane_rect.bottom() && self.viewport.scroll_offset > 0 {
+        } else if row >= pane_rect.bottom() && self.viewport.scroll_offset() > 0 {
             self.scroll_down(1);
         }
 
@@ -324,12 +316,12 @@ impl Pane {
             .get_or_insert_with(|| CopyModeState::new(local.col, local.row));
         cm.set_cursor(GridPos::new(local.col, local.row));
         cm.ensure_anchor(BufferPos::new(local.col, abs_line));
-        self.viewport.damage.mark_all(self.viewport.height as usize);
+        self.viewport.mark_damaged();
     }
 
     /// Finishes a mouse drag selection, returning the selected text if non-empty.
     pub fn finish_selection(&mut self) -> Option<String> {
-        let is_live = self.viewport.scroll_offset == 0;
+        let is_live = self.viewport.scroll_offset() == 0;
         let mut copied = None;
         if let Some(sel) = self.selection() {
             if !sel.is_point() {
@@ -339,12 +331,12 @@ impl Pane {
                 }
             } else if !is_live && let Some(cm) = &mut self.copy_mode {
                 cm.clear_anchor();
-                self.viewport.damage.mark_all(self.viewport.height as usize);
+                self.viewport.mark_damaged();
             }
         }
         if is_live {
             self.copy_mode = None;
-            self.viewport.damage.mark_all(self.viewport.height as usize);
+            self.viewport.mark_damaged();
         }
         copied
     }

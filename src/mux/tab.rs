@@ -111,23 +111,15 @@ impl Tab {
     #[must_use]
     pub fn find_divider_at(&self, col: u16, row: u16) -> Option<(usize, SplitAxis, Rect)> {
         let (node_id, axis) = self.bsp_arena.find_divider_at(col, row)?;
-        let bounds = self.bsp_arena.nodes[node_id].rect();
+        let bounds = self.bsp_arena.nodes[node_id].bound();
         Some((node_id, axis, bounds))
     }
 
-    pub fn sync_viewports(&mut self) {
+    pub fn apply_layout_and_notify_children(&mut self) {
         for (pane_id, rect) in self.bsp_arena.collect_leaf_rects() {
             if let Some(pane) = self.panes.get_mut(&pane_id) {
-                pane.set_rect(rect);
+                pane.resize(rect);
             }
-        }
-    }
-
-    pub fn apply_layout_and_notify_children(&mut self) {
-        self.sync_viewports();
-        for pane in self.panes.values_mut() {
-            let rect = pane.rect();
-            pane.resize(rect);
         }
     }
 
@@ -285,7 +277,7 @@ impl Tab {
             return None;
         }
         let cur_id = self.active_pane_id;
-        let cur_rect = self.panes.get(&cur_id).map(Pane::rect)?;
+        let cur_rect = self.panes.get(&cur_id).map(Pane::bound)?;
 
         let mut best_id = None;
         let mut min_cost = i64::MAX;
@@ -294,7 +286,7 @@ impl Tab {
             if pane_id == cur_id {
                 continue;
             }
-            if let Some(c) = cur_rect.directional_focus_cost(pane.rect(), dir_x, dir_y)
+            if let Some(c) = cur_rect.directional_focus_cost(pane.bound(), dir_x, dir_y)
                 && c < min_cost
             {
                 min_cost = c;

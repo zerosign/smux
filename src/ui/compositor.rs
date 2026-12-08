@@ -1,18 +1,14 @@
-use crate::layout::bsp::{BspArena, GridSize, Rect, SplitAxis};
+use crate::layout::bsp::{BspArena, GridPos, GridSize, Rect, SplitAxis};
 use crate::term::cell::TerminalCell;
 use crate::term::damage::DamageTracker;
 use crate::layout::geom::{cells, param_count};
 
 #[derive(Debug, Clone)]
 pub struct Viewport {
-    pub x: u16,
-    pub y: u16,
-    pub width: u16,
-    pub height: u16,
-    pub scroll_offset: usize,
-    pub cursor_col: u16,
-    pub cursor_row: u16,
-    pub damage: DamageTracker,
+    rect: Rect,
+    cursor: GridPos,
+    scroll_offset: usize,
+    damage: DamageTracker,
 }
 
 impl Viewport {
@@ -21,36 +17,66 @@ impl Viewport {
         let mut damage = DamageTracker::new();
         damage.mark_all(height as usize);
         Self {
-            x,
-            y,
-            width,
-            height,
+            rect: Rect::new(x, y, width, height),
+            cursor: GridPos::ZERO,
             scroll_offset: 0,
-            cursor_col: 0,
-            cursor_row: 0,
             damage,
         }
     }
 
     #[inline]
     #[must_use]
-    pub fn rect(&self) -> Rect {
-        Rect::new(self.x, self.y, self.width.max(1), self.height.max(1))
+    pub const fn bound(&self) -> Rect {
+        Rect::new(
+            self.rect.x,
+            self.rect.y,
+            if self.rect.width > 0 { self.rect.width } else { 1 },
+            if self.rect.height > 0 { self.rect.height } else { 1 },
+        )
     }
 
     #[inline]
-    pub fn set_rect(&mut self, rect: Rect) {
-        self.x = rect.x;
-        self.y = rect.y;
-        self.width = rect.width;
-        self.height = rect.height;
+    pub fn resize(&mut self, rect: Rect) {
+        self.rect = rect;
         self.damage.mark_all(rect.height as usize);
     }
 
     #[inline]
-    pub fn sync_cursor(&mut self, pos: crate::layout::bsp::GridPos) {
-        self.cursor_col = cells(pos.col);
-        self.cursor_row = cells(pos.row);
+    #[must_use]
+    pub const fn cursor(&self) -> GridPos {
+        self.cursor
+    }
+
+    #[inline]
+    pub fn sync_cursor(&mut self, pos: GridPos) {
+        self.cursor = pos;
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn scroll_offset(&self) -> usize {
+        self.scroll_offset
+    }
+
+    #[inline]
+    pub fn scroll_to(&mut self, offset: usize) {
+        self.scroll_offset = offset;
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn damage(&self) -> &DamageTracker {
+        &self.damage
+    }
+
+    #[inline]
+    pub fn mark_damaged(&mut self) {
+        self.damage.mark_all(self.rect.height as usize);
+    }
+
+    #[inline]
+    pub fn clear_damage(&mut self) {
+        self.damage.clear();
     }
 }
 
@@ -71,7 +97,7 @@ impl crate::vte::VteViewport for Viewport {
     }
 
     #[inline]
-    fn sync_cursor(&mut self, pos: crate::layout::bsp::GridPos) {
+    fn sync_cursor(&mut self, pos: GridPos) {
         Viewport::sync_cursor(self, pos);
     }
 }
@@ -312,7 +338,7 @@ impl Compositor {
 
 /// Zero-overhead static-dispatch interface for UI widgets rendered onto the compositor.
 pub trait Widget {
-    fn bounds(&self) -> Rect;
+    fn bound(&self) -> Rect;
 
     /// Recomputes layout bounds for `screen`; docked chrome returns reserved [`Insets`].
     fn layout(&mut self, _screen: GridSize) -> crate::layout::geom::Insets {

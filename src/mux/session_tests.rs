@@ -34,7 +34,7 @@ mod tests {
                 line[0].codepoint = u32::from(b'A') + (i % 26);
                 pane.buffer_mut().append_line(&line);
             }
-            assert_eq!(pane.viewport().scroll_offset, 0);
+            assert_eq!(pane.viewport().scroll_offset(), 0);
             assert!(pane.copy_mode().is_none());
         }
 
@@ -49,7 +49,7 @@ mod tests {
         {
             let active_tab = session.workspace.active_tab();
             let pane = active_tab.pane(pane_id).unwrap();
-            assert_eq!(pane.viewport().scroll_offset, 5);
+            assert_eq!(pane.viewport().scroll_offset(), 5);
             assert!(pane.copy_mode().is_some());
         }
 
@@ -58,7 +58,7 @@ mod tests {
         {
             let active_tab = session.workspace.active_tab();
             let pane = active_tab.pane(pane_id).unwrap();
-            assert_eq!(pane.viewport().scroll_offset, 10);
+            assert_eq!(pane.viewport().scroll_offset(), 10);
         }
 
         // 3. Mouse Wheel Down at col=20, row=10
@@ -71,7 +71,7 @@ mod tests {
         {
             let active_tab = session.workspace.active_tab();
             let pane = active_tab.pane(pane_id).unwrap();
-            assert_eq!(pane.viewport().scroll_offset, 5);
+            assert_eq!(pane.viewport().scroll_offset(), 5);
         }
 
         // 4. Mouse Wheel Down back to 0 -> returns to live view and exits copy mode
@@ -79,7 +79,7 @@ mod tests {
         {
             let active_tab = session.workspace.active_tab();
             let pane = active_tab.pane(pane_id).unwrap();
-            assert_eq!(pane.viewport().scroll_offset, 0);
+            assert_eq!(pane.viewport().scroll_offset(), 0);
             assert!(pane.copy_mode().is_none());
         }
     }
@@ -138,8 +138,8 @@ mod tests {
 
         let active_tab = session.workspace.active_tab();
         let pane = active_tab.pane(pane_id).unwrap();
-        assert_eq!(pane.viewport().width, 140);
-        assert_eq!(pane.viewport().height, 49); // 50 - 1 (tab bar)
+        assert_eq!(pane.viewport().bound().width, 140);
+        assert_eq!(pane.viewport().bound().height, 49); // 50 - 1 (tab bar)
     }
 
     #[test]
@@ -160,7 +160,7 @@ mod tests {
         {
             let active_tab = session.workspace.active_tab();
             let pane1 = active_tab.pane(pane1_id).unwrap();
-            let rect = pane1.rect();
+            let rect = pane1.bound();
             assert_eq!(rect.width, 120);
             assert_eq!(rect.height, 39);
             assert_eq!((rect.x, rect.y), (0, 0));
@@ -180,27 +180,27 @@ mod tests {
             let pane2 = active_tab.pane(pane2_id).unwrap();
 
             // Tmux style: panes fill their entire viewport edge-to-edge without box insets
-            let rect1 = pane1.rect();
-            let rect2 = pane2.rect();
+            let rect1 = pane1.bound();
+            let rect2 = pane2.bound();
 
-            assert_eq!(rect1.width, pane1.viewport().width);
-            assert_eq!(rect1.height, pane1.viewport().height);
+            assert_eq!(rect1.width, pane1.viewport().bound().width);
+            assert_eq!(rect1.height, pane1.viewport().bound().height);
             assert_eq!(pane1.grid.width(), rect1.width as usize);
             assert_eq!(pane1.grid.height(), rect1.height as usize);
 
-            assert_eq!(rect2.width, pane2.viewport().width);
-            assert_eq!(rect2.height, pane2.viewport().height);
+            assert_eq!(rect2.width, pane2.viewport().bound().width);
+            assert_eq!(rect2.height, pane2.viewport().bound().height);
             assert_eq!(pane2.grid.width(), rect2.width as usize);
             assert_eq!(pane2.grid.height(), rect2.height as usize);
 
             // Origins are exactly at viewport origin without 1-cell box margin insets
-            assert_eq!((rect1.x, rect1.y), (pane1.viewport().x, pane1.viewport().y));
-            assert_eq!((rect2.x, rect2.y), (pane2.viewport().x, pane2.viewport().y));
+            assert_eq!((rect1.x, rect1.y), (pane1.viewport().bound().x, pane1.viewport().bound().y));
+            assert_eq!((rect2.x, rect2.y), (pane2.viewport().bound().x, pane2.viewport().bound().y));
 
             // Sum of widths plus single divider column must equal original 120
-            assert_eq!(pane1.viewport().width + 1 + pane2.viewport().width, 120);
-            assert_eq!(pane1.viewport().height, 39);
-            assert_eq!(pane2.viewport().height, 39);
+            assert_eq!(pane1.viewport().bound().width + 1 + pane2.viewport().bound().width, 120);
+            assert_eq!(pane1.viewport().bound().height, 39);
+            assert_eq!(pane2.viewport().bound().height, 39);
         }
     }
 
@@ -231,13 +231,13 @@ mod tests {
             let p2 = active_tab.pane(pane2_id).unwrap();
 
             // Total width 120: 60 (left at x=0..60) + 1 (divider at x=60) + 59 (right at x=61..120)
-            assert_eq!(p1.viewport().x, 0);
-            assert_eq!(p1.viewport().width, 60);
-            assert_eq!(p1.viewport().height, 39);
+            assert_eq!(p1.viewport().bound().x, 0);
+            assert_eq!(p1.viewport().bound().width, 60);
+            assert_eq!(p1.viewport().bound().height, 39);
 
-            assert_eq!(p2.viewport().x, 61);
-            assert_eq!(p2.viewport().width, 59);
-            assert_eq!(p2.viewport().height, 39);
+            assert_eq!(p2.viewport().bound().x, 61);
+            assert_eq!(p2.viewport().bound().width, 59);
+            assert_eq!(p2.viewport().bound().height, 39);
         }
 
         // Render frame and verify divider at column 60
@@ -268,20 +268,20 @@ mod tests {
             let p3 = active_tab.pane(pane3_id).unwrap();
 
             // Left pane remains 60x39
-            assert_eq!(p1.viewport().x, 0);
-            assert_eq!(p1.viewport().width, 60);
-            assert_eq!(p1.viewport().height, 39);
+            assert_eq!(p1.viewport().bound().x, 0);
+            assert_eq!(p1.viewport().bound().width, 60);
+            assert_eq!(p1.viewport().bound().height, 39);
 
             // Right side (width 59, height 39) is split horizontally into 19 (top) + 1 (divider at y=19) + 19 (bottom at y=20)
-            assert_eq!(p2.viewport().x, 61);
-            assert_eq!(p2.viewport().y, 0);
-            assert_eq!(p2.viewport().width, 59);
-            assert_eq!(p2.viewport().height, 19);
+            assert_eq!(p2.viewport().bound().x, 61);
+            assert_eq!(p2.viewport().bound().y, 0);
+            assert_eq!(p2.viewport().bound().width, 59);
+            assert_eq!(p2.viewport().bound().height, 19);
 
-            assert_eq!(p3.viewport().x, 61);
-            assert_eq!(p3.viewport().y, 20);
-            assert_eq!(p3.viewport().width, 59);
-            assert_eq!(p3.viewport().height, 19);
+            assert_eq!(p3.viewport().bound().x, 61);
+            assert_eq!(p3.viewport().bound().y, 20);
+            assert_eq!(p3.viewport().bound().width, 59);
+            assert_eq!(p3.viewport().bound().height, 19);
         }
 
         // Render frame and verify dividers and intersection
@@ -323,8 +323,8 @@ mod tests {
         {
             let active_tab = session.workspace.active_tab();
             let p1 = active_tab.pane(pane1_id).unwrap();
-            assert_eq!(p1.viewport().width, 160);
-            assert_eq!(p1.viewport().height, 49);
+            assert_eq!(p1.viewport().bound().width, 160);
+            assert_eq!(p1.viewport().bound().height, 49);
             assert_eq!(p1.grid.width(), 160);
             assert_eq!(p1.grid.height(), 49);
         }
@@ -343,15 +343,15 @@ mod tests {
 
             // 160 total width: 80 (left) + 1 (divider at x=80) + 79 (right at x=81)
             assert_eq!(
-                p1.viewport().width, 80,
+                p1.viewport().bound().width, 80,
                 "Pane 1 must use the 160-width geometry, not old 80"
             );
             assert_eq!(
-                p2.viewport().width, 79,
+                p2.viewport().bound().width, 79,
                 "Pane 2 must use the 160-width geometry, not old 80"
             );
-            assert_eq!(p1.viewport().height, 49);
-            assert_eq!(p2.viewport().height, 49);
+            assert_eq!(p1.viewport().bound().height, 49);
+            assert_eq!(p2.viewport().bound().height, 49);
 
             assert_eq!(p1.grid.width(), 80);
             assert_eq!(p2.grid.width(), 79);
@@ -368,10 +368,10 @@ mod tests {
             let p2 = active_tab.pane(pane2_id).unwrap();
 
             // 200 total width: 100 + 1 + 99
-            assert_eq!(p1.viewport().width, 100);
-            assert_eq!(p2.viewport().width, 99);
-            assert_eq!(p1.viewport().height, 59);
-            assert_eq!(p2.viewport().height, 59);
+            assert_eq!(p1.viewport().bound().width, 100);
+            assert_eq!(p2.viewport().bound().width, 99);
+            assert_eq!(p1.viewport().bound().height, 59);
+            assert_eq!(p2.viewport().bound().height, 59);
 
             assert_eq!(p1.grid.width(), 100);
             assert_eq!(p2.grid.width(), 99);
@@ -392,8 +392,8 @@ mod tests {
             let p3 = active_tab.pane(pane3_id).unwrap();
 
             // Height 59: 29 (top) + 1 (divider at y=29) + 29 (bottom at y=30)
-            assert_eq!(p2.viewport().height, 29);
-            assert_eq!(p3.viewport().height, 29);
+            assert_eq!(p2.viewport().bound().height, 29);
+            assert_eq!(p3.viewport().bound().height, 29);
             assert_eq!(p2.grid.height(), 29);
             assert_eq!(p3.grid.height(), 29);
         }
@@ -627,11 +627,11 @@ mod tests {
         {
             let tab0 = &session.workspace.tabs()[0];
             assert!(
-                !tab0.panes()[&p1].viewport().damage.is_empty(),
+                !tab0.panes()[&p1].viewport().damage().is_empty(),
                 "Pane 1 damage should be marked"
             );
             assert!(
-                !tab0.panes()[&p2].viewport().damage.is_empty(),
+                !tab0.panes()[&p2].viewport().damage().is_empty(),
                 "Pane 2 damage should be marked"
             );
         }
@@ -643,8 +643,8 @@ mod tests {
         // Left pane region should contain 'A', right pane region should contain 'B'
         let tab0 = &session.workspace.tabs()[0];
         let row5 = session.compositor.front_row(5);
-        let pane1_x = tab0.panes()[&p1].viewport().x as usize;
-        let pane2_x = tab0.panes()[&p2].viewport().x as usize;
+        let pane1_x = tab0.panes()[&p1].viewport().bound().x as usize;
+        let pane2_x = tab0.panes()[&p2].viewport().bound().x as usize;
 
         assert_eq!(
             row5[pane1_x].codepoint, 'A' as u32,
@@ -789,7 +789,7 @@ mod tests {
             let active_tab = session.workspace.active_tab_mut();
             let pane = active_tab.pane_mut(pane_id).unwrap();
             pane.scroll_up(10);
-            assert_eq!(pane.viewport().scroll_offset, 10);
+            assert_eq!(pane.viewport().scroll_offset(), 10);
         }
 
         // Mouse Press at col=1, row=5 (local_col=0, local_row=3, since pane_cy=1 and col/row are 1-based)
@@ -888,7 +888,7 @@ mod tests {
         {
             let active_tab = session.workspace.active_tab();
             let pane = active_tab.pane(pane_id).unwrap();
-            assert_eq!(pane.viewport().scroll_offset, 30);
+            assert_eq!(pane.viewport().scroll_offset(), 30);
             let cm = pane.copy_mode().unwrap();
             // Anchor must still be locked to line 100 + 13 = 113!
             assert_eq!(cm.anchor(), Some(BufferPos::new(0, 113)));
@@ -937,26 +937,26 @@ mod tests {
         // Initially: Pane 1 has width 60, Pane 2 has width 59, divider at col 60 (1-based col 61)
         {
             let tab = &session.workspace.tabs()[0];
-            assert_eq!(tab.pane(p1).unwrap().viewport().width, 60);
-            assert_eq!(tab.pane(p2).unwrap().viewport().width, 59);
+            assert_eq!(tab.pane(p1).unwrap().viewport().bound().width, 60);
+            assert_eq!(tab.pane(p2).unwrap().viewport().bound().width, 59);
         }
 
         // 1. Keybinding resize: Resize right by 10 columns
         session.resize_pane(ResizeDirection::Right, 10);
         {
             let tab = &session.workspace.tabs()[0];
-            assert_eq!(tab.pane(p1).unwrap().viewport().width, 70);
-            assert_eq!(tab.pane(p2).unwrap().viewport().width, 49);
-            assert_eq!(tab.pane(p2).unwrap().viewport().x, 71);
+            assert_eq!(tab.pane(p1).unwrap().viewport().bound().width, 70);
+            assert_eq!(tab.pane(p2).unwrap().viewport().bound().width, 49);
+            assert_eq!(tab.pane(p2).unwrap().viewport().bound().x, 71);
         }
 
         // 2. Keybinding resize: Resize left by 20 columns
         session.resize_pane(ResizeDirection::Left, 20);
         {
             let tab = &session.workspace.tabs()[0];
-            assert_eq!(tab.pane(p1).unwrap().viewport().width, 50);
-            assert_eq!(tab.pane(p2).unwrap().viewport().width, 69);
-            assert_eq!(tab.pane(p2).unwrap().viewport().x, 51);
+            assert_eq!(tab.pane(p1).unwrap().viewport().bound().width, 50);
+            assert_eq!(tab.pane(p2).unwrap().viewport().bound().width, 69);
+            assert_eq!(tab.pane(p2).unwrap().viewport().bound().x, 51);
         }
 
         // 3. Mouse border dragging: Divider is at col 50 (1-based col 51)
@@ -979,9 +979,9 @@ mod tests {
         });
         {
             let tab = &session.workspace.tabs()[0];
-            assert_eq!(tab.pane(p1).unwrap().viewport().width, 80);
-            assert_eq!(tab.pane(p2).unwrap().viewport().width, 39);
-            assert_eq!(tab.pane(p2).unwrap().viewport().x, 81);
+            assert_eq!(tab.pane(p1).unwrap().viewport().bound().width, 80);
+            assert_eq!(tab.pane(p2).unwrap().viewport().bound().width, 39);
+            assert_eq!(tab.pane(p2).unwrap().viewport().bound().x, 81);
         }
 
         // Release mouse button
@@ -1363,7 +1363,7 @@ mod tests {
         let remaining_id = session.workspace.tabs()[0].active_pane_id();
         assert_ne!(remaining_id, stashed_id);
         let remaining_pane = &session.workspace.tabs()[0].panes()[&remaining_id];
-        assert_eq!(remaining_pane.viewport().width, 120);
+        assert_eq!(remaining_pane.viewport().bound().width, 120);
 
         // 3. Restore the stashed pane
         let restored_id = session
@@ -1486,7 +1486,7 @@ mod tests {
             .unwrap();
 
         let bottom_id = session.workspace.tabs()[0].active_pane_id();
-        assert_eq!(session.workspace.tabs()[0].panes()[&bottom_id].viewport().width, 280);
+        assert_eq!(session.workspace.tabs()[0].panes()[&bottom_id].viewport().bound().width, 280);
 
         let stashed_id = session.stash_pane().unwrap();
         assert_eq!(stashed_id, bottom_id);
@@ -1499,7 +1499,7 @@ mod tests {
         assert_eq!(restored_id, stashed_id);
 
         // Crucial invariant: Restored pane must restore as Horizontal split (width 280), NOT vertical!
-        assert_eq!(session.workspace.tabs()[0].panes()[&restored_id].viewport().width, 280);
+        assert_eq!(session.workspace.tabs()[0].panes()[&restored_id].viewport().bound().width, 280);
         assert_eq!(session.workspace.tabs()[0].pane_count(), 2);
     }
 
@@ -1563,6 +1563,7 @@ mod tests {
                 .next()
                 .unwrap()
                 .viewport()
+                .bound()
                 .width,
             120
         );

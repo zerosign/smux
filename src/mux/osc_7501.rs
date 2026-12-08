@@ -42,9 +42,9 @@ pub struct ProgramRecord {
 }
 
 #[derive(Debug, Clone)]
-pub struct PaneRecordStore {
-    pub root: Option<ProgramRecord>,
-    pub sub_records: HashMap<String, ProgramRecord>,
+pub struct ProgramStatus {
+    primary: Option<ProgramRecord>,
+    tasks: HashMap<String, ProgramRecord>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,13 +102,21 @@ impl Attention {
     }
 }
 
-impl PaneRecordStore {
+impl ProgramStatus {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            root: None,
-            sub_records: HashMap::new(),
+            primary: None,
+            tasks: HashMap::new(),
         }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn display_name(&self) -> Option<&str> {
+        self.primary
+            .as_ref()
+            .and_then(|r| r.app.as_deref().or(r.title.as_deref()))
     }
 
     pub fn apply(&mut self, cmd: Osc7501Command) {
@@ -116,27 +124,27 @@ impl PaneRecordStore {
             Osc7501Command::FeatureQuery => {}
             Osc7501Command::Clear { id } => match id {
                 None => {
-                    self.root = None;
-                    self.sub_records.clear();
+                    self.primary = None;
+                    self.tasks.clear();
                 }
                 Some(prefix) => {
                     if prefix.is_empty() {
-                        self.root = None;
+                        self.primary = None;
                     } else {
-                        self.sub_records.retain(|k, _| !k.starts_with(&prefix));
+                        self.tasks.retain(|k, _| !k.starts_with(&prefix));
                     }
                 }
             },
             Osc7501Command::Report(record) => {
                 if record.id.is_empty() {
-                    self.root = Some(record);
+                    self.primary = Some(record);
                 } else {
-                    if self.sub_records.len() >= 64
-                        && let Some(first_key) = self.sub_records.keys().next().cloned()
+                    if self.tasks.len() >= 64
+                        && let Some(first_key) = self.tasks.keys().next().cloned()
                     {
-                        self.sub_records.remove(&first_key);
+                        self.tasks.remove(&first_key);
                     }
-                    self.sub_records.insert(record.id.clone(), record);
+                    self.tasks.insert(record.id.clone(), record);
                 }
             }
         }
@@ -155,8 +163,8 @@ impl PaneRecordStore {
 
     #[must_use]
     pub fn most_urgent_state(&self) -> Option<ProgramState> {
-        let mut best: Option<ProgramState> = self.root.as_ref().map(|r| r.state);
-        for rec in self.sub_records.values() {
+        let mut best: Option<ProgramState> = self.primary.as_ref().map(|r| r.state);
+        for rec in self.tasks.values() {
             if let Some(curr) = best {
                 if Self::urgency_score(rec.state) > Self::urgency_score(curr) {
                     best = Some(rec.state);
@@ -169,21 +177,21 @@ impl PaneRecordStore {
     }
 
     pub fn on_shell_prompt_or_exit(&mut self) {
-        if let Some(r) = &self.root {
+        if let Some(r) = &self.primary {
             match r.state {
                 ProgramState::Working { .. } | ProgramState::Blocked { .. } => {
-                    self.root = None;
+                    self.primary = None;
                 }
                 _ => {}
             }
         }
-        self.sub_records
+        self.tasks
             .retain(|_, r| matches!(r.state, ProgramState::Done | ProgramState::Error));
     }
 
     pub fn on_full_reset(&mut self) {
-        self.root = None;
-        self.sub_records.clear();
+        self.primary = None;
+        self.tasks.clear();
     }
 
     #[must_use]
@@ -212,7 +220,7 @@ impl PaneRecordStore {
     }
 }
 
-impl Default for PaneRecordStore {
+impl Default for ProgramStatus {
     fn default() -> Self {
         Self::new()
     }

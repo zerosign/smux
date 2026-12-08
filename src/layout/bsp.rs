@@ -505,7 +505,7 @@ impl BspNode {
     }
 
     #[must_use]
-    pub fn rect(&self) -> Rect {
+    pub fn bound(&self) -> Rect {
         match self {
             BspNode::Empty => Rect::new(0, 0, 0, 0),
             BspNode::Leaf { rect, .. } | BspNode::Split { rect, .. } => *rect,
@@ -848,7 +848,7 @@ impl BspArena {
             } => {
                 let left_id = *left;
                 let right_id = *right;
-                let left_rect = self.nodes[left_id].rect();
+                let left_rect = self.nodes[left_id].bound();
                 let split_axis = *axis;
 
                 // Check child subtrees first so deeper/nested dividers take precedence
@@ -890,7 +890,7 @@ impl BspArena {
             ..
         } = &self.nodes[node_id]
         {
-            let left_rect = self.nodes[*left].rect();
+            let left_rect = self.nodes[*left].bound();
             let is_active =
                 self.contains_pane(*left, active_pane_id) || self.contains_pane(*right, active_pane_id);
             f(SplitDivider {

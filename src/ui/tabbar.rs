@@ -114,13 +114,13 @@ pub enum TabBarAction {
 }
 
 #[derive(Debug, Clone)]
-pub struct TabItem {
-    pub tab_idx: usize,
-    pub title: String,
+struct TabItem {
+    tab_idx: usize,
+    title: String,
     /// Attention badge glyph (docs/62 §2.2): bell ●, 7501 ⚠/✗/✓/⏳.
-    pub badge: Option<char>,
-    pub start_col: u16,
-    pub end_col: u16,
+    badge: Option<char>,
+    start_col: u16,
+    end_col: u16,
 }
 
 /// Tab bar with FULL ownership of its redraw economics (docs/65): the
@@ -194,7 +194,7 @@ impl TabBar {
         // chrome's own background: a raw `DEFAULT_BG` there would leave a
         // differently-colored band wherever a theme tints the bar.
         if let Some(overlay) = frame.overlay {
-            let tab_row = self.bounds().y as usize;
+            let tab_row = self.bound().y as usize;
             let front_bar = compositor.front_row_dirty_mut(tab_row);
             let mut cursor = RowCursor::new(front_bar, ColSpan::across(frame.screen_cols as usize));
             overlay.write(&mut cursor, theme);
@@ -313,7 +313,7 @@ impl TabBar {
 
 impl Widget for TabBar {
     #[inline]
-    fn bounds(&self) -> Rect {
+    fn bound(&self) -> Rect {
         self.bounds
     }
 

@@ -64,7 +64,7 @@ impl Session {
             if zoomed_id.is_some_and(|z| z != pane_id) {
                 continue;
             }
-            let clipped = pane.rect().clip(screen_rect);
+            let clipped = pane.bound().clip(screen_rect);
             if clipped.width == 0 || clipped.height == 0 {
                 pane.clear_damage();
                 continue;
@@ -73,7 +73,7 @@ impl Session {
 
             if pane.is_scrolled_back() {
                 let total_lines = pane.total_lines();
-                let start_line = total_lines.saturating_sub(inner_h + pane.viewport().scroll_offset);
+                let start_line = total_lines.saturating_sub(inner_h + pane.viewport().scroll_offset());
                 for r in 0..inner_h {
                     let line_cells = pane.line_cells(start_line + r);
                     self.compositor.blit_row(clipped, r, line_cells);
@@ -82,7 +82,7 @@ impl Session {
                 let max_rows = inner_h.min(pane.grid.height());
                 let overlay = pane.grid.host().sixel_overlay();
                 let touched = pane.grid.host_mut().take_sixel_touched_rows();
-                for r in &pane.viewport().damage {
+                for r in pane.viewport().damage() {
                     if r < max_rows {
                         self.compositor
                             .blit_row(clipped, r, pane.grid.row_cells(r));
@@ -181,7 +181,7 @@ impl Session {
                 if zoomed_id.is_some_and(|z| z != pane_id) || pane.is_scrolled_back() {
                     continue;
                 }
-                let rect = pane.rect();
+                let rect = pane.bound();
                 pane.grid
                     .collect_visible_extras(rect, &mut screen_ul, &mut screen_links);
             }
@@ -211,7 +211,7 @@ impl Session {
                 if zoomed_id.is_some_and(|z| z != pane_id) {
                     continue;
                 }
-                let pane_rect = pane.rect();
+                let pane_rect = pane.bound();
                 let live_view = !pane.is_scrolled_back();
                 if pane_id == active_id {
                     for event in pane.grid.host_mut().drain_events() {
@@ -261,7 +261,7 @@ impl Session {
         let Some(pane) = self.workspace.active_pane() else {
             return (Pos::ZERO, CursorStyle::DEFAULT);
         };
-        let rect = pane.rect();
+        let rect = pane.bound();
         if pane.is_scrolled_back() {
             let pos = pane
                 .copy_mode()

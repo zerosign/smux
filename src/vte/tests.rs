@@ -20,7 +20,7 @@ fn test_vte_scrolling_and_margins() {
     let mut grid = PaneGrid::new(GridSize::new(20, 10), -1);
     let mut scrollback = Buffer::new(100, 20).unwrap();
     let mut viewport = Viewport::new(0, 0, 20, 10);
-    let mut status = PaneRecordStore::new();
+    let mut status = ProgramStatus::new();
 
     let mut parser = SmuxParser::new();
     let mut dispatcher = VteDispatcher {
@@ -57,7 +57,7 @@ fn test_vte_cursor_addressing() {
     let mut grid = PaneGrid::new(GridSize::new(40, 20), -1);
     let mut scrollback = Buffer::new(100, 40).unwrap();
     let mut viewport = Viewport::new(0, 0, 40, 20);
-    let mut status = PaneRecordStore::new();
+    let mut status = ProgramStatus::new();
 
     let mut parser = SmuxParser::new();
     let mut dispatcher = VteDispatcher {
@@ -108,7 +108,7 @@ fn test_vte_pacman_multibar_cpl_cnl_progress() {
     let mut grid = PaneGrid::new(GridSize::new(80, 24), -1);
     let mut scrollback = Buffer::new(100, 80).unwrap();
     let mut viewport = Viewport::new(0, 0, 80, 24);
-    let mut status = PaneRecordStore::new();
+    let mut status = ProgramStatus::new();
 
     let mut parser = SmuxParser::new();
     let mut dispatcher = VteDispatcher {
@@ -180,7 +180,7 @@ fn test_vte_dsr_and_color_queries() {
     let mut grid = PaneGrid::new(GridSize::new(40, 20), pipe_w_fd);
     let mut scrollback = Buffer::new(100, 40).unwrap();
     let mut viewport = Viewport::new(0, 0, 40, 20);
-    let mut status = PaneRecordStore::new();
+    let mut status = ProgramStatus::new();
 
     let mut parser = SmuxParser::new();
     let mut dispatcher = VteDispatcher {
@@ -208,7 +208,7 @@ fn test_xtsave_xtrestore_bracketed_paste() {
     let mut grid = PaneGrid::new(GridSize::new(40, 20), -1);
     let mut scrollback = Buffer::new(100, 40).unwrap();
     let mut viewport = Viewport::new(0, 0, 40, 20);
-    let mut status = PaneRecordStore::new();
+    let mut status = ProgramStatus::new();
 
     let mut parser = SmuxParser::new();
     let mut dispatcher = VteDispatcher {
@@ -243,7 +243,7 @@ fn test_kitty_query_answered_only_without_params() {
     let mut grid = PaneGrid::new(GridSize::new(40, 20), pipe_w_fd);
     let mut scrollback = Buffer::new(100, 40).unwrap();
     let mut viewport = Viewport::new(0, 0, 40, 20);
-    let mut status = PaneRecordStore::new();
+    let mut status = ProgramStatus::new();
 
     let mut parser = SmuxParser::new();
     let mut dispatcher = VteDispatcher {
@@ -276,7 +276,7 @@ fn test_vte_dec_line_drawing() {
     let mut grid = PaneGrid::new(GridSize::new(40, 20), -1);
     let mut scrollback = Buffer::new(100, 40).unwrap();
     let mut viewport = Viewport::new(0, 0, 40, 20);
-    let mut status = PaneRecordStore::new();
+    let mut status = ProgramStatus::new();
 
     let mut parser = SmuxParser::new();
     let mut dispatcher = VteDispatcher {
@@ -309,7 +309,7 @@ fn test_vte_ris_and_decstr() {
     let mut grid = PaneGrid::new(GridSize::new(40, 20), -1);
     let mut scrollback = Buffer::new(100, 40).unwrap();
     let mut viewport = Viewport::new(0, 0, 40, 20);
-    let mut status = PaneRecordStore::new();
+    let mut status = ProgramStatus::new();
 
     let mut parser = SmuxParser::new();
     let mut dispatcher = VteDispatcher {
@@ -383,7 +383,7 @@ fn test_alternate_screen_resize_and_restore_cleanliness() {
     let mut grid = PaneGrid::new(GridSize::new(40, 20), -1);
     let mut scrollback = Buffer::new(100, 40).unwrap();
     let mut viewport = Viewport::new(0, 0, 40, 20);
-    let mut status = PaneRecordStore::new();
+    let mut status = ProgramStatus::new();
 
     let mut parser = SmuxParser::new();
     let mut dispatcher = VteDispatcher {
@@ -442,7 +442,7 @@ fn test_vte_wide_char_overwrite() {
     let mut grid = PaneGrid::new(GridSize::new(40, 20), -1);
     let mut scrollback = Buffer::new(100, 40).unwrap();
     let mut viewport = Viewport::new(0, 0, 40, 20);
-    let mut status = PaneRecordStore::new();
+    let mut status = ProgramStatus::new();
 
     let mut parser = SmuxParser::new();
     let mut dispatcher = VteDispatcher {
@@ -473,7 +473,7 @@ fn test_vte_sgr_empty_param_reset_and_bce() {
     let mut grid = PaneGrid::new(GridSize::new(40, 20), -1);
     let mut scrollback = Buffer::new(100, 40).unwrap();
     let mut viewport = Viewport::new(0, 0, 40, 20);
-    let mut status = PaneRecordStore::new();
+    let mut status = ProgramStatus::new();
 
     let mut parser = SmuxParser::new();
     let mut dispatcher = VteDispatcher {
@@ -517,7 +517,7 @@ fn test_vte_truecolor_colon_and_semicolon_syntax() {
     let mut grid = PaneGrid::new(GridSize::new(40, 20), -1);
     let mut scrollback = Buffer::new(100, 40).unwrap();
     let mut viewport = Viewport::new(0, 0, 40, 20);
-    let mut status = PaneRecordStore::new();
+    let mut status = ProgramStatus::new();
 
     let mut parser = SmuxParser::new();
     let mut dispatcher = VteDispatcher {
@@ -571,7 +571,7 @@ fn test_vte_decrqm_mode_query() {
     let mut grid = PaneGrid::new(GridSize::new(40, 20), pipe_w_fd);
     let mut scrollback = Buffer::new(100, 40).unwrap();
     let mut viewport = Viewport::new(0, 0, 40, 20);
-    let mut status = PaneRecordStore::new();
+    let mut status = ProgramStatus::new();
 
     let mut parser = SmuxParser::new();
     let mut dispatcher = VteDispatcher {
@@ -599,7 +599,7 @@ fn test_vte_osc_7_cwd_parsing() {
     let mut grid = PaneGrid::new(GridSize::new(40, 20), -1);
     let mut scrollback = Buffer::new(100, 40).unwrap();
     let mut viewport = Viewport::new(0, 0, 40, 20);
-    let mut status = PaneRecordStore::new();
+    let mut status = ProgramStatus::new();
 
     let mut parser = SmuxParser::new();
     let mut dispatcher = VteDispatcher {
@@ -635,7 +635,7 @@ fn test_vte_osc_52_query_response() {
     let mut grid = PaneGrid::new(GridSize::new(40, 20), pipe_w_fd);
     let mut scrollback = Buffer::new(100, 40).unwrap();
     let mut viewport = Viewport::new(0, 0, 40, 20);
-    let mut status = PaneRecordStore::new();
+    let mut status = ProgramStatus::new();
 
     let mut parser = SmuxParser::new();
     let mut dispatcher = VteDispatcher {
@@ -671,7 +671,7 @@ fn test_vte_xtgettcap_dcs_query() {
     let mut grid = PaneGrid::new(GridSize::new(40, 20), pipe_w.as_raw_fd());
     let mut scrollback = Buffer::new(100, 40).unwrap();
     let mut viewport = Viewport::new(0, 0, 40, 20);
-    let mut status = PaneRecordStore::new();
+    let mut status = ProgramStatus::new();
 
     let mut parser = SmuxParser::new();
     let mut dispatcher = VteDispatcher {
@@ -701,7 +701,7 @@ fn test_vte_decom_origin_mode_and_right_margin_cpr() {
     let mut grid = PaneGrid::new(GridSize::new(5, 10), pipe_w.as_raw_fd());
     let mut scrollback = Buffer::new(100, 5).unwrap();
     let mut viewport = Viewport::new(0, 0, 5, 10);
-    let mut status = PaneRecordStore::new();
+    let mut status = ProgramStatus::new();
 
     let mut parser = SmuxParser::new();
     let mut dispatcher = VteDispatcher {
@@ -732,7 +732,7 @@ fn test_vte_rep_sgr_undercurl_and_osc_8_9_133_777() {
     let mut grid = PaneGrid::new(GridSize::new(40, 10), -1);
     let mut scrollback = Buffer::new(100, 40).unwrap();
     let mut viewport = Viewport::new(0, 0, 40, 10);
-    let mut status = PaneRecordStore::new();
+    let mut status = ProgramStatus::new();
 
     let mut parser = SmuxParser::new();
     let mut dispatcher = VteDispatcher {
@@ -792,7 +792,7 @@ fn test_vte_kitty_kbd_stack_and_apc_graphics_query() {
     let mut grid = PaneGrid::new(GridSize::new(40, 20), pipe_w.as_raw_fd());
     let mut scrollback = Buffer::new(100, 40).unwrap();
     let mut viewport = Viewport::new(0, 0, 40, 20);
-    let mut status = PaneRecordStore::new();
+    let mut status = ProgramStatus::new();
 
     let mut parser = SmuxParser::new();
     let mut dispatcher = VteDispatcher {
@@ -900,7 +900,7 @@ fn test_vte_mode_2048_2031_996n_osc22_and_modify_other_keys() {
     let mut grid = PaneGrid::new(GridSize::new(80, 24), pipe_w.as_raw_fd());
     let mut scrollback = Buffer::new(100, 80).unwrap();
     let mut viewport = Viewport::new(0, 0, 80, 24);
-    let mut status = PaneRecordStore::new();
+    let mut status = ProgramStatus::new();
 
     let mut parser = SmuxParser::new();
     let mut dispatcher = VteDispatcher {
@@ -948,7 +948,7 @@ fn test_vte_sixel_dcs_and_mode_2027_grapheme_clustering() {
     let mut grid = PaneGrid::new(GridSize::new(40, 10), -1);
     let mut scrollback = Buffer::new(100, 40).unwrap();
     let mut viewport = Viewport::new(0, 0, 40, 10);
-    let mut status = PaneRecordStore::new();
+    let mut status = ProgramStatus::new();
 
     let mut parser = SmuxParser::new();
     let mut dispatcher = VteDispatcher {
@@ -987,7 +987,7 @@ fn test_vertical_shrink_preserves_bottom_content_and_pushes_to_scrollback() {
     let mut grid = PaneGrid::new(GridSize::new(40, 10), -1);
     let mut scrollback = Buffer::new(100, 40).unwrap();
     let mut viewport = Viewport::new(0, 0, 40, 10);
-    let mut status = PaneRecordStore::new();
+    let mut status = ProgramStatus::new();
     let mut parser = SmuxParser::new();
 
     {
@@ -1039,7 +1039,7 @@ fn test_alt_screen_shrink_preserves_saved_primary_scrollback_and_clips_wide_edge
     let mut grid = PaneGrid::new(GridSize::new(6, 6), -1);
     let mut scrollback = Buffer::new(100, 6).unwrap();
     let mut viewport = Viewport::new(0, 0, 6, 6);
-    let mut status = PaneRecordStore::new();
+    let mut status = ProgramStatus::new();
     let mut parser = SmuxParser::new();
 
     {
@@ -1087,7 +1087,7 @@ fn feed_streams(cols: usize, rows: usize, streams: &[&str]) -> (PaneGrid, Buffer
         u16::try_from(cols).unwrap(),
         u16::try_from(rows).unwrap(),
     );
-    let mut status = PaneRecordStore::new();
+    let mut status = ProgramStatus::new();
     let mut parser = SmuxParser::new();
     {
         let mut dispatcher = VteDispatcher {
@@ -1114,7 +1114,7 @@ fn test_vs16_promotion_basic() {
     assert_eq!(grid.cell(0, 3).codepoint, 'b' as u32);
     assert_eq!(grid.cursor_pos().col, 4);
     assert!(grid.is_row_wide(0));
-    assert_eq!(viewport.cursor_col, 4);
+    assert_eq!(viewport.cursor().col, 4);
 }
 
 #[test]
@@ -1230,7 +1230,7 @@ fn test_ed0_preserves_wide_row_mask() {
     let mut grid = PaneGrid::new(GridSize::new(6, 5), -1);
     let mut scrollback = Buffer::new(100, 6).unwrap();
     let mut viewport = Viewport::new(0, 0, 6, 5);
-    let mut status = PaneRecordStore::new();
+    let mut status = ProgramStatus::new();
     let mut parser = SmuxParser::new();
     {
         let mut dispatcher = VteDispatcher {
@@ -1436,7 +1436,7 @@ fn feed_streams_in(grid: &mut PaneGrid, s: &str) {
         u16::try_from(grid.width()).unwrap(),
         u16::try_from(grid.height()).unwrap(),
     );
-    let mut status = PaneRecordStore::new();
+    let mut status = ProgramStatus::new();
     let mut parser = SmuxParser::new();
     {
         let mut dispatcher = VteDispatcher {

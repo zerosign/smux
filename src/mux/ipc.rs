@@ -276,8 +276,8 @@ impl Session {
                     p_id,
                     p_id == tab.active_pane_id(),
                     proc_name,
-                    pane.viewport().width,
-                    pane.viewport().height,
+                    pane.bound().width,
+                    pane.bound().height,
                     att
                 ));
             }
@@ -312,10 +312,10 @@ impl Session {
                         id,
                         tab.id,
                         proc_name,
-                        pane.viewport().x,
-                        pane.viewport().y,
-                        pane.viewport().width,
-                        pane.viewport().height,
+                        pane.bound().x,
+                        pane.bound().y,
+                        pane.bound().width,
+                        pane.bound().height,
                         is_active_tab && id == tab.active_pane_id(),
                     ));
                 }
@@ -326,10 +326,10 @@ impl Session {
                 list.push(format!(
                     r#"{{"id":{},"x":{},"y":{},"width":{},"height":{},"active":{},"bytes":{},"cursor_col":{},"cursor_row":{}}}"#,
                     id,
-                    pane.viewport().x,
-                    pane.viewport().y,
-                    pane.viewport().width,
-                    pane.viewport().height,
+                    pane.bound().x,
+                    pane.bound().y,
+                    pane.bound().width,
+                    pane.bound().height,
                     *id == active_tab.active_pane_id(),
                     self.bytes_ingested,
                     pane.grid.cursor_col(),

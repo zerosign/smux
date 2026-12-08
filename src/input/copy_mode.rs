@@ -252,8 +252,8 @@ impl Pane {
     /// triplicated in the old inline handler).
     fn seek_match(&mut self, query: &str, backward: bool) -> bool {
         let head = self.buffer().head();
-        let vh = self.viewport().height as usize;
-        let cur_start = head.saturating_sub(vh + self.viewport().scroll_offset);
+        let vh = self.bound().height as usize;
+        let cur_start = head.saturating_sub(vh + self.viewport().scroll_offset());
         let found = if backward {
             CopyModeState::find_match_backward(self.buffer(), query, cur_start)
         } else {
@@ -338,11 +338,11 @@ impl Pane {
                 return CopyInput::Render;
             }
             b"\x1b[5~" => {
-                self.scroll_up((self.viewport().height as usize / 2).max(1));
+                self.scroll_up((self.bound().height as usize / 2).max(1));
                 return CopyInput::Render;
             }
             b"\x1b[6~" => {
-                self.scroll_down((self.viewport().height as usize / 2).max(1));
+                self.scroll_down((self.bound().height as usize / 2).max(1));
                 return CopyInput::Render;
             }
             _ => {}
@@ -367,11 +367,11 @@ impl Pane {
                     rendered = true;
                 }
                 0x15 | b'u' => {
-                    self.scroll_up((self.viewport().height as usize / 2).max(1));
+                    self.scroll_up((self.bound().height as usize / 2).max(1));
                     rendered = true;
                 }
                 0x04 | b'd' => {
-                    self.scroll_down((self.viewport().height as usize / 2).max(1));
+                    self.scroll_down((self.bound().height as usize / 2).max(1));
                     rendered = true;
                 }
                 b'g' => {

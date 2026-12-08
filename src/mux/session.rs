@@ -553,7 +553,7 @@ impl Session {
     ) -> io::Result<u32> {
         let pane_id = self.workspace.alloc_pane_id();
 
-        let rect = Rect::new(viewport.x, viewport.y, viewport.width, viewport.height);
+        let rect = viewport.bound();
         let mut pane = Pane::new(pane_id, child_pid, pty_master, viewport, 2000)?;
         pane.set_cell_px(self.cell_px);
         self.register_pane(&mut pane)?;

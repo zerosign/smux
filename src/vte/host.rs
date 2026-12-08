@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use crate::layout::bsp::GridPos;
-use crate::mux::osc_7501::{PaneRecordStore, parse_osc_7501};
+use crate::mux::osc_7501::{ProgramStatus, parse_osc_7501};
 
 use super::ReplySink;
 use super::extras::CellExtras;
@@ -279,7 +279,7 @@ pub(super) struct OscHandler<'a, R: ReplySink> {
     pub(super) extras: &'a mut CellExtras,
     pub(super) cursor: &'a mut CursorState,
     pub(super) scrollback_head: usize,
-    pub(super) status_store: &'a mut PaneRecordStore,
+    pub(super) status_store: &'a mut ProgramStatus,
     pub(super) reply: R,
 }
 
