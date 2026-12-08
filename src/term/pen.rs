@@ -123,7 +123,7 @@ pub struct Pen {
     pub fg: u32,
     pub bg: u32,
     pub attr: u16,
-    pub ascii_template: TerminalCell,
+    ascii_template: TerminalCell,
 }
 
 impl Pen {
@@ -184,6 +184,30 @@ impl Pen {
             fg_color: self.fg,
             bg_color: self.bg,
         };
+    }
+
+    /// Recompute the cached cell template and apply active extra flags (links, underline color).
+    #[inline]
+    pub fn sync_template(&mut self, extra_flags: u8) {
+        self.update_template();
+        self.ascii_template.flags = extra_flags;
+    }
+
+    /// Return a copy of the cached single-width cell template for fast row/ASCII stamping.
+    #[inline]
+    #[must_use]
+    pub const fn cell_template(&self) -> TerminalCell {
+        self.ascii_template
+    }
+
+    /// Build a cell from the cached template with the given codepoint and display width.
+    #[inline]
+    #[must_use]
+    pub const fn stamp_cell(&self, codepoint: u32, width: u8) -> TerminalCell {
+        let mut cell = self.ascii_template;
+        cell.codepoint = codepoint;
+        cell.width = width;
+        cell
     }
 
     #[inline]

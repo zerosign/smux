@@ -154,7 +154,7 @@ impl Session {
         }
 
         self.interaction = InteractionMode::Switcher(PaneSwitcher::new(entries, selected_idx));
-        self.compositor.damage.mark_all(self.screen_rows as usize);
+        self.compositor.mark_all_dirty();
         self.tab_bar.mark_dirty();
         self.needs_render = true;
     }

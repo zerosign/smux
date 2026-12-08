@@ -7,8 +7,8 @@ use crate::mux::attention;
 use crate::mux::osc_7501::Attention;
 use crate::mux::session::{InteractionMode, Session};
 use crate::term::cursor::{CursorShape, CursorStyle};
-use crate::ui::compositor::Widget;
-use crate::ui::simd::{RenderExtras, diff_and_render_rows_with_extras};
+use crate::ui::compositor::{FrameTx, Widget};
+use crate::ui::simd::RenderExtras;
 use crate::ui::tabbar::{BarPass, ChromeOverlay};
 use crate::vte::HostEvent;
 
@@ -197,20 +197,11 @@ impl Session {
 
         let (cursor_pos, cursor_style) = self.cursor_state(screen_rect);
 
-        let mut scope = self.display.begin_frame();
-
-        diff_and_render_rows_with_extras(
-            &self.compositor.front,
-            &mut self.compositor.back,
-            &self.compositor.damage,
-            self.screen_cols as usize,
-            &mut scope,
-            extras_ref.as_ref(),
-        );
-
         let mut pending_host_events = Vec::new();
-        let mut emitted_sixel = false;
         {
+            let mut tx = self.compositor.begin_render_tx(&mut self.display);
+            tx.diff(extras_ref.as_ref());
+
             let active_tab = self.workspace.active_tab_mut();
             let active_id = active_tab.active_pane_id();
             let zoomed_id = active_tab.zoomed_pane();
@@ -225,8 +216,7 @@ impl Session {
                         match event {
                             HostEvent::Sixel { pos, data } if live_view => {
                                 let sixel_pos = pane_rect.clamp_local(pos, screen_rect);
-                                scope.write_sixel(sixel_pos, &data);
-                                emitted_sixel = true;
+                                tx.write_sixel(sixel_pos, &data);
                             }
                             HostEvent::Sixel { .. } => {}
                             other => pending_host_events.push(other),
@@ -235,23 +225,21 @@ impl Session {
                 } else if live_view {
                     for (pos, data) in pane.grid.host_mut().drain_sixel_events() {
                         let sixel_pos = pane_rect.clamp_local(pos, screen_rect);
-                        scope.write_sixel(sixel_pos, &data);
-                        emitted_sixel = true;
+                        tx.write_sixel(sixel_pos, &data);
                     }
                 }
             }
+
+            tx.finish_frame(cursor_pos, cursor_style);
+            Self::flush_events_to(
+                &mut self.workspace,
+                &mut self.prev_active_key,
+                &mut tx,
+                pending_host_events,
+            );
+            let _ = tx.commit(cursor_pos, cursor_style)?;
         }
-        if emitted_sixel {
-            self.compositor.mark_sixel_active();
-        }
 
-        scope.finish(cursor_pos, cursor_style);
-
-        self.flush_events(pending_host_events);
-
-        let _ = self.display.flush()?;
-
-        self.compositor.damage.clear();
         self.needs_render = false;
         Ok(())
     }
@@ -295,7 +283,12 @@ impl Session {
         }
     }
 
-    fn flush_events(&mut self, pending_host_events: Vec<HostEvent>) {
+    fn flush_events_to(
+        workspace: &mut crate::mux::workspace::Workspace,
+        prev_active_key: &mut Option<(usize, u32)>,
+        tx: &mut impl FrameTx,
+        pending_host_events: Vec<HostEvent>,
+    ) {
         // ── Attention drain (docs/62 §2.1) ────────────────────────────────────
         // Notifications: re-emitted from ANY pane, enriched with the pane
         // attribution the host cannot know. Presentational events (APC/pointer):
@@ -305,17 +298,17 @@ impl Session {
         // became visible consumes its latch silently (arrival == acknowledgment);
         // hidden panes keep latches as the badge source.
         let active_visible = (
-            self.workspace.active_tab_idx(),
-            self.workspace.active_tab().active_pane_id(),
+            workspace.active_tab_idx(),
+            workspace.active_tab().active_pane_id(),
         );
         // On the very first rendered frame there is no previous focus: the
         // pane has been watched since spawn, so its bells forward normally.
-        let was_same_active = match self.prev_active_key {
+        let was_same_active = match *prev_active_key {
             None => true,
             Some(key) => key == active_visible,
         };
 
-        let active_tab = self.workspace.active_tab();
+        let active_tab = workspace.active_tab();
         let active_label = active_tab
             .pane(active_visible.1)
             .map(|pane| attention::attention_label(active_tab.id, pane));
@@ -329,21 +322,19 @@ impl Session {
                 pane.and_then(|p| p.grid.host().pointer_shape()),
             )
         };
-        self.display.set_progress(desired_osc9);
-        self.display.set_pointer(desired_pointer);
+        tx.set_progress(desired_osc9);
+        tx.set_pointer(desired_pointer);
 
         for event in pending_host_events {
             match event {
                 HostEvent::Notification { title, msg } => {
                     if let Some(label) = active_label.as_deref() {
                         let seq = attention::attention_seq(label, &title, &msg);
-                        self.display.buf.write_str(&seq);
+                        tx.write_raw(&seq);
                     }
                 }
                 HostEvent::ApcForward(apc) => {
-                    self.display.buf.extend_from_slice(b"\x1b_");
-                    self.display.buf.extend_from_slice(&apc);
-                    self.display.buf.extend_from_slice(b"\x1b\\");
+                    tx.write_apc(&apc);
                 }
                 // Pane-local pointer shape was stored by the OSC handler and
                 // the mirror diff above owns emission; Sixel reaches the
@@ -352,12 +343,8 @@ impl Session {
             }
         }
 
-        self.workspace.drain_attention(
-            active_visible,
-            was_same_active,
-            &mut self.display.buf,
-        );
-        self.prev_active_key = Some(active_visible);
+        workspace.drain_attention(active_visible, was_same_active, tx.frame_buf_mut());
+        *prev_active_key = Some(active_visible);
     }
 
 }

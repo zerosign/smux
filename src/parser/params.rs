@@ -10,9 +10,9 @@ pub const MAX_PARAMS: usize = 32;
 #[derive(Clone, Copy, Debug)]
 pub struct CsiParams {
     pub values: [u16; MAX_PARAMS],
-    pub has_val: [bool; MAX_PARAMS],
+    has_val: [bool; MAX_PARAMS],
     /// Bitmask: bit `i` is set if `values[i]` was preceded by a colon (`:`) rather than a semicolon.
-    pub sub_mask: u32,
+    sub_mask: u32,
     pub count: u8,
     /// The CSI introducer prefix, if any: `?` (DEC private), `>` (secondary
     /// DA / Kitty push), `<` (SGR mouse / Kitty pop), `=` (Kitty set), `!`

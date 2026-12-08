@@ -543,7 +543,7 @@ impl std::error::Error for BspError {}
 pub struct BspArena {
     pub root: NodeId,
     pub nodes: Vec<BspNode>,
-    pub free_list: Vec<NodeId>,
+    free_list: Vec<NodeId>,
 }
 
 impl BspArena {

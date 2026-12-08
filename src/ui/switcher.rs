@@ -415,9 +415,8 @@ impl Widget for PaneSwitcher {
         let inner = panel.inset(pad);
 
         for r in panel.y as usize..panel.bottom() as usize {
-            let row = compositor.front_row_mut(r);
+            let row = compositor.front_row_dirty_mut(r);
             RowCursor::new(row, panel.content_span()).fill(panel_bg);
-            compositor.damage.mark_row(r);
         }
 
         // Header line: title, shortcuts, and right-aligned scroll hints.
@@ -455,7 +454,7 @@ impl Widget for PaneSwitcher {
                 break;
             }
             let entry_idx = self.scroll_offset + r;
-            let row_cells = compositor.front_row_mut(row_idx);
+            let row_cells = compositor.front_row_dirty_mut(row_idx);
             Self::draw_entry_row(
                 row_cells,
                 inner.content_span(),
@@ -463,7 +462,6 @@ impl Widget for PaneSwitcher {
                 entry_idx == self.selected_idx,
                 theme,
             );
-            compositor.damage.mark_row(row_idx);
         }
     }
 }

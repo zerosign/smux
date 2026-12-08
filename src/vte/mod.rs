@@ -186,8 +186,7 @@ impl PaneGrid {
 
     #[inline]
     pub fn sync_pen_flags(&mut self) {
-        self.cursor.pen.update_template();
-        self.cursor.pen.ascii_template.flags = self.extras.pen_flags();
+        self.cursor.pen.sync_template(self.extras.pen_flags());
     }
 
     #[inline]
@@ -613,7 +612,7 @@ impl<V: VteViewport> VteDispatcher<'_, V> {
         };
 
         if has_wide {
-            let template = self.grid.cursor.pen.ascii_template;
+            let template = self.grid.cursor.pen.cell_template();
             for (offset, &b) in chunk.iter().enumerate() {
                 let cell_idx = start_idx + offset;
                 self.grid.screen.break_pair_at(cell_idx);
@@ -622,7 +621,7 @@ impl<V: VteViewport> VteDispatcher<'_, V> {
                 self.grid.screen.cells[cell_idx] = cell;
             }
         } else {
-            let mut cell = self.grid.cursor.pen.ascii_template;
+            let mut cell = self.grid.cursor.pen.cell_template();
             let mut offset = 0;
             let dst = &mut self.grid.screen.cells[start_idx..end_idx];
             while offset + 4 <= to_write {
@@ -1208,7 +1207,7 @@ impl<V: VteViewport> VteDispatcher<'_, V> {
         let phys_r = self.grid.screen.row_map[cur_row];
         let check_extras = self.grid.needs_cell_extras(phys_r);
         let mut row_wide = self.grid.screen.is_row_wide(cur_row);
-        let template = self.grid.cursor.pen.ascii_template;
+        let template = self.grid.cursor.pen.cell_template();
         let mut col = start_col;
         let mut last_ch = None;
         let mut last_anchor_col = start_col;
@@ -1409,9 +1408,7 @@ impl<V: VteViewport> TerminalHandler for VteDispatcher<'_, V> {
                 let prev_flags = self.grid.screen.cells[idx].flags;
                 let prev_width = self.grid.screen.cells[idx].width;
                 if prev_flags == 0 && prev_width <= 1 {
-                    let mut cell = self.grid.cursor.pen.ascii_template;
-                    cell.codepoint = cp;
-                    self.grid.screen.cells[idx] = cell;
+                    self.grid.screen.cells[idx] = self.grid.cursor.pen.stamp_cell(cp, 1);
                     self.grid.host.note_sixel_span_write(
                         self.grid.cursor.pos.row,
                         self.grid.cursor.pos.col,
@@ -1461,10 +1458,7 @@ impl<V: VteViewport> TerminalHandler for VteDispatcher<'_, V> {
         let r_start = self.grid.row_start(self.grid.cursor.pos.row);
         let idx = r_start + self.grid.cursor.pos.col;
         if idx < self.grid.screen.cells.len() {
-            let mut cell = TerminalCell::new(c, self.grid.cursor.pen.fg, self.grid.cursor.pen.bg);
-            cell.attr = self.grid.cursor.pen.attr;
-            cell.flags = self.grid.cursor.pen.ascii_template.flags;
-            cell.width = param_count(char_w);
+            let mut cell = self.grid.cursor.pen.stamp_cell(c as u32, param_count(char_w));
 
             if char_w == 2 {
                 if self.grid.screen.place_wide_pair(idx, cell) {

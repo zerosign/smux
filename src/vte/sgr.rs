@@ -141,7 +141,6 @@ impl SgrHandler<'_> {
         if !any {
             *self.pen = Pen::DEFAULT;
         }
-        self.pen.update_template();
-        self.pen.ascii_template.flags = self.extras.pen_flags();
+        self.pen.sync_template(self.extras.pen_flags());
     }
 }

@@ -80,8 +80,8 @@ pub enum ParserState {
 const MAX_STRING_BUF: usize = 16 * 1024 * 1024;
 
 pub struct SmuxParser {
-    pub state: ParserState,
-    pub params: CsiParams,
+    state: ParserState,
+    params: CsiParams,
     intermediates: [u8; 4],
     inter_len: u8,
     dcs_action: u8,

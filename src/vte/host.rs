@@ -266,8 +266,7 @@ pub(super) struct OscHandler<'a, R: ReplySink> {
 
 impl<R: ReplySink> OscHandler<'_, R> {
     fn sync_pen_flags(&mut self) {
-        self.cursor.pen.update_template();
-        self.cursor.pen.ascii_template.flags = self.extras.pen_flags();
+        self.cursor.pen.sync_template(self.extras.pen_flags());
     }
 
     fn dispatch_osc9(&mut self, payload: &[u8]) {

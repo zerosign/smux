@@ -103,7 +103,7 @@ pub struct Session {
     pub needs_render: bool,
     pub compositor: Compositor,
     pub display: Display,
-    pub loop_handle: LoopHandle<'static, Session>,
+    loop_handle: LoopHandle<'static, Session>,
     pub tab_bar: TabBar,
     pub host: HostInfo,
     pub should_exit: bool,
@@ -288,7 +288,7 @@ impl Session {
     }
 
     pub fn redraw(&mut self) {
-        self.compositor.back.fill(TerminalCell::SENTINEL);
+        self.compositor.force_full_redraw();
         self.invalidate_all();
     }
 
@@ -301,7 +301,7 @@ impl Session {
             }
         }
         self.workspace.invalidate_active_panes();
-        self.compositor.damage.mark_all(self.screen_rows as usize);
+        self.compositor.mark_all_dirty();
         self.tab_bar.mark_dirty();
         self.needs_render = true;
     }
@@ -715,7 +715,7 @@ impl Session {
         let new_axis = self.workspace.flip_split()?;
         self.note_tree_resized_tab(self.workspace.active_tab_idx());
         self.invalidate_all();
-        self.compositor.damage.mark_all(self.screen_rows as usize);
+        self.compositor.mark_all_dirty();
         self.tab_bar.mark_dirty();
         self.needs_render = true;
         log::info!("Toggled active split axis to {new_axis:?}");
@@ -730,7 +730,7 @@ impl Session {
         let target_pane_id = self.workspace.swap_pane()?;
         self.note_tree_resized_tab(self.workspace.active_tab_idx());
         self.invalidate_all();
-        self.compositor.damage.mark_all(self.screen_rows as usize);
+        self.compositor.mark_all_dirty();
         self.tab_bar.mark_dirty();
         self.needs_render = true;
         log::info!("Swapped sibling panes for active pane #{target_pane_id}");

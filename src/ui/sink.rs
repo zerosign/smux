@@ -192,6 +192,29 @@ impl<'a> FrameScope<'a> {
         }
     }
 
+    /// Resumes a `FrameScope` over an already-started frame buffer without clearing it.
+    pub fn resume(
+        buf: &'a mut FrameBuffer,
+        cursor: &'a mut PhysicalCursor,
+        pen: &'a mut Pen,
+        sync_started: bool,
+    ) -> Self {
+        Self {
+            buf,
+            cursor,
+            pen,
+            sync_started,
+            finished: false,
+        }
+    }
+
+    /// Releases the borrow without running `Drop` and returns whether sync mode started.
+    #[must_use]
+    pub fn into_sync_started(mut self) -> bool {
+        self.finished = true;
+        self.sync_started
+    }
+
     #[inline]
     pub fn ensure_sync_started(&mut self) {
         if !self.sync_started {
@@ -349,9 +372,47 @@ impl HostStdout {
     }
 }
 
+/// Output sink for rendered terminal frames and immediate host escape sequences.
+pub trait FrameSink {
+    /// Flushes a complete frame buffer to the host terminal, returning bytes written.
+    ///
+    /// # Errors
+    /// Returns an `io::Error` if the underlying write fails.
+    fn flush_frame(&mut self, buf: &FrameBuffer) -> io::Result<usize>;
+
+    /// Writes raw escape sequence bytes immediately to the host terminal.
+    ///
+    /// # Errors
+    /// Returns an `io::Error` if the underlying write fails.
+    fn write_all_bytes(&mut self, data: &[u8]) -> io::Result<()>;
+}
+
+impl FrameSink for HostStdout {
+    fn flush_frame(&mut self, buf: &FrameBuffer) -> io::Result<usize> {
+        self.flush(buf)
+    }
+
+    fn write_all_bytes(&mut self, data: &[u8]) -> io::Result<()> {
+        self.write_all(data)
+    }
+}
+
+impl FrameSink for Vec<u8> {
+    fn flush_frame(&mut self, buf: &FrameBuffer) -> io::Result<usize> {
+        let bytes = buf.as_bytes();
+        self.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn write_all_bytes(&mut self, data: &[u8]) -> io::Result<()> {
+        self.extend_from_slice(data);
+        Ok(())
+    }
+}
+
 /// Outer terminal output sink and last-emitted wire state.
-pub struct Display {
-    pub stdout: HostStdout,
+pub struct Display<S: FrameSink = HostStdout> {
+    pub stdout: S,
     pub buf: FrameBuffer,
     pub cursor: PhysicalCursor,
     pub pen: Pen,
@@ -359,11 +420,19 @@ pub struct Display {
     pointer: Option<Box<str>>,
 }
 
-impl Display {
+impl Display<HostStdout> {
     #[must_use]
     pub fn new(stdout_fd: OwnedFd) -> Self {
+        Self::with_sink(HostStdout::new(stdout_fd))
+    }
+}
+
+impl<S: FrameSink> Display<S> {
+    /// Constructs a `Display` backed by a custom [`FrameSink`].
+    #[must_use]
+    pub fn with_sink(stdout: S) -> Self {
         Self {
-            stdout: HostStdout::new(stdout_fd),
+            stdout,
             buf: FrameBuffer::with_capacity(65536),
             cursor: PhysicalCursor::UNKNOWN,
             pen: Pen::DEFAULT,
@@ -378,13 +447,13 @@ impl Display {
 
     /// Clears the outer terminal screen and resets the tracked physical cursor.
     pub fn clear_screen(&mut self) {
-        let _ = self.stdout.write_all(b"\x1b[2J\x1b[H");
+        let _ = self.stdout.write_all_bytes(b"\x1b[2J\x1b[H");
         self.cursor = PhysicalCursor::UNKNOWN;
     }
 
     /// Emits a raw escape sequence immediately to the outer terminal.
     pub fn emit(&mut self, bytes: &[u8]) {
-        let _ = self.stdout.flush(&FrameBuffer::from_bytes(bytes));
+        let _ = self.stdout.flush_frame(&FrameBuffer::from_bytes(bytes));
     }
 
     /// Sets the outer terminal window title via OSC 2.
@@ -398,6 +467,20 @@ impl Display {
             format!("\x1b]2;smux: {title} ({tty})\x07")
         };
         self.emit(seq.as_bytes());
+    }
+
+    /// Appends raw pre-formatted escape sequences into the current frame buffer.
+    #[inline]
+    pub fn write_raw(&mut self, s: &str) {
+        self.buf.write_str(s);
+    }
+
+    /// Appends a Kitty/APC passthrough sequence (`ESC _ <payload> ESC \`) into the current frame buffer.
+    #[inline]
+    pub fn write_apc(&mut self, payload: &[u8]) {
+        self.buf.extend_from_slice(b"\x1b_");
+        self.buf.extend_from_slice(payload);
+        self.buf.extend_from_slice(b"\x1b\\");
     }
 
     /// Diffs and emits OSC 9 progress into the current frame buffer.
@@ -428,12 +511,12 @@ impl Display {
         self.pointer = pointer.map(Box::<str>::from);
     }
 
-    /// Flushes `self.buf` to the outer terminal fd.
+    /// Flushes `self.buf` to the underlying [`FrameSink`].
     ///
     /// # Errors
     /// Returns an `io::Error` if the underlying write fails.
     pub fn flush(&mut self) -> io::Result<usize> {
-        self.stdout.flush(&self.buf)
+        self.stdout.flush_frame(&self.buf)
     }
 }
 
@@ -463,5 +546,24 @@ mod tests {
         let mut frame = FrameBuffer::new();
         frame.write_rgb_fg(9999, 0, 255);
         assert_eq!(String::from_utf8_lossy(&frame.buf), "\x1b[38;2;9999;0;255m");
+    }
+
+    #[test]
+    fn display_with_memory_sink_captures_frames_and_osc() {
+        let mut display = Display::with_sink(Vec::new());
+        {
+            let scope = display.begin_frame();
+            scope.buf.write_str("hi");
+        }
+        display.set_progress(Some((1, 50)));
+        display.set_pointer(Some("pointer"));
+        display.write_apc(b"Gq=1");
+        let n = display.flush().unwrap();
+        assert!(n > 0);
+        let wire = String::from_utf8_lossy(&display.stdout);
+        assert!(wire.contains("hi"));
+        assert!(wire.contains("\x1b]9;4;1;50\x07"));
+        assert!(wire.contains("\x1b]22;pointer\x1b\\"));
+        assert!(wire.contains("\x1b_Gq=1\x1b\\"));
     }
 }

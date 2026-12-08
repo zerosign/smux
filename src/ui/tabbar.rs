@@ -95,9 +95,9 @@ pub struct TabItem {
 #[derive(Debug, Clone)]
 pub struct TabBar {
     pub position: TabBarPosition,
-    pub items: Vec<TabItem>,
-    pub active_idx: usize,
-    pub bounds: Rect,
+    items: Vec<TabItem>,
+    active_idx: usize,
+    bounds: Rect,
     dirty: bool,
     had_overlay: bool,
     prev_attention: Vec<Option<Attention>>,
@@ -161,7 +161,7 @@ impl TabBar {
         // differently-colored band wherever a theme tints the bar.
         if let Some(overlay) = frame.overlay {
             let tab_row = self.bounds().y as usize;
-            let front_bar = compositor.front_row_mut(tab_row);
+            let front_bar = compositor.front_row_dirty_mut(tab_row);
             let mut cursor = RowCursor::new(front_bar, ColSpan::across(frame.screen_cols as usize));
             overlay.write(&mut cursor, theme);
         }
@@ -296,7 +296,7 @@ impl Widget for TabBar {
             return;
         }
 
-        let front_bar = compositor.front_row_mut(tab_row);
+        let front_bar = compositor.front_row_dirty_mut(tab_row);
         for cell in front_bar.iter_mut() {
             *cell = TerminalCell::new(' ', crate::term::pen::color::DEFAULT_FG_UI, theme.tab_bar_bg);
         }
@@ -324,7 +324,6 @@ impl Widget for TabBar {
             cursor.write_str(&item.title, fg, theme.tab_bar_bg, bold);
             Self::paint_badge(&mut cursor, item, theme);
         }
-        compositor.damage.mark_row(tab_row);
     }
 }
 

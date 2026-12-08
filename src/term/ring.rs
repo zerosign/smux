@@ -64,7 +64,8 @@ impl Buffer {
             .map_err(|e| io::Error::other(e.to_string()))?
         };
 
-        let second_addr = (reserve_ptr as usize + total_bytes) as *mut std::ffi::c_void;
+        // Preserve `reserve_ptr`'s allocation provenance across the 2x virtual reservation.
+        let second_addr = unsafe { reserve_ptr.byte_add(total_bytes) };
         let _m2 = unsafe {
             mmap(
                 second_addr,
