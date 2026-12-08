@@ -375,90 +375,93 @@ impl Paste {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rstest::{fixture, rstest};
 
-    #[test]
-    fn untouched_fast_path() {
-        let mut f = PasteFramer::default();
-        assert!(f.ingest(b"ls -la\n").is_none());
-        let r = f.ingest(b"\x1b[A").unwrap(); // ESC forces classification
-        assert_eq!(r.bytes, b"\x1b[A".to_vec());
-        assert_eq!(r.spans, []);
-        assert!(!f.in_paste());
-        assert_eq!(f.carry(), b"");
+    #[fixture]
+    fn framer() -> PasteFramer {
+        PasteFramer::default()
     }
 
-    #[test]
-    fn linear_bytes_with_inline_span_and_surrounding_keys() {
-        let mut f = PasteFramer::default();
-        // "ab" + paste + "cd" arrives as ONE buffer in stream order now.
-        let r = f.ingest(b"ab\x1b[200~XY\x1b[201~cd").unwrap();
-        assert_eq!(r.bytes, b"abXYcd".to_vec());
-        assert_eq!(r.spans, vec![PasteSpan::new(2, 4)]);
-        assert_eq!(r.paste(r.spans[0]), b"XY");
+    #[rstest]
+    fn untouched_fast_path(mut framer: PasteFramer) {
+        assert!(framer.ingest(b"ls -la\n").is_none());
+        let r = framer.ingest(b"\x1b[A").unwrap(); // ESC forces classification
+        assert_eq!(r.bytes, b"\x1b[A");
+        assert_eq!(r.spans, []);
+        assert!(!framer.in_paste());
+        assert_eq!(framer.carry(), b"");
+    }
+
+    #[rstest]
+    #[case::inline_with_surrounding_keys(
+        b"ab\x1b[200~XY\x1b[201~cd",
+        b"abXYcd",
+        &[(2, 4)],
+        &[b"XY".as_slice()],
+    )]
+    #[case::two_pastes_ordered_spans(
+        b"k1\x1b[200~A\x1b[201~m\x1b[200~BB\x1b[201~k2",
+        b"k1AmBBk2",
+        &[(2, 3), (4, 6)],
+        &[b"A".as_slice(), b"BB".as_slice()],
+    )]
+    #[case::stray_end_markers_after_confirmation(
+        b"\x1b[200~a\x1b[201~\x1b[201~b\x1b[201~",
+        b"a\x1b[201~b\x1b[201~",
+        &[(0, 1)],
+        &[b"a".as_slice()],
+    )]
+    fn single_chunk_framing_cases(
+        mut framer: PasteFramer,
+        #[case] input: &[u8],
+        #[case] expected_bytes: &[u8],
+        #[case] expected_spans: &[(u32, u32)],
+        #[case] expected_units: &[&[u8]],
+    ) {
+        let r = framer.ingest(input).unwrap();
+        let spans: Vec<PasteSpan> = expected_spans
+            .iter()
+            .map(|&(s, e)| PasteSpan::new(s, e))
+            .collect();
+        assert_eq!(r.bytes, expected_bytes);
+        assert_eq!(r.spans, spans);
         assert_eq!(
-            r.units().collect::<Vec<_>>(),
-            vec![(PasteSpan::new(2, 4), b"XY".as_slice())]
+            r.units().map(|(_, u)| u).collect::<Vec<_>>(),
+            expected_units
         );
-        assert!(!f.in_paste());
+        assert!(!framer.in_paste());
     }
 
-    #[test]
-    fn split_start_marker_carries_2_to_5_bytes_only() {
-        let mut f = PasteFramer::default();
-        let r = f.ingest(b"x\x1b[20").unwrap();
-        assert_eq!(r.bytes, b"x".to_vec());
+    #[rstest]
+    fn split_start_marker_carries_2_to_5_bytes_only(mut framer: PasteFramer) {
+        let r = framer.ingest(b"x\x1b[20").unwrap();
+        assert_eq!(r.bytes, b"x");
         assert_eq!(r.spans, []);
-        assert_eq!(f.carry(), b"\x1b[20");
-        let r2 = f.ingest(b"0~body\x1b[201~").unwrap();
-        assert_eq!(r2.bytes, b"body".to_vec());
-        assert_eq!(r2.spans, vec![PasteSpan::new(0, 4)]);
-        assert_eq!(f.carry(), b"");
+        assert_eq!(framer.carry(), b"\x1b[20");
+        let r2 = framer.ingest(b"0~body\x1b[201~").unwrap();
+        assert_eq!(r2.bytes, b"body");
+        assert_eq!(r2.spans, [PasteSpan::new(0, 4)]);
+        assert_eq!(framer.carry(), b"");
         // Bare trailing ESC is NOT carried (latency rule).
-        let r3 = f.ingest(b"z\x1b").unwrap();
-        assert_eq!(r3.bytes, b"z\x1b".to_vec());
-        assert_eq!(f.carry(), b"");
+        let r3 = framer.ingest(b"z\x1b").unwrap();
+        assert_eq!(r3.bytes, b"z\x1b");
+        assert_eq!(framer.carry(), b"");
     }
 
-    #[test]
-    fn paste_spanning_reads_is_only_annotated_when_confirmed() {
-        let mut f = PasteFramer::default();
-        let p1 = f.ingest(b"\x1b[200~hello wor").unwrap();
+    #[rstest]
+    fn paste_spanning_reads_is_only_annotated_when_confirmed(mut framer: PasteFramer) {
+        let p1 = framer.ingest(b"\x1b[200~hello wor").unwrap();
         // Unconfirmed content stays in the framer, NOT in the buffer.
         assert_eq!(p1.bytes, b"");
         assert_eq!(p1.spans, []);
-        assert!(f.in_paste());
-        let p2 = f.ingest(b"ld\x1b[20").unwrap();
+        assert!(framer.in_paste());
+        let p2 = framer.ingest(b"ld\x1b[20").unwrap();
         assert_eq!(p2.spans, []);
-        let done = f.ingest(b"1~tail").unwrap();
+        let done = framer.ingest(b"1~tail").unwrap();
         // Confirmed on the third read: payload + trailing keys, ordered.
-        assert_eq!(done.bytes, b"hello worldtail".to_vec());
-        assert_eq!(done.spans, vec![PasteSpan::new(0, 11)]);
+        assert_eq!(done.bytes, b"hello worldtail");
+        assert_eq!(done.spans, [PasteSpan::new(0, 11)]);
         assert_eq!(done.paste(done.spans[0]), b"hello world");
-        assert!(!f.in_paste());
-    }
-
-    #[test]
-    fn two_pastes_in_one_chunk_ordered_spans() {
-        let mut f = PasteFramer::default();
-        let r = f
-            .ingest(b"k1\x1b[200~A\x1b[201~m\x1b[200~BB\x1b[201~k2")
-            .unwrap();
-        assert_eq!(r.bytes, b"k1AmBBk2".to_vec());
-        assert_eq!(r.spans, vec![PasteSpan::new(2, 3), PasteSpan::new(4, 6)]);
-        let units: Vec<_> = r.units().map(|(_, u)| u.to_vec()).collect();
-        assert_eq!(units, vec![b"A".to_vec(), b"BB".to_vec()]);
-    }
-
-    #[test]
-    fn stray_end_markers_after_confirmation_flow_to_keypath() {
-        let mut f = PasteFramer::default();
-        let r = f.ingest(b"\x1b[200~a\x1b[201~\x1b[201~b\x1b[201~").unwrap();
-        // First END confirms "a". A second START never appears, so the
-        // remaining raw END sequences are ordinary keypath bytes (identical
-        // to the old inline behavior) — the span buffer only ever holds
-        // CONFIRMED paste content.
-        assert_eq!(r.bytes, b"a\x1b[201~b\x1b[201~".to_vec());
-        assert_eq!(r.spans, vec![PasteSpan::new(0, 1)]);
-        assert_eq!(r.paste(r.spans[0]), b"a");
+        assert!(!framer.in_paste());
     }
 }
