@@ -152,20 +152,10 @@ impl CopyModeState {
         query: &str,
         start_line: usize,
     ) -> Option<usize> {
-        if query.is_empty() || start_line == 0 {
+        if start_line == 0 {
             return None;
         }
-        let head = buffer.head();
-        let query_lower = query.to_lowercase();
-        let max_search = start_line.min(head);
-        for line_idx in (0..max_search).rev() {
-            let cells = buffer.line(line_idx);
-            let text = extract_text_from_cells(cells).to_lowercase();
-            if text.contains(&query_lower) {
-                return Some(line_idx);
-            }
-        }
-        None
+        Self::find_match_in(buffer, query, (0..start_line.min(buffer.head())).rev())
     }
 
     #[must_use]
@@ -174,19 +164,23 @@ impl CopyModeState {
         query: &str,
         start_line: usize,
     ) -> Option<usize> {
+        Self::find_match_in(buffer, query, (start_line + 1)..buffer.head())
+    }
+
+    fn find_match_in(
+        buffer: &crate::term::ring::Buffer,
+        query: &str,
+        mut lines: impl Iterator<Item = usize>,
+    ) -> Option<usize> {
         if query.is_empty() {
             return None;
         }
-        let head = buffer.head();
         let query_lower = query.to_lowercase();
-        for line_idx in (start_line + 1)..head {
-            let cells = buffer.line(line_idx);
-            let text = extract_text_from_cells(cells).to_lowercase();
-            if text.contains(&query_lower) {
-                return Some(line_idx);
-            }
-        }
-        None
+        lines.find(|&line_idx| {
+            extract_text_from_cells(buffer.line(line_idx))
+                .to_lowercase()
+                .contains(&query_lower)
+        })
     }
 }
 

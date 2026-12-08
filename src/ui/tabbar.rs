@@ -79,16 +79,13 @@ impl TabBarPosition {
         {
             return pos;
         }
-        if let Some(content) = Theme::read_config_file() {
-            for line in content.lines() {
-                let trimmed = line.trim();
-                if trimmed.starts_with("tab_bar_position")
-                    && let Some((_, val)) = trimmed.split_once('=')
-                    && let Some(pos) = Self::parse(val)
-                {
-                    return pos;
-                }
-            }
+        if let Some(content) = Theme::read_config_file()
+            && let Some(pos) = content
+                .lines()
+                .filter_map(Theme::parse_kv)
+                .find_map(|(k, v)| (k == "tab_bar_position").then(|| Self::parse(v)).flatten())
+        {
+            return pos;
         }
         Self::Bottom
     }

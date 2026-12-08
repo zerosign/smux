@@ -53,116 +53,78 @@ impl Default for Theme {
 impl Theme {
     /// Loads theme from $`SMUX_THEME` env var or ~/.config/smux/smux.toml, falling back to tokyo-night.
     pub fn from_env_or_default() -> Self {
+        let content = Self::read_config_file();
         let mut theme = if let Ok(env_theme) = std::env::var("SMUX_THEME") {
             Self::from_name(&env_theme).unwrap_or_else(Self::tokyo_night)
-        } else if let Some(cfg_theme) = Self::read_config_theme() {
-            Self::from_name(&cfg_theme).unwrap_or_else(Self::tokyo_night)
+        } else if let Some(cfg_theme) = content.as_deref().and_then(Self::parse_theme_name) {
+            Self::from_name(cfg_theme).unwrap_or_else(Self::tokyo_night)
         } else if Self::detect_foot_light_mode() {
             Self::light()
         } else {
             Self::tokyo_night()
         };
-        if let Some(content) = Self::read_config_file() {
-            theme.apply_overrides_from_toml(&content);
-        }
-
-        // Check if user requested OLED black menu (e.g. oled_menu = true or menu_bg = "oled")
-        if Self::read_config_oled_menu() {
-            theme.overlay_bg = color::rgb(0, 0, 0);
-            theme.overlay_inner_bg = color::rgb(0, 0, 0);
-            theme.overlay_border = color::rgb(0x44, 0x44, 0x55);
+        if let Some(content) = content.as_deref() {
+            theme.apply_overrides_from_toml(content);
+            // Check if user requested OLED black menu (e.g. oled_menu = true or menu_bg = "oled")
+            if Self::has_oled_menu(content) {
+                theme.overlay_bg = color::rgb(0, 0, 0);
+                theme.overlay_inner_bg = color::rgb(0, 0, 0);
+                theme.overlay_border = color::rgb(0x44, 0x44, 0x55);
+            }
         }
 
         theme
     }
 
-    fn read_config_oled_menu() -> bool {
-        let Ok(home) = std::env::var("HOME") else {
-            return false;
-        };
-        let candidates = [
-            PathBuf::from(&home).join(".config/smux/smux.toml"),
-            PathBuf::from(&home).join(".config/smux/config.toml"),
-        ];
-
-        for path in &candidates {
-            if let Ok(content) = std::fs::read_to_string(path) {
-                for line in content.lines() {
-                    let trimmed = line.trim();
-                    if (trimmed.starts_with("oled_menu") || trimmed.starts_with("oled"))
-                        && let Some((_, val)) = trimmed.split_once('=')
-                    {
-                        let v = val.trim().trim_matches('"').trim_matches('\'').trim();
-                        if v == "true" || v == "1" || v == "oled" || v == "black" {
-                            return true;
-                        }
-                    }
-                    if (trimmed.starts_with("menu_bg") || trimmed.starts_with("menu_color"))
-                        && let Some((_, val)) = trimmed.split_once('=')
-                    {
-                        let v = val.trim().trim_matches('"').trim_matches('\'').trim();
-                        if v == "oled" || v == "black" || v == "#000000" {
-                            return true;
-                        }
-                    }
-                }
-            }
+    pub(crate) fn parse_kv(line: &str) -> Option<(&str, &str)> {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('[') {
+            return None;
         }
-        false
+        let (k, v) = trimmed.split_once('=')?;
+        let v = v.trim().trim_matches(['"', '\'']).trim();
+        Some((k.trim(), v))
+    }
+
+    fn has_oled_menu(content: &str) -> bool {
+        content.lines().filter_map(Self::parse_kv).any(|(k, v)| match k {
+            "oled_menu" | "oled" => matches!(v, "true" | "1" | "oled" | "black"),
+            "menu_bg" | "menu_color" => matches!(v, "oled" | "black" | "#000000"),
+            _ => false,
+        })
     }
 
     fn detect_foot_light_mode() -> bool {
         let Ok(home) = std::env::var("HOME") else {
             return false;
         };
-        let path = PathBuf::from(home).join(".config/foot/foot.ini");
-        if let Ok(content) = std::fs::read_to_string(path) {
-            for line in content.lines() {
-                let trimmed = line.trim();
-                if trimmed.starts_with("initial-color-theme")
-                    && let Some((_, val)) = trimmed.split_once('=')
-                    && val.trim().eq_ignore_ascii_case("light")
-                {
-                    return true;
-                }
-            }
-        }
-        false
+        let Ok(content) = std::fs::read_to_string(PathBuf::from(home).join(".config/foot/foot.ini"))
+        else {
+            return false;
+        };
+        content
+            .lines()
+            .filter_map(Self::parse_kv)
+            .any(|(k, v)| k == "initial-color-theme" && v.eq_ignore_ascii_case("light"))
     }
 
     pub(crate) fn read_config_file() -> Option<String> {
         let home = std::env::var("HOME").ok()?;
-        let candidates = [
-            PathBuf::from(&home).join(".config/smux/smux.toml"),
-            PathBuf::from(&home).join(".config/smux/config.toml"),
-        ];
-        for path in &candidates {
-            if let Ok(content) = std::fs::read_to_string(path) {
-                return Some(content);
-            }
-        }
-        None
+        [".config/smux/smux.toml", ".config/smux/config.toml"]
+            .into_iter()
+            .find_map(|rel| std::fs::read_to_string(PathBuf::from(&home).join(rel)).ok())
     }
 
-    fn read_config_theme() -> Option<String> {
-        let content = Self::read_config_file()?;
-        for line in content.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with("theme")
-                && let Some((_, val)) = trimmed.split_once('=')
-            {
-                let name = val.trim().trim_matches('"').trim_matches('\'').trim();
-                if !name.is_empty() {
-                    return Some(name.to_string());
-                }
-            }
-        }
-        None
+    fn parse_theme_name(content: &str) -> Option<&str> {
+        content
+            .lines()
+            .filter_map(Self::parse_kv)
+            .find_map(|(k, v)| (k == "theme" && !v.is_empty()).then_some(v))
     }
 
     #[must_use]
     pub fn parse_color(val: &str) -> Option<u32> {
-        let s = val.trim().trim_matches('"').trim_matches('\'').trim();
+        let s = val.trim().trim_matches(['"', '\'']).trim();
         if s.eq_ignore_ascii_case("default") {
             return Some(color::DEFAULT_BG);
         }
@@ -180,16 +142,8 @@ impl Theme {
     }
 
     pub fn apply_overrides_from_toml(&mut self, content: &str) {
-        for line in content.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('[') {
-                continue;
-            }
-            let Some((k, v)) = trimmed.split_once('=') else {
-                continue;
-            };
-            let key = k.trim();
-            let Some(c) = Self::parse_color(v) else {
+        for (key, val) in content.lines().filter_map(Self::parse_kv) {
+            let Some(c) = Self::parse_color(val) else {
                 continue;
             };
             match key {
