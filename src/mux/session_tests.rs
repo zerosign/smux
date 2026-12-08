@@ -1115,8 +1115,10 @@ mod tests {
         assert_eq!(received, b"\x1b[200~hello\r\nworld\x1b[201~");
     }
 
-    #[test]
-    fn test_paste_plain_delivery_when_child_opted_out() {
+    #[rstest::rstest]
+    #[case::plain_delivery(b"\x1b[200~abc\x1b[201~", b"abc")]
+    #[case::prefix_byte_as_data(b"\x1b[200~a\x02b\x1b[201~", b"a\x02b")]
+    fn test_paste_plain_delivery(#[case] input: &[u8], #[case] expected: &[u8]) {
         let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
         let (stdout_r, stdout_w) = pipe().unwrap();
         let _keep_stdout = stdout_r;
@@ -1126,15 +1128,12 @@ mod tests {
             .add_pane(0, pty_w, Viewport::new(0, 0, 120, 40))
             .unwrap();
 
-        let key_path = session.ingest_stdin(b"\x1b[200~abc\x1b[201~");
+        let key_path = session.ingest_stdin(input);
         assert_eq!(key_path, Some(Vec::<u8>::new()));
 
         let mut received = Vec::new();
         drain(&pty_r, &mut received, usize::MAX);
-        assert_eq!(
-            received, b"abc",
-            "markers must be stripped for non-bracketed children"
-        );
+        assert_eq!(received, expected);
     }
 
     #[test]
@@ -1274,25 +1273,7 @@ mod tests {
         assert!(!session.paste.in_paste());
     }
 
-    #[test]
-    fn test_paste_prefix_byte_is_data_not_command() {
-        let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
-        let (stdout_r, stdout_w) = pipe().unwrap();
-        let _keep_stdout = stdout_r;
-        let mut session = Session::new(event_loop.handle(), stdout_w, 120, 40, String::new());
-        let (pty_r, pty_w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
-        session
-            .add_pane(0, pty_w, Viewport::new(0, 0, 120, 40))
-            .unwrap();
 
-        // 0x02 (the smux prefix byte) inside a paste is content, never a command.
-        let key_path = session.ingest_stdin(b"\x1b[200~a\x02b\x1b[201~");
-        assert_eq!(key_path, Some(Vec::<u8>::new()));
-
-        let mut received = Vec::new();
-        drain(&pty_r, &mut received, usize::MAX);
-        assert_eq!(received, b"a\x02b");
-    }
 
     #[test]
     fn test_large_paste_pending_queue_no_truncation() {

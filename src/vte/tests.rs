@@ -1142,40 +1142,20 @@ fn test_vs16_row_edge_no_promotion() {
     assert_eq!(grid.cursor_pos().col, 3);
 }
 
-#[test]
-fn test_vs16_after_wide_noop() {
-    // VS16 after an already-wide (Emoji_Presentation) base: no double promotion.
-    let (grid, _, _) = feed_streams(20, 5, &["\u{2705}\u{FE0F}"]);
+#[rstest::rstest]
+#[case::after_wide_noop("\u{2705}\u{FE0F}", 0, 2)]
+#[case::keycap_promotion("#\u{FE0F}\u{20E3}x", 'x' as u32, 3)]
+#[case::rep_after_promotion_noop("\u{26A0}\u{FE0F}\x1b[2b", 0, 2)]
+fn test_vs16_pair_cases(
+    #[case] stream: &str,
+    #[case] expected_col2: u32,
+    #[case] expected_cursor_col: usize,
+) {
+    let (grid, _, _) = feed_streams(20, 5, &[stream]);
     assert_eq!(grid.cell(0, 0).width, 2);
     assert_eq!(grid.cell(0, 1).flags, crate::term::cell::FLAG_WIDE_SPACER);
-    assert_eq!(grid.cell(0, 2).codepoint, 0);
-    assert_eq!(
-        grid.cursor_pos().col,
-        2,
-        "VS16 on spacer must not advance cursor again"
-    );
-}
-
-#[test]
-fn test_vs16_keycap_promotion() {
-    // "#️⃣": FE0F promotes '#', U+20E3 (zero-width) is then ignored.
-    let (grid, _, _) = feed_streams(20, 5, &["#\u{FE0F}\u{20E3}x"]);
-    assert_eq!(grid.cell(0, 0).width, 2);
-    assert_eq!(grid.cell(0, 1).flags, crate::term::cell::FLAG_WIDE_SPACER);
-    assert_eq!(grid.cell(0, 2).codepoint, 'x' as u32);
-    assert_eq!(grid.cursor_pos().col, 3);
-}
-
-#[test]
-fn test_vs16_rep_after_promotion_noop() {
-    let (grid, _, _) = feed_streams(20, 5, &["\u{26A0}\u{FE0F}\x1b[2b"]);
-    assert_eq!(grid.cell(0, 0).width, 2);
-    assert_eq!(
-        grid.cell(0, 2).codepoint,
-        0,
-        "REP of VS16 must not double-promote"
-    );
-    assert_eq!(grid.cursor_pos().col, 2);
+    assert_eq!(grid.cell(0, 2).codepoint, expected_col2);
+    assert_eq!(grid.cursor_pos().col, expected_cursor_col);
 }
 
 #[test]
