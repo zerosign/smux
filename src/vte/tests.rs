@@ -1209,10 +1209,12 @@ fn test_vs16_mode2027_stale_anchor_guard() {
     assert_eq!(grid.cursor_pos().col, 9);
 }
 
-#[test]
-fn test_el0_wide_pair_repair() {
-    // EL 0 starting on a spacer erases the WHOLE pair, never half of it.
-    let (grid, _, _) = feed_streams(10, 5, &["ab\u{6F22}\x1b[1;4H\x1b[K"]);
+#[rstest::rstest]
+#[case::el0("ab\u{6F22}\x1b[1;4H\x1b[K", false)]
+#[case::ech("ab\u{6F22}x\x1b[1;4H\x1b[2X", true)]
+fn test_erase_on_wide_spacer_repairs_pair(#[case] stream: &str, #[case] check_col4: bool) {
+    // EL 0 / ECH starting on a spacer erases the WHOLE pair, never half of it.
+    let (grid, _, _) = feed_streams(10, 5, &[stream]);
     assert_eq!(grid.cell(0, 1).codepoint, 'b' as u32);
     assert_eq!(
         grid.cell(0, 2).codepoint,
@@ -1221,6 +1223,9 @@ fn test_el0_wide_pair_repair() {
     );
     assert_eq!(grid.cell(0, 2).width, 0);
     assert_eq!(grid.cell(0, 3).codepoint, 0);
+    if check_col4 {
+        assert_eq!(grid.cell(0, 4).codepoint, 0, "x inside the ECH span erased");
+    }
 }
 
 #[test]
@@ -1264,18 +1269,7 @@ fn test_ed0_preserves_wide_row_mask() {
     }
 }
 
-#[test]
-fn test_ech_pair_repair() {
-    // ECH starting on a spacer erases the owning pair too.
-    let (grid, _, _) = feed_streams(10, 5, &["ab\u{6F22}x\x1b[1;4H\x1b[2X"]);
-    assert_eq!(grid.cell(0, 1).codepoint, 'b' as u32);
-    assert_eq!(
-        grid.cell(0, 2).codepoint,
-        0,
-        "primary erased via pair closure"
-    );
-    assert_eq!(grid.cell(0, 4).codepoint, 0, "x inside the ECH span erased");
-}
+
 
 #[test]
 fn test_dch_pair_atomic() {

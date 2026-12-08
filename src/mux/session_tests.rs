@@ -1930,6 +1930,44 @@ mod tests {
 mod attention_tests {
     use super::*;
     use calloop::EventLoop;
+    use rstest::{fixture, rstest};
+
+    struct TestSession {
+        _event_loop: EventLoop<'static, Session>,
+        session: Session,
+        stdout_r: OwnedFd,
+        _keep_fds: Vec<OwnedFd>,
+    }
+
+    impl TestSession {
+        fn add_nb_pane(&mut self, pid: u32) -> u32 {
+            let (r, w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+            self._keep_fds.push(w);
+            self.session
+                .add_pane(pid, r, Viewport::new(0, 1, 80, 23))
+                .unwrap()
+        }
+
+        fn split_nb_pane(&mut self, pid: u32, axis: SplitAxis) -> u32 {
+            let (r, w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+            self._keep_fds.push(w);
+            self.session.split_pane(pid, axis, r).unwrap()
+        }
+    }
+
+    #[fixture]
+    fn session_80x24() -> TestSession {
+        let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
+        let (stdout_r, stdout_w) =
+            rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+        let session = Session::new(event_loop.handle(), stdout_w, 80, 24, String::new());
+        TestSession {
+            _event_loop: event_loop,
+            session,
+            stdout_r,
+            _keep_fds: Vec::new(),
+        }
+    }
 
     fn feed(pane_id: u32, session: &mut Session, bytes: &[u8]) {
         let tab = session.workspace.tab_mut(0).unwrap();
@@ -2152,88 +2190,40 @@ mod attention_tests {
         );
     }
 
-    #[test]
-    fn osc9_progress_mirror_is_change_only_and_clears_on_focus() {
-        // Host-mirror (docs/63 pattern applied to metadata): emit on change,
-        // stay silent while unchanged, clear exactly once on focus switch.
-        let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
-        let (stdout_r, stdout_w) =
-            rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
-        let mut session = Session::new(event_loop.handle(), stdout_w, 80, 24, String::new());
-        let (r1, _w1) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
-        let p1 = session
-            .add_pane(401, r1, Viewport::new(0, 1, 80, 23))
-            .unwrap();
+    #[rstest]
+    #[case::osc9_progress(b"\x1b]9;4;2;50\x07", "\x1b]9;4;2;50\x07", "]9;4", "\x1b]9;4;0\x07")]
+    #[case::pointer_shape(b"\x1b]22;crosshair\x1b\\", "\x1b]22;crosshair\x1b\\", "]22;", "\x1b]22;default\x1b\\")]
+    fn host_mirror_is_change_only_and_clears_on_focus(
+        mut session_80x24: TestSession,
+        #[case] seq: &[u8],
+        #[case] expected_emit: &str,
+        #[case] prefix: &str,
+        #[case] expected_clear: &str,
+    ) {
+        let p1 = session_80x24.add_nb_pane(401);
+        let session = &mut session_80x24.session;
+        let stdout_r = &session_80x24.stdout_r;
 
-        feed(p1, &mut session, b"\x1b]9;4;2;50\x07");
-        let out1 = render_and_drain(&mut session, &stdout_r);
-        let f1 = String::from_utf8_lossy(&out1);
+        feed(p1, session, seq);
+        let f1 = String::from_utf8_lossy(&render_and_drain(session, stdout_r)).into_owned();
+        assert!(f1.contains(expected_emit), "must emit once, got {f1:?}");
+
+        let f2 = String::from_utf8_lossy(&render_and_drain(session, stdout_r)).into_owned();
+        assert!(!f2.contains(prefix), "unchanged must not re-emit, got {f2:?}");
+
+        let _p2 = session_80x24.add_nb_pane(402); // activates the new pane
+        let session = &mut session_80x24.session;
+        let stdout_r = &session_80x24.stdout_r;
+        let f3 = String::from_utf8_lossy(&render_and_drain(session, stdout_r)).into_owned();
         assert!(
-            f1.contains("\x1b]9;4;2;50\x07"),
-            "progress must be emitted once, got {f1:?}"
+            f3.contains(expected_clear),
+            "focus switch to fresh pane must reset mirror, got {f3:?}"
         );
 
-        let out2 = render_and_drain(&mut session, &stdout_r);
-        let f2 = String::from_utf8_lossy(&out2);
+        let f4 = String::from_utf8_lossy(&render_and_drain(session, stdout_r)).into_owned();
         assert!(
-            !f2.contains("]9;4"),
-            "unchanged progress must not re-emit, got {f2:?}"
-        );
-
-        let (r2, _w2) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
-        let _p2 = session
-            .add_pane(402, r2, Viewport::new(0, 1, 80, 23))
-            .unwrap(); // activates the new pane (no progress)
-        let out3 = render_and_drain(&mut session, &stdout_r);
-        let f3 = String::from_utf8_lossy(&out3);
-        assert!(
-            f3.contains("\x1b]9;4;0\x07"),
-            "focus switch to a progress-less pane must clear host progress, got {f3:?}"
-        );
-
-        let out4 = render_and_drain(&mut session, &stdout_r);
-        let f4 = String::from_utf8_lossy(&out4);
-        assert!(
-            !f4.contains("]9;4"),
+            !f4.contains(prefix),
             "clear is edge-triggered, not level-triggered, got {f4:?}"
-        );
-    }
-
-    #[test]
-    fn pointer_shape_mirror_tracks_focus() {
-        let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
-        let (stdout_r, stdout_w) =
-            rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
-        let mut session = Session::new(event_loop.handle(), stdout_w, 80, 24, String::new());
-        let (r1, _w1) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
-        let p1 = session
-            .add_pane(401, r1, Viewport::new(0, 1, 80, 23))
-            .unwrap();
-
-        feed(p1, &mut session, b"\x1b]22;crosshair\x1b\\");
-        let out1 = render_and_drain(&mut session, &stdout_r);
-        let f1 = String::from_utf8_lossy(&out1);
-        assert!(
-            f1.contains("\x1b]22;crosshair\x1b\\"),
-            "shape must be emitted once, got {f1:?}"
-        );
-
-        let out2 = render_and_drain(&mut session, &stdout_r);
-        let f2 = String::from_utf8_lossy(&out2);
-        assert!(
-            !f2.contains("]22;"),
-            "unchanged shape must not re-emit, got {f2:?}"
-        );
-
-        let (r2, _w2) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
-        let _p2 = session
-            .add_pane(402, r2, Viewport::new(0, 1, 80, 23))
-            .unwrap();
-        let out3 = render_and_drain(&mut session, &stdout_r);
-        let f3 = String::from_utf8_lossy(&out3);
-        assert!(
-            f3.contains("\x1b]22;default\x1b\\"),
-            "focus switch to a shape-less pane must restore the default pointer, got {f3:?}"
         );
     }
 
@@ -2364,60 +2354,29 @@ mod attention_tests {
         );
     }
 
-    #[test]
-    fn closing_a_pane_drops_the_survivors_stale_sixel_overlay() {
-        let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
-        let (stdout_r, stdout_w) =
-            rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
-        let mut session = Session::new(event_loop.handle(), stdout_w, 80, 24, String::new());
-        let (r1, _w1) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
-        let p1 = session
-            .add_pane(412, r1, Viewport::new(0, 1, 80, 23))
-            .unwrap();
-        let (r2, _w2) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
-        let p2 = session
-            .split_pane(413, SplitAxis::Horizontal, r2)
-            .unwrap();
-        arm_sixel(&mut session, p1, &stdout_r);
+    #[rstest]
+    #[case::close(false)]
+    #[case::stash(true)]
+    fn pane_collapse_drops_survivor_stale_sixel_overlay(
+        mut session_80x24: TestSession,
+        #[case] stash: bool,
+    ) {
+        let p1 = session_80x24.add_nb_pane(412);
+        let p2 = session_80x24.split_nb_pane(413, SplitAxis::Horizontal);
+        arm_sixel(&mut session_80x24.session, p1, &session_80x24.stdout_r);
 
-        // Closing p2 collapses the split and resizes p1; p1's pane-local
-        // overlay no longer maps to host cells and must be dropped.
-        session.remove_pane(p2);
+        if stash {
+            assert_eq!(session_80x24.session.stash_pane().unwrap(), p2);
+        } else {
+            session_80x24.session.remove_pane(p2);
+        }
         assert!(
-            session.workspace.tabs()[0].panes()[&p1]
+            session_80x24.session.workspace.tabs()[0].panes()[&p1]
                 .grid
                 .host()
                 .sixel_overlay()
                 .is_none(),
             "surviving pane's overlay must be dropped when the tree resizes it"
-        );
-    }
-
-    #[test]
-    fn stashing_a_pane_drops_the_survivors_stale_sixel_overlay() {
-        let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
-        let (stdout_r, stdout_w) =
-            rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
-        let mut session = Session::new(event_loop.handle(), stdout_w, 80, 24, String::new());
-        let (r1, _w1) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
-        let p1 = session
-            .add_pane(414, r1, Viewport::new(0, 1, 80, 23))
-            .unwrap();
-        let (r2, _w2) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
-        let p2 = session
-            .split_pane(415, SplitAxis::Horizontal, r2)
-            .unwrap();
-        arm_sixel(&mut session, p1, &stdout_r);
-
-        // p2 is active after the split; stashing it expands p1.
-        assert_eq!(session.stash_pane().unwrap(), p2);
-        assert!(
-            session.workspace.tabs()[0].panes()[&p1]
-                .grid
-                .host()
-                .sixel_overlay()
-                .is_none(),
-            "surviving pane's overlay must be dropped when a stash resizes it"
         );
     }
 }

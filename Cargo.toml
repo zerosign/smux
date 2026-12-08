@@ -42,3 +42,6 @@ overflow-checks = false
 lto = "thin"
 codegen-units = 1
 strip = "none"
+
+[dev-dependencies]
+rstest = "0.29.1"

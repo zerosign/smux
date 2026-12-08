@@ -209,46 +209,30 @@ mod tests {
         assert_eq!(gov.last_render_time, t1);
     }
 
-    #[test]
-    fn test_neovim_lsp_popup_renders_immediately() {
+    #[rstest::rstest]
+    #[case::neovim_lsp_popup(1600, 600, FlushMode::Immediate)]
+    #[case::build_flood(4096, 0, FlushMode::Wait)]
+    fn test_pty_burst_energy_and_flush_mode(
+        #[case] pty_bytes: usize,
+        #[case] expected_energy: u32,
+        #[case] expected_mode: FlushMode,
+    ) {
         let t0 = Instant::now();
         let mut gov = FrameScheduler::new(t0);
         let t1 = t0 + Duration::from_millis(5);
 
-        // User types trigger character
         gov.on_stdin(1, false, t1);
         assert_eq!(gov.energy, 1000);
 
-        // Neovim outputs 1,600-byte LSP floating autocomplete menu
-        gov.on_pty_read(1600);
-        // Drag = 1600 / 4 = 400 -> Energy = 600 > 300 threshold
-        assert_eq!(gov.energy, 600);
+        gov.on_pty_read(pty_bytes);
+        assert_eq!(gov.energy, expected_energy);
+        assert_eq!(gov.evaluate(t1, false), expected_mode);
 
-        // Evaluates to Immediate! LSP popup appears without delay
-        assert_eq!(gov.evaluate(t1, false), FlushMode::Immediate);
-    }
-
-    #[test]
-    fn test_build_flood_drains_energy_to_batch_mode() {
-        let t0 = Instant::now();
-        let mut gov = FrameScheduler::new(t0);
-        let t1 = t0 + Duration::from_millis(5);
-
-        // User pressed Enter on 'cargo build'
-        gov.on_stdin(1, false, t1);
-        assert_eq!(gov.energy, 1000);
-
-        // PTY responds with massive 4,096-byte build log flood
-        gov.on_pty_read(4096);
-        // Drag = 4096 / 4 = 1024 -> Energy drops to 0!
-        assert_eq!(gov.energy, 0);
-
-        // Immediate evaluation before 8ms should wait
-        assert_eq!(gov.evaluate(t1, false), FlushMode::Wait);
-
-        // At 8ms, batches at 125 Hz
-        let t2 = t0 + Duration::from_millis(10);
-        assert_eq!(gov.evaluate(t2, false), FlushMode::BatchDebounced);
+        if expected_mode == FlushMode::Wait {
+            // At 8ms, batches at 125 Hz
+            let t2 = t0 + Duration::from_millis(10);
+            assert_eq!(gov.evaluate(t2, false), FlushMode::BatchDebounced);
+        }
     }
 
     #[test]
