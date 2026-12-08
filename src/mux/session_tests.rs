@@ -1910,19 +1910,22 @@ mod tests {
         assert_eq!(ids.len(), session.workspace.tab_count(), "duplicate tab ids: {ids:?}");
     }
 
-    #[test]
-    fn test_rewrite_decckm_keys() {
+    #[rstest::rstest]
+    #[case::disabled(b"\x1b[A\x1b[B\x1b[C\x1b[D", false, b"\x1b[A\x1b[B\x1b[C\x1b[D")]
+    #[case::up(b"\x1b[A", true, b"\x1bOA")]
+    #[case::down(b"\x1b[B", true, b"\x1bOB")]
+    #[case::right(b"\x1b[C", true, b"\x1bOC")]
+    #[case::left(b"\x1b[D", true, b"\x1bOD")]
+    #[case::home(b"\x1b[H", true, b"\x1bOH")]
+    #[case::end(b"\x1b[F", true, b"\x1bOF")]
+    #[case::plain_text(b"hello world\n", true, b"hello world\n")]
+    fn test_rewrite_decckm_keys(
+        #[case] input: &[u8],
+        #[case] cursor_key_mode: bool,
+        #[case] expected: &[u8],
+    ) {
         use crate::mux::input::rewrite_decckm_keys;
-        let raw = b"\x1b[A\x1b[B\x1b[C\x1b[D";
-        assert_eq!(rewrite_decckm_keys(raw, false).as_ref(), raw);
-        assert_eq!(rewrite_decckm_keys(b"\x1b[A", true).as_ref(), b"\x1bOA");
-        assert_eq!(rewrite_decckm_keys(b"\x1b[B", true).as_ref(), b"\x1bOB");
-        assert_eq!(rewrite_decckm_keys(b"\x1b[C", true).as_ref(), b"\x1bOC");
-        assert_eq!(rewrite_decckm_keys(b"\x1b[D", true).as_ref(), b"\x1bOD");
-        assert_eq!(rewrite_decckm_keys(b"\x1b[H", true).as_ref(), b"\x1bOH");
-        assert_eq!(rewrite_decckm_keys(b"\x1b[F", true).as_ref(), b"\x1bOF");
-        let text = b"hello world\n";
-        assert_eq!(rewrite_decckm_keys(text, true).as_ref(), text);
+        assert_eq!(rewrite_decckm_keys(input, cursor_key_mode).as_ref(), expected);
     }
 }
 

@@ -524,102 +524,42 @@ mod tests {
     use super::*;
     use crate::layout::bsp::SplitAxis;
 
-    #[test]
-    fn parses_aliases_into_typed_commands() {
-        assert_eq!(
-            ControlCommand::parse("choose-tree"),
-            Ok(ControlCommand::ChooseTree)
-        );
-        assert_eq!(
-            ControlCommand::parse("select"),
-            Ok(ControlCommand::ChooseTree)
-        );
-        assert_eq!(ControlCommand::parse("tree"), Ok(ControlCommand::ListTree));
-        assert_eq!(
-            ControlCommand::parse("get-session"),
-            Ok(ControlCommand::Session)
-        );
-        assert_eq!(
-            ControlCommand::parse("list-panes -a"),
-            Ok(ControlCommand::ListPanes { all: true })
-        );
-        assert_eq!(
-            ControlCommand::parse("list-panes"),
-            Ok(ControlCommand::ListPanes { all: false })
-        );
-        assert_eq!(
-            ControlCommand::parse("split-pane -v"),
-            Ok(ControlCommand::SplitPane {
-                axis: SplitAxis::Horizontal
-            })
-        );
-        assert_eq!(
-            ControlCommand::parse("split-pane"),
-            Ok(ControlCommand::SplitPane {
-                axis: SplitAxis::Vertical
-            })
-        );
-        assert_eq!(
-            ControlCommand::parse("rename-tab my  new name"),
-            Ok(ControlCommand::RenameTab {
-                title: "my new name".into()
-            })
-        );
-        assert_eq!(
-            ControlCommand::parse("send-keys echo  hi"),
-            Ok(ControlCommand::SendKeys {
-                keys: "echo hi".into()
-            })
-        );
-        assert_eq!(
-            ControlCommand::parse("new-tab #logs"),
-            Ok(ControlCommand::NewTab {
-                title: Some("#logs".into())
-            })
-        );
-        assert_eq!(
-            ControlCommand::parse("close-tab"),
-            Ok(ControlCommand::CloseTab { tab_id: None })
-        );
-        assert_eq!(
-            ControlCommand::parse("close-pane 7"),
-            Ok(ControlCommand::ClosePane { pane_id: Some(7) })
-        );
-        assert_eq!(
-            ControlCommand::parse("focus shell"),
-            Ok(ControlCommand::Focus {
-                query: "shell".into()
-            })
-        );
+    #[rstest::rstest]
+    #[case::choose_tree("choose-tree", ControlCommand::ChooseTree)]
+    #[case::select_alias("select", ControlCommand::ChooseTree)]
+    #[case::tree_alias("tree", ControlCommand::ListTree)]
+    #[case::session_alias("get-session", ControlCommand::Session)]
+    #[case::list_panes_all("list-panes -a", ControlCommand::ListPanes { all: true })]
+    #[case::list_panes("list-panes", ControlCommand::ListPanes { all: false })]
+    #[case::split_horizontal("split-pane -v", ControlCommand::SplitPane { axis: SplitAxis::Horizontal })]
+    #[case::split_vertical("split-pane", ControlCommand::SplitPane { axis: SplitAxis::Vertical })]
+    #[case::rename_tab("rename-tab my  new name", ControlCommand::RenameTab { title: "my new name".into() })]
+    #[case::send_keys("send-keys echo  hi", ControlCommand::SendKeys { keys: "echo hi".into() })]
+    #[case::new_tab("new-tab #logs", ControlCommand::NewTab { title: Some("#logs".into()) })]
+    #[case::close_tab("close-tab", ControlCommand::CloseTab { tab_id: None })]
+    #[case::close_pane("close-pane 7", ControlCommand::ClosePane { pane_id: Some(7) })]
+    #[case::focus("focus shell", ControlCommand::Focus { query: "shell".into() })]
+    fn parses_aliases_into_typed_commands(#[case] input: &str, #[case] expected: ControlCommand) {
+        assert_eq!(ControlCommand::parse(input), Ok(expected));
+    }
+
+    #[rstest::rstest]
+    #[case::empty("  ", ControlParseError::Empty)]
+    #[case::rename_tab("rename-tab", ControlParseError::Missing("missing new title"))]
+    #[case::select_tab("select-tab", ControlParseError::Missing("missing tab_id"))]
+    #[case::close_pane("close-pane abc", ControlParseError::Missing("invalid pane_id"))]
+    #[case::restore_pane("restore-pane", ControlParseError::Missing("missing or invalid pane_id"))]
+    #[case::send_keys("send-keys", ControlParseError::Missing("missing keys"))]
+    #[case::unknown("nope x", ControlParseError::Unknown("nope".into()))]
+    fn arity_and_typing_errors_keep_wire_messages(
+        #[case] input: &str,
+        #[case] expected: ControlParseError,
+    ) {
+        assert_eq!(ControlCommand::parse(input), Err(expected));
     }
 
     #[test]
-    fn arity_and_typing_errors_keep_wire_messages() {
-        assert_eq!(ControlCommand::parse("  "), Err(ControlParseError::Empty));
-        assert_eq!(
-            ControlCommand::parse("rename-tab"),
-            Err(ControlParseError::Missing("missing new title"))
-        );
-        assert_eq!(
-            ControlCommand::parse("select-tab"),
-            Err(ControlParseError::Missing("missing tab_id"))
-        );
-        assert_eq!(
-            ControlCommand::parse("close-pane abc"),
-            Err(ControlParseError::Missing("invalid pane_id"))
-        );
-        assert_eq!(
-            ControlCommand::parse("restore-pane"),
-            Err(ControlParseError::Missing("missing or invalid pane_id"))
-        );
-        assert_eq!(
-            ControlCommand::parse("send-keys"),
-            Err(ControlParseError::Missing("missing keys"))
-        );
-        assert_eq!(
-            ControlCommand::parse("nope x"),
-            Err(ControlParseError::Unknown("nope".into()))
-        );
+    fn unknown_command_wire_json() {
         assert_eq!(
             ControlParseError::Unknown("nope".into()).to_json(),
             r#"{"status":"error","message":"unknown command: nope"}"#

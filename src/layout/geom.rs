@@ -641,31 +641,33 @@ mod tests {
         assert_eq!(Rect::new(4, 0, 6, 1).content_span(), ColSpan::new(4, 10));
     }
 
-    #[test]
-    fn screen_layout_tiles_without_overlap() {
-        for rows in 0..6u16 {
-            for edge in [Edge::Top, Edge::Bottom] {
-                let screen = Rect::new(0, 0, 80, rows);
-                let layout = ScreenLayout::with_chrome(screen, edge, 1);
-                // The two regions never overlap and together fill the screen.
-                assert_eq!(layout.chrome.clip(layout.content).grid_size().area(), 0);
-                assert_eq!(layout.content.height + layout.chrome.height, rows);
-                assert_eq!(layout.content.width, layout.screen.width);
-                match edge {
-                    Edge::Top => assert_eq!(layout.content.y, layout.chrome.bottom()),
-                    Edge::Bottom => assert_eq!(layout.chrome.y, layout.content.bottom()),
-                }
-                // A band taller than the screen consumes it entirely.
-                let huge = ScreenLayout::with_chrome(screen, edge, 99);
-                assert_eq!(huge.content.height, 0);
-                assert_eq!(huge.chrome.grid_size(), screen.grid_size());
-            }
+    #[rstest::rstest]
+    fn screen_layout_tiles_without_overlap(
+        #[values(0, 1, 2, 3, 4, 5)] rows: u16,
+        #[values(Edge::Top, Edge::Bottom)] edge: Edge,
+    ) {
+        let screen = Rect::new(0, 0, 80, rows);
+        let layout = ScreenLayout::with_chrome(screen, edge, 1);
+        // The two regions never overlap and together fill the screen.
+        assert_eq!(layout.chrome.clip(layout.content).grid_size().area(), 0);
+        assert_eq!(layout.content.height + layout.chrome.height, rows);
+        assert_eq!(layout.content.width, layout.screen.width);
+        match edge {
+            Edge::Top => assert_eq!(layout.content.y, layout.chrome.bottom()),
+            Edge::Bottom => assert_eq!(layout.chrome.y, layout.content.bottom()),
         }
-        // Row 0 is the bar for Top; the last row for Bottom — the two
-        // conventions that used to be re-derived at six call sites.
+        // A band taller than the screen consumes it entirely.
+        let huge = ScreenLayout::with_chrome(screen, edge, 99);
+        assert_eq!(huge.content.height, 0);
+        assert_eq!(huge.chrome.grid_size(), screen.grid_size());
+    }
+
+    #[rstest::rstest]
+    #[case::top(Edge::Top, 0)]
+    #[case::bottom(Edge::Bottom, 23)]
+    fn screen_layout_chrome_row_convention(#[case] edge: Edge, #[case] expected_y: u16) {
         let g = Rect::new(0, 0, 80, 24);
-        assert_eq!(ScreenLayout::with_chrome(g, Edge::Top, 1).chrome.y, 0);
-        assert_eq!(ScreenLayout::with_chrome(g, Edge::Bottom, 1).chrome.y, 23);
+        assert_eq!(ScreenLayout::with_chrome(g, edge, 1).chrome.y, expected_y);
     }
 
     #[test]
