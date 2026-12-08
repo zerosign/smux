@@ -3,8 +3,8 @@ use std::os::fd::{AsRawFd, OwnedFd};
 
 use calloop::RegistrationToken;
 
-use crate::input::copy_mode::CopyModeState;
-use crate::layout::bsp::{CellPx, Rect};
+use crate::input::copy_mode::{BufferPos, CopyModeState, Selection};
+use crate::layout::bsp::{CellPx, GridPos, Rect};
 use crate::mux::osc_7501::PaneRecordStore;
 use crate::term::cell::TerminalCell;
 use crate::term::ring::Buffer;
@@ -173,11 +173,15 @@ impl Pane {
         self.viewport.damage.clear();
     }
 
+    #[inline]
+    #[must_use]
+    pub fn selection(&self) -> Option<Selection> {
+        let cm = self.copy_mode.as_ref()?;
+        cm.selection(self.abs_line(cm.cursor().row))
+    }
+
     pub(crate) fn scroll_to(&mut self, offset: usize) {
         self.viewport.scroll_offset = offset;
-        if let Some(cm) = &mut self.copy_mode {
-            cm.scroll_offset = offset;
-        }
         self.mark_damaged();
     }
 
@@ -205,22 +209,16 @@ impl Pane {
         let vh = self.viewport.height as usize;
         let max_scroll = total_lines.saturating_sub(vh);
         self.viewport.scroll_offset = (self.viewport.scroll_offset + lines).min(max_scroll);
-        if let Some(cm) = &mut self.copy_mode {
-            cm.scroll_offset = self.viewport.scroll_offset;
-        }
         self.viewport.damage.mark_all(self.grid.height());
     }
 
     pub fn scroll_down(&mut self, lines: usize) {
         self.viewport.scroll_offset = self.viewport.scroll_offset.saturating_sub(lines);
-        if let Some(cm) = &mut self.copy_mode {
-            cm.scroll_offset = self.viewport.scroll_offset;
-        }
         if self.viewport.scroll_offset == 0
             && self
                 .copy_mode
                 .as_ref()
-                .is_none_or(|cm| cm.selection_anchor.is_none())
+                .is_none_or(|cm| cm.anchor().is_none())
         {
             self.copy_mode = None;
         }
@@ -261,18 +259,11 @@ impl Pane {
     }
 
     #[must_use]
-    pub fn selected_text(&self, start: (usize, usize), end: (usize, usize)) -> String {
-        let (p1, p2) = crate::layout::geom::order_grid_points(start, end);
-
+    pub fn selected_text(&self, sel: Selection) -> String {
         let mut lines = Vec::new();
-        for abs_line in p1.1..=p2.1 {
+        for abs_line in sel.start.line..=sel.end.line {
             let row_cells = self.line_cells(abs_line);
-            let col_start = if abs_line == p1.1 { p1.0 } else { 0 };
-            let col_end = if abs_line == p2.1 {
-                (p2.0 + 1).min(row_cells.len())
-            } else {
-                row_cells.len()
-            };
+            let (col_start, col_end) = sel.col_range(abs_line, row_cells.len()).unwrap_or((0, 0));
             // Whole-pair selection: a range ending on a wide primary would
             // otherwise yank half a glyph (docs/60 deferred item, resolved).
             let (col_start, col_end) =
@@ -289,22 +280,11 @@ impl Pane {
     }
 
     #[must_use]
-    pub fn selected_cells(
-        &self,
-        start: (usize, usize),
-        end: (usize, usize),
-    ) -> Vec<TerminalCell> {
-        let (p1, p2) = crate::layout::geom::order_grid_points(start, end);
-
+    pub fn selected_cells(&self, sel: Selection) -> Vec<TerminalCell> {
         let mut res = Vec::new();
-        for abs_line in p1.1..=p2.1 {
+        for abs_line in sel.start.line..=sel.end.line {
             let row_cells = self.line_cells(abs_line);
-            let col_start = if abs_line == p1.1 { p1.0 } else { 0 };
-            let col_end = if abs_line == p2.1 {
-                (p2.0 + 1).min(row_cells.len())
-            } else {
-                row_cells.len()
-            };
+            let (col_start, col_end) = sel.col_range(abs_line, row_cells.len()).unwrap_or((0, 0));
 
             if col_start < col_end && col_start < row_cells.len() {
                 res.extend_from_slice(&row_cells[col_start..col_end]);
@@ -322,9 +302,8 @@ impl Pane {
         let cm = self
             .copy_mode
             .get_or_insert_with(|| CopyModeState::new(local.col, local.row));
-        cm.cursor_col = local_col;
-        cm.cursor_row = local.row;
-        cm.selection_anchor = Some((local_col, abs_line));
+        cm.set_cursor(GridPos::new(local_col, local.row));
+        cm.set_anchor(BufferPos::new(local_col, abs_line));
         self.viewport.damage.mark_all(self.viewport.height as usize);
     }
 
@@ -343,33 +322,23 @@ impl Pane {
         let cm = self
             .copy_mode
             .get_or_insert_with(|| CopyModeState::new(local.col, local.row));
-        cm.cursor_col = local.col;
-        cm.cursor_row = local.row;
-        if cm.selection_anchor.is_none() {
-            cm.selection_anchor = Some((local.col, abs_line));
-        }
+        cm.set_cursor(GridPos::new(local.col, local.row));
+        cm.ensure_anchor(BufferPos::new(local.col, abs_line));
         self.viewport.damage.mark_all(self.viewport.height as usize);
     }
 
     /// Finishes a mouse drag selection, returning the selected text if non-empty.
     pub fn finish_selection(&mut self) -> Option<String> {
         let is_live = self.viewport.scroll_offset == 0;
-        let cur_row = self.copy_mode.as_ref().map_or(0, |cm| cm.cursor_row);
-        let cur_abs_line = self.abs_line(cur_row);
-        let selection = self.copy_mode.as_ref().and_then(|cm| {
-            cm.selection_anchor
-                .map(|anchor| (anchor, (cm.cursor_col, cur_abs_line)))
-        });
-
         let mut copied = None;
-        if let Some((anchor, target)) = selection {
-            if anchor != target {
-                let text = self.selected_text(anchor, target);
+        if let Some(sel) = self.selection() {
+            if !sel.is_point() {
+                let text = self.selected_text(sel);
                 if !text.is_empty() {
                     copied = Some(text);
                 }
             } else if !is_live && let Some(cm) = &mut self.copy_mode {
-                cm.selection_anchor = None;
+                cm.clear_anchor();
                 self.viewport.damage.mark_all(self.viewport.height as usize);
             }
         }
@@ -434,30 +403,19 @@ impl Pane {
         bg: u32,
         fg: u32,
     ) {
-        let Some(ref cm) = self.copy_mode else {
+        let Some(sel) = self.selection() else {
             return;
         };
-        let Some(anchor) = cm.selection_anchor else {
-            return;
-        };
-        let target = (cm.cursor_col, self.abs_line(cm.cursor_row));
-        let (p1, p2) = crate::layout::geom::order_grid_points(anchor, target);
         let x0 = clipped.x as usize;
         let w = clipped.width as usize;
         let inner_h = clipped.height as usize;
         for r in 0..inner_h {
-            let r_abs_line = self.abs_line(r);
-            if r_abs_line < p1.1 || r_abs_line > p2.1 {
+            let line = self.abs_line(r);
+            let Some((c_start, c_end)) = sel.col_range(line, w) else {
                 continue;
-            }
-            let c_start = if r_abs_line == p1.1 { p1.0 } else { 0 };
-            let c_end = if r_abs_line == p2.1 {
-                (p2.0 + 1).min(w)
-            } else {
-                w
             };
             let (c_start, c_end) = {
-                let cells = self.line_cells(r_abs_line);
+                let cells = self.line_cells(line);
                 let (s, e) = crate::term::cell::pair_closed_cols(cells, c_start, c_end);
                 (s.min(w), e.min(w))
             };

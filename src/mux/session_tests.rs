@@ -3,6 +3,7 @@ use super::*;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::input::copy_mode::{BufferPos, Selection};
     use crate::input::mouse::{MouseButton, MouseEvent, MouseEventKind};
     use crate::ui::switcher::PaneSwitcherTarget;
     use calloop::EventLoop;
@@ -671,10 +672,10 @@ mod tests {
         }
 
         // Live selection (scroll_offset == 0)
-        let single_line = pane.selected_text((0, 0), (4, 0));
+        let single_line = pane.selected_text(Selection::new(BufferPos::new(0, 0), BufferPos::new(4, 0)));
         assert_eq!(single_line, "hello");
 
-        let multi_line = pane.selected_text((6, 0), (6, 1));
+        let multi_line = pane.selected_text(Selection::new(BufferPos::new(6, 0), BufferPos::new(6, 1)));
         assert_eq!(multi_line, "world\nfoo bar");
 
         // Now test scrollback (scroll_offset > 0)
@@ -694,7 +695,7 @@ mod tests {
         // Let's scroll such that start_line maps to line 0:
         // head = 2. max_scroll = 2.
         // If scroll_offset = 2, start_line = 0. row 0 -> line 0, row 1 -> line 1.
-        let scroll_text = pane.selected_text((0, 0), (9, 0));
+        let scroll_text = pane.selected_text(Selection::new(BufferPos::new(0, 0), BufferPos::new(9, 0)));
         assert_eq!(scroll_text, "scrollback");
     }
 
@@ -798,16 +799,15 @@ mod tests {
             row: 5, shift: false
         });
 
-        // Verify selection_anchor stores the absolute buffer line index (line 30)
+        // Verify anchor stores the absolute buffer line index (line 30)
         {
             let active_tab = session.workspace.active_tab();
             let pane = active_tab.pane(pane_id).unwrap();
             let cm = pane.copy_mode().unwrap();
-            assert_eq!(cm.cursor_col, 0);
-            assert_eq!(cm.cursor_row, 3);
+            assert_eq!(cm.cursor(), crate::layout::bsp::GridPos::new(0, 3));
             assert_eq!(
-                cm.selection_anchor,
-                Some((0, 53)),
+                cm.anchor(),
+                Some(BufferPos::new(0, 53)),
                 "Anchor must store the absolute buffer line index"
             );
         }
@@ -891,7 +891,7 @@ mod tests {
             assert_eq!(pane.viewport().scroll_offset, 30);
             let cm = pane.copy_mode().unwrap();
             // Anchor must still be locked to line 100 + 13 = 113!
-            assert_eq!(cm.selection_anchor, Some((0, 113)));
+            assert_eq!(cm.anchor(), Some(BufferPos::new(0, 113)));
         }
 
         // 3. User releases mouse button at col=21, row=2 (top row of scrolled viewport)

@@ -1,64 +1,166 @@
-use crate::term::cell::TerminalCell;
 use crate::input::clipboard::osc_52;
+use crate::layout::bsp::GridPos;
 use crate::mux::session::Pane;
+use crate::term::cell::TerminalCell;
+
+/// Absolute position in a pane's combined scrollback + live grid buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BufferPos {
+    pub col: usize,
+    pub line: usize,
+}
+
+impl BufferPos {
+    #[inline]
+    #[must_use]
+    pub const fn new(col: usize, line: usize) -> Self {
+        Self { col, line }
+    }
+}
+
+/// Ordered inclusive selection span `[start..=end]` in buffer coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Selection {
+    pub start: BufferPos,
+    pub end: BufferPos,
+}
+
+impl Selection {
+    #[inline]
+    #[must_use]
+    pub const fn new(a: BufferPos, b: BufferPos) -> Self {
+        let (p1, p2) = crate::layout::geom::order_grid_points((a.col, a.line), (b.col, b.line));
+        Self {
+            start: BufferPos::new(p1.0, p1.1),
+            end: BufferPos::new(p2.0, p2.1),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_point(self) -> bool {
+        self.start.col == self.end.col && self.start.line == self.end.line
+    }
+
+    /// Half-open `[col_start..col_end)` range on `line`, clamped to `width`.
+    #[inline]
+    #[must_use]
+    pub fn col_range(self, line: usize, width: usize) -> Option<(usize, usize)> {
+        if line < self.start.line || line > self.end.line {
+            return None;
+        }
+        let col_start = if line == self.start.line {
+            self.start.col
+        } else {
+            0
+        };
+        let col_end = if line == self.end.line {
+            (self.end.col + 1).min(width)
+        } else {
+            width
+        };
+        Some((col_start, col_end))
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CopyModeState {
-    pub cursor_col: usize,
-    pub cursor_row: usize,
-    pub scroll_offset: usize,
-    pub selection_anchor: Option<(usize, usize)>,
-    pub search_query: Option<String>,
-    pub search_input: Option<String>,
+    cursor: GridPos,
+    anchor: Option<BufferPos>,
+    search_query: Option<String>,
+    search_input: Option<String>,
 }
 
 impl CopyModeState {
     #[must_use]
-    pub fn new(cursor_col: usize, cursor_row: usize) -> Self {
+    pub const fn new(cursor_col: usize, cursor_row: usize) -> Self {
         Self {
-            cursor_col,
-            cursor_row,
-            scroll_offset: 0,
-            selection_anchor: None,
+            cursor: GridPos::new(cursor_col, cursor_row),
+            anchor: None,
             search_query: None,
             search_input: None,
         }
     }
 
-    pub fn move_up(&mut self, max_history: usize) {
-        if self.cursor_row > 0 {
-            self.cursor_row -= 1;
-        } else if self.scroll_offset < max_history {
-            self.scroll_offset += 1;
+    #[inline]
+    #[must_use]
+    pub const fn cursor(&self) -> GridPos {
+        self.cursor
+    }
+
+    #[inline]
+    pub fn cursor_mut(&mut self) -> &mut GridPos {
+        &mut self.cursor
+    }
+
+    #[inline]
+    pub fn set_cursor(&mut self, pos: GridPos) {
+        self.cursor = pos;
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn anchor(&self) -> Option<BufferPos> {
+        self.anchor
+    }
+
+    #[inline]
+    pub fn set_anchor(&mut self, pos: BufferPos) {
+        self.anchor = Some(pos);
+    }
+
+    #[inline]
+    pub fn ensure_anchor(&mut self, pos: BufferPos) {
+        if self.anchor.is_none() {
+            self.anchor = Some(pos);
+        }
+    }
+
+    #[inline]
+    pub fn clear_anchor(&mut self) {
+        self.anchor = None;
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn selection(&self, cursor_abs_line: usize) -> Option<Selection> {
+        let Some(anchor) = self.anchor else {
+            return None;
+        };
+        Some(Selection::new(
+            anchor,
+            BufferPos::new(self.cursor.col, cursor_abs_line),
+        ))
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn search_input(&self) -> Option<&str> {
+        self.search_input.as_deref()
+    }
+
+    pub fn move_up(&mut self) {
+        if self.cursor.row > 0 {
+            self.cursor.row -= 1;
         }
     }
 
     pub fn move_down(&mut self, max_row: usize) {
-        if self.cursor_row < max_row {
-            self.cursor_row += 1;
-        } else if self.scroll_offset > 0 {
-            self.scroll_offset -= 1;
+        if self.cursor.row < max_row {
+            self.cursor.row += 1;
         }
     }
 
     pub fn move_left(&mut self) {
-        if self.cursor_col > 0 {
-            self.cursor_col -= 1;
+        if self.cursor.col > 0 {
+            self.cursor.col -= 1;
         }
     }
 
     pub fn move_right(&mut self, max_col: usize) {
-        if self.cursor_col < max_col {
-            self.cursor_col += 1;
+        if self.cursor.col < max_col {
+            self.cursor.col += 1;
         }
-    }
-
-    pub fn start_selection(&mut self) {
-        self.selection_anchor = Some((self.cursor_col, self.cursor_row));
-    }
-
-    pub fn clear_selection(&mut self) {
-        self.selection_anchor = None;
     }
 
     #[must_use]
@@ -278,20 +380,19 @@ impl Pane {
                 }
 
                 b'v' | b' ' => {
-                    let mut start_sel = None;
-                    if let Some(cm) = self.copy_mode_mut() {
-                        if cm.selection_anchor.is_none() {
-                            start_sel = Some((cm.cursor_col, cm.cursor_row));
+                    if let Some(cm) = self.copy_mode() {
+                        if cm.anchor().is_some() {
+                            if let Some(cm) = self.copy_mode_mut() {
+                                cm.clear_anchor();
+                            }
                         } else {
-                            cm.clear_selection();
+                            let cursor = cm.cursor();
+                            let abs_line = self.abs_line(cursor.row);
+                            if let Some(cm) = self.copy_mode_mut() {
+                                cm.set_anchor(BufferPos::new(cursor.col, abs_line));
+                            }
                         }
                         rendered = true;
-                    }
-                    if let Some((col, row)) = start_sel {
-                        let abs_line = self.abs_line(row);
-                        if let Some(cm) = self.copy_mode_mut() {
-                            cm.selection_anchor = Some((col, abs_line));
-                        }
                     }
                 }
                 b'/' => {
@@ -312,17 +413,10 @@ impl Pane {
                     }
                 }
                 b'y' | b'\r' | b'\n' => {
-                    let cur_abs_line = self.abs_line(
-                        self.copy_mode().map_or(0, |cm| cm.cursor_row),
-                    );
-                    let selection = self.copy_mode().and_then(|cm| {
-                        cm.selection_anchor
-                            .map(|anchor| (anchor, (cm.cursor_col, cur_abs_line)))
-                    });
-                    let mut text = String::new();
-                    if let Some((anchor, target)) = selection {
-                        text = self.selected_text(anchor, target);
-                    }
+                    let text = self
+                        .selection()
+                        .map(|sel| self.selected_text(sel))
+                        .unwrap_or_default();
                     self.exit_scrollback();
                     if text.is_empty() {
                         return CopyInput::Exit;
@@ -347,17 +441,20 @@ mod tests {
     #[test]
     fn test_copy_mode_navigation_and_selection() {
         let mut state = CopyModeState::new(5, 10);
-        assert_eq!(state.cursor_col, 5);
-        assert_eq!(state.cursor_row, 10);
+        assert_eq!(state.cursor(), GridPos::new(5, 10));
 
-        state.move_up(50);
-        assert_eq!(state.cursor_row, 9);
+        state.move_up();
+        assert_eq!(state.cursor().row, 9);
 
         state.move_down(24);
-        assert_eq!(state.cursor_row, 10);
+        assert_eq!(state.cursor().row, 10);
 
-        state.start_selection();
-        assert_eq!(state.selection_anchor, Some((5, 10)));
+        state.set_anchor(BufferPos::new(5, 10));
+        assert_eq!(state.anchor(), Some(BufferPos::new(5, 10)));
+        assert_eq!(
+            state.selection(10),
+            Some(Selection::new(BufferPos::new(5, 10), BufferPos::new(5, 10)))
+        );
 
         let mut cells = vec![TerminalCell::default(); 10];
         let hello = "test";

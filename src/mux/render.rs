@@ -22,7 +22,7 @@ impl Session {
         let search_prompt = active_tab
             .active_pane()
             .and_then(|p| p.copy_mode())
-            .and_then(|cm| cm.search_input.clone().map(|s| format!("/{s}")));
+            .and_then(|cm| cm.search_input().map(|s| format!("/{s}")));
 
         let attention =
             attention::tab_attention(self.workspace.tabs(), self.workspace.active_tab_idx());
@@ -265,9 +265,7 @@ impl Session {
         if pane.is_scrolled_back() {
             let pos = pane
                 .copy_mode()
-                .map_or(crate::layout::bsp::GridPos::ZERO, |c| {
-                    crate::layout::bsp::GridPos::new(c.cursor_col, c.cursor_row)
-                });
+                .map_or(crate::layout::bsp::GridPos::ZERO, |c| c.cursor());
             (
                 rect.clamp_local(pos, screen_rect),
                 CursorStyle {
