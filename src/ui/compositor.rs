@@ -394,11 +394,8 @@ pub trait FrameTx {
     /// Closes synchronized-update framing and updates the tracked cursor before post-frame events.
     fn finish_frame(&mut self, cursor: crate::layout::bsp::Pos, style: crate::term::cursor::CursorStyle);
 
-    /// Diffs and emits OSC 9 progress into the pending frame buffer.
-    fn set_progress(&mut self, osc9: Option<(u8, u8)>);
-
-    /// Diffs and emits OSC 22 pointer shape into the pending frame buffer.
-    fn set_pointer(&mut self, pointer: Option<&str>);
+    /// Syncs all sticky out-of-grid host mirrors into the pending frame buffer.
+    fn sync_mirrors(&mut self, mirrors: crate::vte::HostMirrors<'_>);
 
     /// Appends raw pre-formatted escape sequences into the pending frame buffer.
     fn write_raw(&mut self, s: &str);
@@ -471,12 +468,8 @@ impl<S: crate::ui::sink::FrameSink> FrameTx for RenderTx<'_, S> {
         self.frame_finished = true;
     }
 
-    fn set_progress(&mut self, osc9: Option<(u8, u8)>) {
-        self.display.set_progress(osc9);
-    }
-
-    fn set_pointer(&mut self, pointer: Option<&str>) {
-        self.display.set_pointer(pointer);
+    fn sync_mirrors(&mut self, mirrors: crate::vte::HostMirrors<'_>) {
+        self.display.sync_mirrors(mirrors);
     }
 
     fn write_raw(&mut self, s: &str) {

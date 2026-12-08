@@ -22,7 +22,7 @@ use crate::term::ring::Buffer;
 
 use dcs_apc::DcsApcHandler;
 use extras::CellExtras;
-pub use host::HostEvent;
+pub use host::{HostEvent, HostMirrors};
 use host::{HostBridge, OscHandler};
 use modes::{ModeHandler, TerminalModes};
 use screen::{

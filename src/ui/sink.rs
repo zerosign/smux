@@ -514,6 +514,13 @@ impl<S: FrameSink> Display<S> {
         self.buf.extend_from_slice(b"\x1b\\");
     }
 
+    /// Syncs all sticky out-of-grid host mirrors in one change-only pass.
+    #[inline]
+    pub fn sync_mirrors(&mut self, mirrors: crate::vte::HostMirrors<'_>) {
+        self.set_progress(mirrors.osc9_progress);
+        self.set_pointer(mirrors.pointer_shape);
+    }
+
     /// Diffs and emits OSC 9 progress into the current frame buffer.
     pub fn set_progress(&mut self, osc9: Option<(u8, u8)>) {
         self.osc9.update(osc9, |next| match next {

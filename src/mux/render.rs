@@ -10,7 +10,7 @@ use crate::term::cursor::{CursorShape, CursorStyle};
 use crate::ui::compositor::{FrameTx, Widget};
 use crate::ui::simd::RenderExtras;
 use crate::ui::tabbar::{BarPass, ChromeOverlay};
-use crate::vte::HostEvent;
+use crate::vte::{HostEvent, HostMirrors};
 
 impl Session {
     fn render_tab_bar(&mut self) {
@@ -317,15 +317,10 @@ impl Session {
 
         // Host-mirror diff for out-of-grid pane metadata (docs/63 pattern):
         // emit only on change, clear when the newly active pane never set it.
-        let (desired_osc9, desired_pointer) = {
-            let pane = active_tab.pane(active_visible.1);
-            (
-                pane.and_then(|p| p.grid.host().osc9_progress()),
-                pane.and_then(|p| p.grid.host().pointer_shape()),
-            )
-        };
-        tx.set_progress(desired_osc9);
-        tx.set_pointer(desired_pointer);
+        let mirrors = active_tab
+            .pane(active_visible.1)
+            .map_or_else(HostMirrors::default, |p| p.grid.host().mirrors());
+        tx.sync_mirrors(mirrors);
 
         for event in pending_host_events {
             match event {

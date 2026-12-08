@@ -7,6 +7,13 @@ use super::ReplySink;
 use super::extras::CellExtras;
 use super::screen::CursorState;
 
+/// Borrowed snapshot of sticky out-of-grid per-pane host mirrors (`OSC 9;4`, `OSC 22`, etc.).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HostMirrors<'a> {
+    pub osc9_progress: Option<(u8, u8)>,
+    pub pointer_shape: Option<&'a str>,
+}
+
 /// Frame-transient host-terminal output event emitted during PTY parsing and drained on render.
 #[derive(Debug, PartialEq, Eq)]
 pub enum HostEvent {
@@ -210,6 +217,16 @@ impl HostBridge {
     pub fn osc9_progress(&self) -> Option<(u8, u8)> {
         self.osc9_progress
     }
+
+    /// Snapshot of all sticky out-of-grid host mirrors for the active pane.
+    #[inline]
+    #[must_use]
+    pub fn mirrors(&self) -> HostMirrors<'_> {
+        HostMirrors {
+            osc9_progress: self.osc9_progress,
+            pointer_shape: self.pointer_shape.as_deref(),
+        }
+    }
     #[inline]
     #[must_use]
     pub fn is_light_theme(&self) -> bool {
@@ -239,6 +256,7 @@ impl HostBridge {
     pub(crate) fn semantic_prompts(&self) -> &[(usize, u8, Option<i32>)] {
         &self.semantic_prompts
     }
+    #[cfg(test)]
     pub(crate) fn pointer_shape(&self) -> Option<&str> {
         self.pointer_shape.as_deref()
     }
