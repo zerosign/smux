@@ -195,8 +195,8 @@ impl Workspace {
         }
     }
 
-    pub fn set_split_ratio(&mut self, node_id: usize, ratio: SplitRatio) {
-        self.active_tab_mut().set_split_ratio(node_id, ratio);
+    pub fn resize_split(&mut self, node_id: usize, ratio: SplitRatio) {
+        self.active_tab_mut().resize_split(node_id, ratio);
     }
 
     pub fn focus_pane_in_active_tab(&mut self, pane_id: u32) -> Option<u32> {

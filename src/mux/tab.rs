@@ -232,8 +232,8 @@ impl Tab {
         }
     }
 
-    pub fn set_split_ratio(&mut self, node_id: usize, ratio: SplitRatio) {
-        self.bsp_arena.set_split_ratio(node_id, ratio);
+    pub fn resize_split(&mut self, node_id: usize, ratio: SplitRatio) {
+        self.bsp_arena.resize_split(node_id, ratio);
         self.apply_layout_and_notify_children();
     }
 

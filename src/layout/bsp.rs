@@ -358,7 +358,7 @@ impl SplitRatio {
     pub const DENOM: u16 = 1_000;
     pub const HALF: Self = Self(Self::DENOM / 2);
 
-    /// Parts per side of the minimum pane size guard (see `set_split_ratio`).
+    /// Parts per side of the minimum pane size guard (see `resize_split`).
     #[inline]
     #[must_use]
     pub fn from_permille(parts: u16) -> Self {
@@ -903,7 +903,7 @@ impl BspArena {
         }
     }
 
-    pub fn set_split_ratio(&mut self, node_idx: NodeId, new_ratio: SplitRatio) {
+    pub fn resize_split(&mut self, node_idx: NodeId, new_ratio: SplitRatio) {
         if node_idx >= self.nodes.len() {
             return;
         }
@@ -980,7 +980,7 @@ impl BspArena {
                     ResizeDirection::Right | ResizeDirection::Down => current.saturating_add(delta),
                     ResizeDirection::Left | ResizeDirection::Up => current.saturating_sub(delta),
                 };
-                self.set_split_ratio(parent_idx, SplitRatio::from_cells(target, available));
+                self.resize_split(parent_idx, SplitRatio::from_cells(target, available));
                 return true;
             }
             curr = parent_idx;
@@ -1130,7 +1130,7 @@ mod tests {
         // Drag divider to col 80
         let available = 119u16;
         let new_ratio = SplitRatio::from_cells(80, available);
-        arena.set_split_ratio(arena.root, new_ratio);
+        arena.resize_split(arena.root, new_ratio);
         let leaves = arena.collect_leaf_rects();
         assert_eq!(leaves[0].1.width, 80);
         assert_eq!(leaves[1].1.x, 81);
