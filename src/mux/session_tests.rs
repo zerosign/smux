@@ -1,4 +1,54 @@
 use super::*;
+use calloop::EventLoop;
+use rstest::{fixture, rstest};
+use std::os::fd::OwnedFd;
+
+struct TestSession {
+    _event_loop: EventLoop<'static, Session>,
+    session: Session,
+    stdout_r: OwnedFd,
+    _keep_fds: Vec<OwnedFd>,
+}
+
+impl TestSession {
+    fn new(cols: u16, rows: u16) -> Self {
+        let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
+        let (stdout_r, stdout_w) =
+            rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+        let session = Session::new(event_loop.handle(), stdout_w, cols, rows, String::new());
+        Self {
+            _event_loop: event_loop,
+            session,
+            stdout_r,
+            _keep_fds: Vec::new(),
+        }
+    }
+
+    fn add_pane(&mut self, pid: u32, viewport: Viewport) -> u32 {
+        let (r, w) = rustix::pipe::pipe().unwrap();
+        self._keep_fds.push(r);
+        self.session.add_pane(pid, w, viewport).unwrap()
+    }
+
+    fn add_nb_pane(&mut self, pid: u32) -> u32 {
+        let (r, w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+        self._keep_fds.push(w);
+        self.session
+            .add_pane(pid, r, Viewport::new(0, 1, 80, 23))
+            .unwrap()
+    }
+
+    fn split_nb_pane(&mut self, pid: u32, axis: SplitAxis) -> u32 {
+        let (r, w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
+        self._keep_fds.push(w);
+        self.session.split_pane(pid, axis, r).unwrap()
+    }
+}
+
+#[fixture]
+fn session(#[default(120)] cols: u16, #[default(40)] rows: u16) -> TestSession {
+    TestSession::new(cols, rows)
+}
 
 #[cfg(test)]
 mod tests {
@@ -6,24 +56,12 @@ mod tests {
     use crate::input::copy_mode::{BufferPos, Selection};
     use crate::input::mouse::{MouseButton, MouseEvent, MouseEventKind};
     use crate::ui::switcher::PaneSwitcherTarget;
-    use calloop::EventLoop;
     use rustix::pipe::pipe;
 
-    #[test]
-    fn test_mouse_wheel_buffer_scrolling() {
-        let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
-        let loop_handle = event_loop.handle();
-        let (stdout_r, stdout_w) = pipe().unwrap();
-        let _keep_stdout_alive = stdout_r;
-
-        let mut session = Session::new(loop_handle, stdout_w, 120, 40, String::new());
-
-        // Create PTY master pipe for testing
-        let (pty_r, pty_w) = pipe().unwrap();
-        let _keep_pty_alive = pty_r;
-
-        let viewport = Viewport::new(0, 1, 120, 39);
-        let pane_id = session.add_pane(0, pty_w, viewport).unwrap();
+    #[rstest]
+    fn test_mouse_wheel_buffer_scrolling(mut session: TestSession) {
+        let pane_id = session.add_pane(0, Viewport::new(0, 1, 120, 39));
+        let session = &mut session.session;
 
         // Populate pane buffer with 50 lines of history
         {
@@ -84,14 +122,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_mouse_tabbar_interaction() {
-        let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
-        let loop_handle = event_loop.handle();
-        let (stdout_r, stdout_w) = pipe().unwrap();
-        let _keep_stdout_alive = stdout_r;
-
-        let mut session = Session::new(loop_handle, stdout_w, 120, 40, String::new());
+    #[rstest]
+    fn test_mouse_tabbar_interaction(mut session: TestSession) {
+        let session = &mut session.session;
         let _ = session.dispatch_command("new-tab Second");
         assert_eq!(session.workspace.tab_count(), 2);
         assert_eq!(session.workspace.active_tab_idx(), 1); // new-tab activates the new tab
@@ -101,7 +134,8 @@ mod tests {
         let wheel_up_tab = MouseEvent {
             kind: MouseEventKind::Press(MouseButton::WheelUp),
             col: 10,
-            row: tab_row_1based, shift: false
+            row: tab_row_1based,
+            shift: false,
         };
         session.handle_mouse(&wheel_up_tab);
         assert_eq!(session.workspace.active_tab_idx(), 0);
@@ -110,25 +144,17 @@ mod tests {
         let wheel_down_tab = MouseEvent {
             kind: MouseEventKind::Press(MouseButton::WheelDown),
             col: 10,
-            row: tab_row_1based, shift: false
+            row: tab_row_1based,
+            shift: false,
         };
         session.handle_mouse(&wheel_down_tab);
         assert_eq!(session.workspace.active_tab_idx(), 1);
     }
 
-    #[test]
-    fn test_session_resize_propagation() {
-        let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
-        let loop_handle = event_loop.handle();
-        let (stdout_r, stdout_w) = pipe().unwrap();
-        let _keep_stdout_alive = stdout_r;
-
-        let mut session = Session::new(loop_handle, stdout_w, 80, 24, String::new());
-        let (pty_r, pty_w) = pipe().unwrap();
-        let _keep_pty_alive = pty_r;
-
-        let viewport = Viewport::new(0, 1, 80, 23);
-        let pane_id = session.add_pane(0, pty_w, viewport).unwrap();
+    #[rstest]
+    fn test_session_resize_propagation(#[with(80, 24)] mut session: TestSession) {
+        let pane_id = session.add_pane(0, Viewport::new(0, 1, 80, 23));
+        let session = &mut session.session;
 
         // Host window resized to 140x50
         session.handle_resize(140, 50);
@@ -1913,44 +1939,10 @@ mod tests {
 #[cfg(test)]
 mod attention_tests {
     use super::*;
-    use calloop::EventLoop;
-    use rstest::{fixture, rstest};
-
-    struct TestSession {
-        _event_loop: EventLoop<'static, Session>,
-        session: Session,
-        stdout_r: OwnedFd,
-        _keep_fds: Vec<OwnedFd>,
-    }
-
-    impl TestSession {
-        fn add_nb_pane(&mut self, pid: u32) -> u32 {
-            let (r, w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
-            self._keep_fds.push(w);
-            self.session
-                .add_pane(pid, r, Viewport::new(0, 1, 80, 23))
-                .unwrap()
-        }
-
-        fn split_nb_pane(&mut self, pid: u32, axis: SplitAxis) -> u32 {
-            let (r, w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
-            self._keep_fds.push(w);
-            self.session.split_pane(pid, axis, r).unwrap()
-        }
-    }
 
     #[fixture]
     fn session_80x24() -> TestSession {
-        let event_loop: EventLoop<Session> = EventLoop::try_new().unwrap();
-        let (stdout_r, stdout_w) =
-            rustix::pipe::pipe_with(rustix::pipe::PipeFlags::NONBLOCK).unwrap();
-        let session = Session::new(event_loop.handle(), stdout_w, 80, 24, String::new());
-        TestSession {
-            _event_loop: event_loop,
-            session,
-            stdout_r,
-            _keep_fds: Vec::new(),
-        }
+        TestSession::new(80, 24)
     }
 
     fn feed(pane_id: u32, session: &mut Session, bytes: &[u8]) {

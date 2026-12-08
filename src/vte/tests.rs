@@ -1,106 +1,115 @@
 use super::sgr::xterm_256_to_rgb;
 use super::*;
-use crate::ui::compositor::Viewport;
 use crate::layout::bsp::{CellPx, GridPos, GridSize};
 use crate::parser::SmuxParser;
+use crate::ui::compositor::Viewport;
+use rstest::{fixture, rstest};
 use std::os::fd::AsRawFd;
 
-#[test]
-fn test_xterm_256_colors() {
-    assert_eq!(xterm_256_to_rgb(0), 0x0000_00FF);
-    assert_eq!(xterm_256_to_rgb(1), 0xCC00_00FF);
-    assert_eq!(xterm_256_to_rgb(15), 0xEEEE_ECFF);
-    // Test color cube and grayscale
+struct TestVte {
+    grid: PaneGrid,
+    scrollback: Buffer,
+    viewport: Viewport,
+    status: ProgramStatus,
+    parser: SmuxParser,
+}
+
+impl TestVte {
+    fn new(cols: usize, rows: usize) -> Self {
+        Self {
+            grid: PaneGrid::new(GridSize::new(cols, rows), -1),
+            scrollback: Buffer::new(100, cols).unwrap(),
+            viewport: Viewport::new(0, 0, cols as u16, rows as u16),
+            status: ProgramStatus::new(),
+            parser: SmuxParser::new(),
+        }
+    }
+
+    fn feed(&mut self, bytes: &[u8]) {
+        let mut dispatcher = VteDispatcher {
+            grid: &mut self.grid,
+            scrollback: &mut self.scrollback,
+            viewport: &mut self.viewport,
+            status_store: &mut self.status,
+        };
+        self.parser.advance(&mut dispatcher, bytes);
+    }
+}
+
+#[fixture]
+fn vte(#[default(40)] cols: usize, #[default(20)] rows: usize) -> TestVte {
+    TestVte::new(cols, rows)
+}
+
+#[rstest]
+#[case::black(0, 0x0000_00FF)]
+#[case::red(1, 0xCC00_00FF)]
+#[case::bright_white(15, 0xEEEE_ECFF)]
+fn test_xterm_256_colors(#[case] idx: u8, #[case] expected: u32) {
+    assert_eq!(xterm_256_to_rgb(idx), expected);
     assert_ne!(xterm_256_to_rgb(16), 0);
     assert_ne!(xterm_256_to_rgb(232), 0);
 }
 
-#[test]
-fn test_vte_scrolling_and_margins() {
-    let mut grid = PaneGrid::new(GridSize::new(20, 10), -1);
-    let mut scrollback = Buffer::new(100, 20).unwrap();
-    let mut viewport = Viewport::new(0, 0, 20, 10);
-    let mut status = ProgramStatus::new();
-
-    let mut parser = SmuxParser::new();
-    let mut dispatcher = VteDispatcher {
-        grid: &mut grid,
-        scrollback: &mut scrollback,
-        viewport: &mut viewport,
-        status_store: &mut status,
-    };
-
+#[rstest]
+fn test_vte_scrolling_and_margins(#[with(20, 10)] mut vte: TestVte) {
     // Write line 0, 1, 2
-    parser.advance(&mut dispatcher, b"Line 0\r\nLine 1\r\nLine 2");
-    assert_eq!(dispatcher.grid.cursor.pos.row, 2);
+    vte.feed(b"Line 0\r\nLine 1\r\nLine 2");
+    assert_eq!(vte.grid.cursor.pos.row, 2);
 
     // Set scroll region rows 1 to 5 (1-based: \x1b[2;6r)
-    parser.advance(&mut dispatcher, b"\x1b[2;6r");
-    assert_eq!(dispatcher.grid.screen.scroll_top, 1);
-    assert_eq!(dispatcher.grid.screen.scroll_bottom, 5);
+    vte.feed(b"\x1b[2;6r");
+    assert_eq!(vte.grid.screen.scroll_top, 1);
+    assert_eq!(vte.grid.screen.scroll_bottom, 5);
 
     // Reverse Index at top of region should scroll region down
-    dispatcher.grid.cursor.pos.row = 1;
-    parser.advance(&mut dispatcher, b"\x1bM");
+    vte.grid.cursor.pos.row = 1;
+    vte.feed(b"\x1bM");
     // Row 1 should now be cleared
-    let cell = *dispatcher.grid.cell(1, 0);
-    assert_eq!(cell.codepoint, 0);
+    assert_eq!(vte.grid.cell(1, 0).codepoint, 0);
 
     // Reset scroll region (\x1b[r)
-    parser.advance(&mut dispatcher, b"\x1b[r");
-    assert_eq!(dispatcher.grid.screen.scroll_top, 0);
-    assert_eq!(dispatcher.grid.screen.scroll_bottom, 9);
+    vte.feed(b"\x1b[r");
+    assert_eq!(vte.grid.screen.scroll_top, 0);
+    assert_eq!(vte.grid.screen.scroll_bottom, 9);
 }
 
-#[test]
-fn test_vte_cursor_addressing() {
-    let mut grid = PaneGrid::new(GridSize::new(40, 20), -1);
-    let mut scrollback = Buffer::new(100, 40).unwrap();
-    let mut viewport = Viewport::new(0, 0, 40, 20);
-    let mut status = ProgramStatus::new();
-
-    let mut parser = SmuxParser::new();
-    let mut dispatcher = VteDispatcher {
-        grid: &mut grid,
-        scrollback: &mut scrollback,
-        viewport: &mut viewport,
-        status_store: &mut status,
-    };
-
+#[rstest]
+fn test_vte_cursor_addressing(mut vte: TestVte) {
     // Move to row 5, col 12 (1-based: \x1b[5;12H)
-    parser.advance(&mut dispatcher, b"\x1b[5;12H");
-    assert_eq!(dispatcher.grid.cursor.pos.row, 4);
-    assert_eq!(dispatcher.grid.cursor.pos.col, 11);
+    vte.feed(b"\x1b[5;12H");
+    assert_eq!(vte.grid.cursor.pos.row, 4);
+    assert_eq!(vte.grid.cursor.pos.col, 11);
 
     // CHA (move to column 25: \x1b[25G)
-    parser.advance(&mut dispatcher, b"\x1b[25G");
-    assert_eq!(dispatcher.grid.cursor.pos.col, 24);
+    vte.feed(b"\x1b[25G");
+    assert_eq!(vte.grid.cursor.pos.col, 24);
 
     // VPA (move to row 8: \x1b[8d)
-    parser.advance(&mut dispatcher, b"\x1b[8d");
-    assert_eq!(dispatcher.grid.cursor.pos.row, 7);
+    vte.feed(b"\x1b[8d");
+    assert_eq!(vte.grid.cursor.pos.row, 7);
 
     // HPA (move to column 15 using \x1b[15`):
-    parser.advance(&mut dispatcher, b"\x1b[15`");
-    assert_eq!(dispatcher.grid.cursor.pos.col, 14);
+    vte.feed(b"\x1b[15`");
+    assert_eq!(vte.grid.cursor.pos.col, 14);
 
     // CNL (Cursor Next Line 3 lines down, col 0: \x1b[3E):
-    parser.advance(&mut dispatcher, b"\x1b[3E");
-    assert_eq!(dispatcher.grid.cursor.pos.row, 10);
-    assert_eq!(dispatcher.grid.cursor.pos.col, 0);
+    vte.feed(b"\x1b[3E");
+    assert_eq!(vte.grid.cursor.pos.row, 10);
+    assert_eq!(vte.grid.cursor.pos.col, 0);
 
     // CPL (Cursor Preceding Line 2 lines up, col 0: \x1b[2F):
-    parser.advance(&mut dispatcher, b"\x1b[2F");
-    assert_eq!(dispatcher.grid.cursor.pos.row, 8);
-    assert_eq!(dispatcher.grid.cursor.pos.col, 0);
+    vte.feed(b"\x1b[2F");
+    assert_eq!(vte.grid.cursor.pos.row, 8);
+    assert_eq!(vte.grid.cursor.pos.col, 0);
 
     // CHT (Cursor Forward Tabulation 2 stops from col 0 -> col 16: \x1b[2I):
-    parser.advance(&mut dispatcher, b"\x1b[2I");
-    assert_eq!(dispatcher.grid.cursor.pos.col, 16);
+    vte.feed(b"\x1b[2I");
+    assert_eq!(vte.grid.cursor.pos.col, 16);
 
     // CBT (Cursor Backward Tabulation 1 stop -> col 8: \x1b[1Z):
-    parser.advance(&mut dispatcher, b"\x1b[1Z");
-    assert_eq!(dispatcher.grid.cursor.pos.col, 8);
+    vte.feed(b"\x1b[1Z");
+    assert_eq!(vte.grid.cursor.pos.col, 8);
 }
 
 #[test]
@@ -437,79 +446,54 @@ fn test_alternate_screen_resize_and_restore_cleanliness() {
     }
 }
 
-#[test]
-fn test_vte_wide_char_overwrite() {
-    let mut grid = PaneGrid::new(GridSize::new(40, 20), -1);
-    let mut scrollback = Buffer::new(100, 40).unwrap();
-    let mut viewport = Viewport::new(0, 0, 40, 20);
-    let mut status = ProgramStatus::new();
-
-    let mut parser = SmuxParser::new();
-    let mut dispatcher = VteDispatcher {
-        grid: &mut grid,
-        scrollback: &mut scrollback,
-        viewport: &mut viewport,
-        status_store: &mut status,
-    };
-
+#[rstest]
+fn test_vte_wide_char_overwrite(mut vte: TestVte) {
     // Print a wide char at col 0: Korean '가' (codepoint 0xAC00)
-    parser.advance(&mut dispatcher, "가".as_bytes());
-    assert_eq!(dispatcher.grid.screen.cells[0].codepoint, 0xAC00);
-    assert_eq!(dispatcher.grid.screen.cells[0].width, 2);
-    assert_eq!(dispatcher.grid.screen.cells[1].width, 0);
-    assert_eq!(dispatcher.grid.screen.cells[1].flags, 1); // Spacer
+    vte.feed("가".as_bytes());
+    assert_eq!(vte.grid.screen.cells[0].codepoint, 0xAC00);
+    assert_eq!(vte.grid.screen.cells[0].width, 2);
+    assert_eq!(vte.grid.screen.cells[1].width, 0);
+    assert_eq!(vte.grid.screen.cells[1].flags, 1); // Spacer
 
     // Overwrite col 0 with single char 'X'
-    parser.advance(&mut dispatcher, b"\rX");
-    assert_eq!(dispatcher.grid.screen.cells[0].codepoint, 'X' as u32);
-    assert_eq!(dispatcher.grid.screen.cells[0].width, 1);
+    vte.feed(b"\rX");
+    assert_eq!(vte.grid.screen.cells[0].codepoint, 'X' as u32);
+    assert_eq!(vte.grid.screen.cells[0].width, 1);
     // Spacer at col 1 must have been cleared!
-    assert_eq!(dispatcher.grid.screen.cells[1].flags, 0);
-    assert_eq!(dispatcher.grid.screen.cells[1].codepoint, 0);
+    assert_eq!(vte.grid.screen.cells[1].flags, 0);
+    assert_eq!(vte.grid.screen.cells[1].codepoint, 0);
 }
 
-#[test]
-fn test_vte_sgr_empty_param_reset_and_bce() {
-    let mut grid = PaneGrid::new(GridSize::new(40, 20), -1);
-    let mut scrollback = Buffer::new(100, 40).unwrap();
-    let mut viewport = Viewport::new(0, 0, 40, 20);
-    let mut status = ProgramStatus::new();
-
-    let mut parser = SmuxParser::new();
-    let mut dispatcher = VteDispatcher {
-        grid: &mut grid,
-        scrollback: &mut scrollback,
-        viewport: &mut viewport,
-        status_store: &mut status,
-    };
-
+#[rstest]
+fn test_vte_sgr_empty_param_reset_and_bce(mut vte: TestVte) {
     // 1. Set TrueColor BG (e.g. #27272E) and reverse video
-    parser.advance(&mut dispatcher, b"\x1b[7;48;2;39;39;46m");
+    vte.feed(b"\x1b[7;48;2;39;39;46m");
     assert_eq!(
-        dispatcher.grid.cursor.pen.attr & crate::term::pen::attr::REVERSE,
+        vte.grid.cursor.pen.attr & crate::term::pen::attr::REVERSE,
         crate::term::pen::attr::REVERSE
     );
     assert_eq!(
-        dispatcher.grid.cursor.pen.bg,
+        vte.grid.cursor.pen.bg,
         crate::term::pen::color::rgb(39, 39, 46)
     );
 
     // 2. Erase line (EL 0) should erase with active pen bg (BCE)
-    parser.advance(&mut dispatcher, b"\x1b[K");
-    let erased_cell = dispatcher.grid.screen.cells[0];
-    assert_eq!(erased_cell.bg_color, crate::term::pen::color::rgb(39, 39, 46));
+    vte.feed(b"\x1b[K");
+    assert_eq!(
+        vte.grid.screen.cells[0].bg_color,
+        crate::term::pen::color::rgb(39, 39, 46)
+    );
 
     // 3. Reset via empty \x1b[m (omitted parameter)
-    parser.advance(&mut dispatcher, b"\x1b[m");
-    assert_eq!(dispatcher.grid.cursor.pen, Pen::DEFAULT);
-    assert_eq!(dispatcher.grid.cursor.pen.bg, 0x0000_0000);
-    assert_eq!(dispatcher.grid.cursor.pen.attr, 0);
+    vte.feed(b"\x1b[m");
+    assert_eq!(vte.grid.cursor.pen, Pen::DEFAULT);
+    assert_eq!(vte.grid.cursor.pen.bg, 0x0000_0000);
+    assert_eq!(vte.grid.cursor.pen.attr, 0);
 
     // 4. Following EL should erase with default background (0)
-    dispatcher.grid.cursor.pos.col = 5;
-    parser.advance(&mut dispatcher, b"\x1b[K");
-    let reset_cell = dispatcher.grid.screen.cells[5];
-    assert_eq!(reset_cell.bg_color, 0x0000_0000);
+    vte.grid.cursor.pos.col = 5;
+    vte.feed(b"\x1b[K");
+    assert_eq!(vte.grid.screen.cells[5].bg_color, 0x0000_0000);
 }
 
 #[test]
