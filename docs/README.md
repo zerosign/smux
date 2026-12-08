@@ -1,27 +1,45 @@
-# smux Documentation
+# smux
 
-`smux` is a single-threaded, **non-persistent** Linux terminal multiplexer written in Rust (`calloop` + `rustix` + `portable_simd`), designed primarily around **foot** as its host terminal. Unlike `tmux` (which runs a persistent background server with attach/detach sessions), `smux` is a single-process, sessionless alternative focused strictly on fast tiling, tabs, and pane management.
+`smux` is a fast, single-process Linux terminal multiplexer written in Rust. It runs right on top of your existing terminal (tested best on **foot**, **rio**, and **alacritty**) and skips background daemons and session persistence in favor of low-latency tiling, tabs, and pane management.
+
+![smux preview](assets/snapshot.jpg)
 
 > [!WARNING]
-> This is mostly an AI-assisted project created while still learning parts of the codebase. While the core structure is understood, some low-level details may be missed or incomplete. That said, it has been in daily use for ~1 month and is quite stable in **foot** and **rio** in Linux (it's only being tested in Linux).
+> This is mostly an AI-assisted project built while exploring terminal internals. It has been my daily driver on Linux for ~1 month and is solid in everyday use, though some low-level corners are still evolving. Only Linux is supported/tested right now.
 
-## Index
+## What You Get
 
-| Document | Scope |
+| Feature | Supported | What it does |
+| :--- | :---: | :--- |
+| **Tiling & Splits** | Yes | Vertical/horizontal splits, flip split direction, swap sibling panes, and directional focus |
+| **Resize & Zoom** | Yes | Resize panes from the keyboard or by dragging dividers with the mouse, plus one-key pane zoom |
+| **Stash / Unstash** | Yes | Park a pane in the background without killing it, then restore it later as a split or tab |
+| **Tabs** | Yes | 1-row rectangular pill tabs at the **top** or **bottom**, rename tabs, jump with `1..9` or next/prev |
+| **Pane Switcher** | Yes | Interactive tree overlay showing tabs, splits, stashed panes, working directories, and status badges |
+| **Vi Copy Mode & Search** | Yes | Scrollback navigation, visual selection (`wl-copy` + OSC 52), `/` search, and bracketed paste |
+| **Mouse Support** | Yes | Click tabs, focus panes, drag dividers, select text, and forward mouse events to TUI apps |
+| **Customization** | Yes | `smux.toml` (7 built-in themes, custom hex tab/border colors, top/bottom bar) & `keybinds.toml` |
+| **Graphics & Modern VT** | Yes | Sixel, host-gated Kitty graphics, TrueColor, undercurl, synchronized output, and OSC notifications |
+| **Automation (IPC)** | Yes | Scriptable over a Unix socket (`$SMUX_SOCK`) |
+| **Persistent Attach/Detach** | No | Intentionally sessionless—detaching exits `smux` cleanly |
+| **Plugins / WASM** | No | Native Rust only |
+
+## How Fast Is It?
+
+Sequential `40×120` PTY and 5-terminal Wayland benchmarks (`master` @ `69e3241`) live in [BENCHMARKS.md](BENCHMARKS.md):
+
+- **Snappy typing & Neovim:** Raw key echo hits **54.4 µs** p50 (`tmux` `63.7 µs`, `zellij` `315.0 µs`), and interactive Neovim + LSP sits at **1,022.7 µs** p50 (`tmux` `1,212.5 µs`, `zellij` `2,107.9 µs`).
+- **Throughput:** Headless `vtebench` finishes `dense_cells` in **20.0 ms** (`zellij` `39.0 ms`, `tmux` `249.0 ms`), `medium_cells` in **9.0 ms**, `unicode` in **8.0 ms**, and `light_cells` in **4.0 ms**. Across `foot`, `alacritty`, `ghostty`, `kitty`, and `wezterm`, `smux` leads on every frame-diffable workload.
+- **Where it's still behind:** Regional `scrolling` sits around **286–298 ms** (`zellij` `235–265 ms`, `tmux` `316–334 ms`) due to row-movement cache misses.
+
+## Documentation Index
+
+| Document | Covers |
 | :--- | :--- |
-| [architecture.md](architecture.md) | Module layout, ownership contracts, `Session` / `Workspace` / `Display` / `PtySession` lifecycles |
-| [protocols.md](protocols.md) | VTE parser, wide-pair invariants, Sixel/Kitty graphics, OSC 7501/9/52/99, attention routing |
-| [rendering.md](rendering.md) | `Compositor`, `Display`, SIMD differential scan, `FrameScheduler` kinetic governor |
-| [layout-and-input.md](layout-and-input.md) | `BspArena` & `geom` algebra, keybinding trie, copy mode/selection, bracketed paste, clipboard |
-| [ipc.md](ipc.md) | Unix domain socket control plane (`$SMUX_SOCK`), wire commands, single-threaded dispatch |
-| [benchmarks.md](benchmarks.md) | `vtebench` A/B gate, 3-way comparison, PMU & `heaptrack` profiling |
-| [BENCHMARKS.md](BENCHMARKS.md) | Full `smux` vs `tmux` vs `zellij` and 5-terminal Wayland benchmark results |
-
-## Benchmark Summary
-
-Sequential `40×120` PTY and 5-terminal Wayland benchmarks (`master` @ `69e3241`) are recorded in [BENCHMARKS.md](BENCHMARKS.md):
-
-- **Typing & Neovim (+LSP) latency:** Raw PTY echo p50 is **54.4 µs** (`tmux` `63.7 µs`, `zellij` `315.0 µs`), and interactive Neovim + LSP p50 is **1,022.7 µs** (`tmux` `1,212.5 µs`, `zellij` `2,107.9 µs`) with the fewest instructions (`4.13B` vs `4.78B` / `6.26B`).
-- **Headless `vtebench` (`perf stat`):** `smux` leads on `dense_cells` (**20.0 ms** vs `39.0 ms` `zellij`, `249.0 ms` `tmux`), `medium_cells` (**9.0 ms**), `sync_medium_cells` (**9.0 ms**), `unicode` (**8.0 ms**), and `light_cells` (**4.0 ms**).
-- **5-terminal Wayland matrix (`foot`, `alacritty`, `ghostty`, `kitty`, `wezterm`):** `smux` is fastest across all 5 terminals on `cursor_motion`, `dense_cells`, `light_cells`, `medium_cells`, and `sync_medium_cells`—often beating bare terminals via dirty-cell diffing and frame batching.
-- **Known weak spot:** Regional `scrolling` sits at **286–298 ms** (`zellij` `235–265 ms`, `tmux` `316–334 ms`) due to cache misses (`IPC = 2.55`, `L1D_miss = 7.77%`, `LLC_miss = 8.46%`) rather than instruction count.
+| [architecture.md](architecture.md) | Module layout, ownership contracts, and session/pane lifecycles |
+| [protocols.md](protocols.md) | VTE parser, wide chars, Sixel/Kitty graphics, OSC protocols, and attention routing |
+| [rendering.md](rendering.md) | Compositor, SIMD row diffing, and frame pacing |
+| [layout-and-input.md](layout-and-input.md) | BSP split layout, keybinding trie, copy mode, paste, and clipboard |
+| [ipc.md](ipc.md) | Unix domain socket control plane (`$SMUX_SOCK`) |
+| [benchmarks.md](benchmarks.md) | How to run the `vtebench`, event-loop, and `perf` harnesses |
+| [BENCHMARKS.md](BENCHMARKS.md) | Full `smux` vs `tmux` vs `zellij` and 5-terminal benchmark tables |
