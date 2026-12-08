@@ -13,7 +13,9 @@ pub struct Theme {
 
     // Tab Bar (Row 0 or Bottom Row)
     pub tab_bar_bg: u32,
+    pub tab_active_bg: u32,
     pub tab_active_fg: u32,
+    pub tab_inactive_bg: u32,
     pub tab_inactive_fg: u32,
     pub tab_bullet: u32,
     pub tab_session_idx: u32,
@@ -60,6 +62,9 @@ impl Theme {
         } else {
             Self::tokyo_night()
         };
+        if let Some(content) = Self::read_config_file() {
+            theme.apply_overrides_from_toml(&content);
+        }
 
         // Check if user requested OLED black menu (e.g. oled_menu = true or menu_bg = "oled")
         if Self::read_config_oled_menu() {
@@ -125,29 +130,81 @@ impl Theme {
         false
     }
 
-    fn read_config_theme() -> Option<String> {
+    pub(crate) fn read_config_file() -> Option<String> {
         let home = std::env::var("HOME").ok()?;
         let candidates = [
             PathBuf::from(&home).join(".config/smux/smux.toml"),
             PathBuf::from(&home).join(".config/smux/config.toml"),
         ];
-
         for path in &candidates {
             if let Ok(content) = std::fs::read_to_string(path) {
-                for line in content.lines() {
-                    let trimmed = line.trim();
-                    if trimmed.starts_with("theme")
-                        && let Some((_, val)) = trimmed.split_once('=')
-                    {
-                        let name = val.trim().trim_matches('"').trim_matches('\'').trim();
-                        if !name.is_empty() {
-                            return Some(name.to_string());
-                        }
-                    }
+                return Some(content);
+            }
+        }
+        None
+    }
+
+    fn read_config_theme() -> Option<String> {
+        let content = Self::read_config_file()?;
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("theme")
+                && let Some((_, val)) = trimmed.split_once('=')
+            {
+                let name = val.trim().trim_matches('"').trim_matches('\'').trim();
+                if !name.is_empty() {
+                    return Some(name.to_string());
                 }
             }
         }
         None
+    }
+
+    #[must_use]
+    pub fn parse_color(val: &str) -> Option<u32> {
+        let s = val.trim().trim_matches('"').trim_matches('\'').trim();
+        if s.eq_ignore_ascii_case("default") {
+            return Some(color::DEFAULT_BG);
+        }
+        let hex = s.strip_prefix('#').unwrap_or(s);
+        if hex.len() == 6
+            && let (Ok(r), Ok(g), Ok(b)) = (
+                u8::from_str_radix(&hex[0..2], 16),
+                u8::from_str_radix(&hex[2..4], 16),
+                u8::from_str_radix(&hex[4..6], 16),
+            )
+        {
+            return Some(color::rgb(r, g, b));
+        }
+        None
+    }
+
+    pub fn apply_overrides_from_toml(&mut self, content: &str) {
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('[') {
+                continue;
+            }
+            let Some((k, v)) = trimmed.split_once('=') else {
+                continue;
+            };
+            let key = k.trim();
+            let Some(c) = Self::parse_color(v) else {
+                continue;
+            };
+            match key {
+                "tab_bar_bg" => self.tab_bar_bg = c,
+                "tab_active_bg" => self.tab_active_bg = c,
+                "tab_active_fg" => self.tab_active_fg = c,
+                "tab_inactive_bg" => self.tab_inactive_bg = c,
+                "tab_inactive_fg" => self.tab_inactive_fg = c,
+                "tab_bullet" => self.tab_bullet = c,
+                "border_active" => self.border_active = c,
+                "border_inactive" => self.border_inactive = c,
+                "attention_badge" => self.attention_badge = c,
+                _ => {}
+            }
+        }
     }
 
     /// `TokyoNight` Dark Palette (Default smux aesthetic)
@@ -158,7 +215,9 @@ impl Theme {
             border_active: color::rgb(0xc0, 0xca, 0xf5), // Silver/Blue (#c0caf5)
             border_inactive: color::rgb(0x3b, 0x42, 0x61), // Dark blue-gray (#3b4261)
             tab_bar_bg: color::DEFAULT_BG,
+            tab_active_bg: color::rgb(0x28, 0x34, 0x57),
             tab_active_fg: color::rgb(255, 255, 255),
+            tab_inactive_bg: color::rgb(0x1b, 0x1e, 0x2e),
             tab_inactive_fg: color::rgb(0x88, 0x88, 0x88),
             tab_bullet: color::rgb(0x8a, 0xe2, 0x34), // Vibrant green (#8ae234)
             tab_session_idx: color::rgb(0x88, 0x88, 0x88),
@@ -189,7 +248,9 @@ impl Theme {
             border_active: color::rgb(0x89, 0xb4, 0xfa), // Blue (#89b4fa)
             border_inactive: color::rgb(0x45, 0x47, 0x5a), // Surface1 (#45475a)
             tab_bar_bg: color::DEFAULT_BG,
+            tab_active_bg: color::rgb(0x31, 0x32, 0x44),
             tab_active_fg: color::rgb(0xcd, 0xd6, 0xf4), // Text (#cdd6f4)
+            tab_inactive_bg: color::rgb(0x18, 0x18, 0x25),
             tab_inactive_fg: color::rgb(0x6c, 0x70, 0x86), // Overlay0 (#6c7086)
             tab_bullet: color::rgb(0xa6, 0xe3, 0xa1),    // Green (#a6e3a1)
             tab_session_idx: color::rgb(0x7f, 0x84, 0x9c), // Subtext1 (#7f849c)
@@ -220,7 +281,9 @@ impl Theme {
             border_active: color::rgb(0xeb, 0xdb, 0xb2), // Light0 (#ebdbb2)
             border_inactive: color::rgb(0x50, 0x49, 0x45), // Dark2 (#504945)
             tab_bar_bg: color::DEFAULT_BG,
+            tab_active_bg: color::rgb(0x3c, 0x38, 0x36),
             tab_active_fg: color::rgb(0xfb, 0xf1, 0xc7), // Light0_hard (#fbf1c7)
+            tab_inactive_bg: color::rgb(0x28, 0x28, 0x28),
             tab_inactive_fg: color::rgb(0x92, 0x83, 0x74), // Gray (#928374)
             tab_bullet: color::rgb(0xb8, 0xbb, 0x26),    // Bright Green (#b8bb26)
             tab_session_idx: color::rgb(0xa8, 0x99, 0x84), // Gray light (#a89984)
@@ -251,7 +314,9 @@ impl Theme {
             border_active: color::rgb(0x88, 0xc0, 0xd0), // Frost Blue (#88c0d0)
             border_inactive: color::rgb(0x4c, 0x56, 0x6a), // Polar Night (#4c566a)
             tab_bar_bg: color::DEFAULT_BG,
+            tab_active_bg: color::rgb(0x43, 0x4c, 0x5e),
             tab_active_fg: color::rgb(0xec, 0xef, 0xf4), // Snow Storm (#eceff4)
+            tab_inactive_bg: color::rgb(0x2e, 0x34, 0x40),
             tab_inactive_fg: color::rgb(0x4c, 0x56, 0x6a),
             tab_bullet: color::rgb(0xa3, 0xbe, 0x8c), // Aurora Green (#a3be8c)
             tab_session_idx: color::rgb(0xd8, 0xde, 0xe9),
@@ -282,7 +347,9 @@ impl Theme {
             border_active: color::ansi(7),   // ANSI White / Default
             border_inactive: color::ansi(8), // ANSI Bright Black / Dim
             tab_bar_bg: color::DEFAULT_BG,
+            tab_active_bg: color::ansi(4),
             tab_active_fg: color::DEFAULT_FG,
+            tab_inactive_bg: color::ansi(0),
             tab_inactive_fg: color::ansi(8),
             tab_bullet: color::ansi(2), // ANSI Green
             tab_session_idx: color::ansi(8),
@@ -313,7 +380,9 @@ impl Theme {
             border_active: color::rgb(0x00, 0x55, 0xff), // Royal blue (#0055ff)
             border_inactive: color::rgb(0xcc, 0xcc, 0xcc), // Light gray border (#cccccc)
             tab_bar_bg: color::DEFAULT_BG,
+            tab_active_bg: color::rgb(0xdc, 0xe6, 0xf7),
             tab_active_fg: color::rgb(0x1a, 0x1a, 0x1a), // Dark text (#1a1a1a)
+            tab_inactive_bg: color::rgb(0xee, 0xee, 0xee),
             tab_inactive_fg: color::rgb(0x77, 0x77, 0x77),
             tab_bullet: color::rgb(0x22, 0x86, 0x3a), // Green (#22863a)
             tab_session_idx: color::rgb(0x77, 0x77, 0x77),
@@ -344,7 +413,9 @@ impl Theme {
             border_active: color::rgb(0xc0, 0xca, 0xf5),
             border_inactive: color::rgb(0x22, 0x22, 0x22),
             tab_bar_bg: color::DEFAULT_BG,
+            tab_active_bg: color::rgb(0x28, 0x34, 0x57),
             tab_active_fg: color::rgb(255, 255, 255),
+            tab_inactive_bg: color::rgb(0x12, 0x12, 0x12),
             tab_inactive_fg: color::rgb(0x66, 0x66, 0x66),
             tab_bullet: color::rgb(0x9e, 0xce, 0x6a),
             tab_session_idx: color::rgb(0x66, 0x66, 0x66),
@@ -379,5 +450,21 @@ impl Theme {
             "ansi" | "default" | "transparent" => Some(Self::ansi_default()),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn theme_toml_hex_overrides_update_tab_colors() {
+        let mut theme = Theme::tokyo_night();
+        theme.apply_overrides_from_toml(
+            "tab_active_bg = \"#112233\"\ntab_inactive_bg = '#445566'\ntab_bar_bg = \"default\"\n",
+        );
+        assert_eq!(theme.tab_active_bg, color::rgb(0x11, 0x22, 0x33));
+        assert_eq!(theme.tab_inactive_bg, color::rgb(0x44, 0x55, 0x66));
+        assert_eq!(theme.tab_bar_bg, color::DEFAULT_BG);
     }
 }

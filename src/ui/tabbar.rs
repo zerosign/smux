@@ -70,6 +70,40 @@ impl TabBarPosition {
         let screen = Rect::new(0, 0, cells(screen.width), cells(screen.height));
         ScreenLayout::with_chrome(screen, self.edge(), 1)
     }
+
+    /// Parses `"top"` / `"bottom"` from `$SMUX_TAB_BAR` or `tab_bar_position` in `smux.toml`.
+    #[must_use]
+    pub fn from_env_or_config() -> Self {
+        if let Ok(env_pos) = std::env::var("SMUX_TAB_BAR")
+            && let Some(pos) = Self::parse(&env_pos)
+        {
+            return pos;
+        }
+        if let Some(content) = Theme::read_config_file() {
+            for line in content.lines() {
+                let trimmed = line.trim();
+                if trimmed.starts_with("tab_bar_position")
+                    && let Some((_, val)) = trimmed.split_once('=')
+                    && let Some(pos) = Self::parse(val)
+                {
+                    return pos;
+                }
+            }
+        }
+        Self::Bottom
+    }
+
+    #[must_use]
+    pub fn parse(val: &str) -> Option<Self> {
+        let s = val.trim().trim_matches('"').trim_matches('\'').trim();
+        if s.eq_ignore_ascii_case("top") {
+            Some(Self::Top)
+        } else if s.eq_ignore_ascii_case("bottom") {
+            Some(Self::Bottom)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -195,8 +229,9 @@ impl TabBar {
         screen_cols: u16,
     ) {
         const ACTIVE_PREFIX: &str = "● "; // width measured, never assumed
-        const TAB_GAP_COLS: u16 = 2;
-        const FALLBACK_START_COL: u16 = 2;
+        const TAB_PAD_COLS: usize = 2; // 1 cell left + 1 cell right padding per tab rectangle
+        const TAB_GAP_COLS: u16 = 1;
+        const FALLBACK_START_COL: u16 = 1;
 
         self.items.clear();
         self.active_idx = active_idx;
@@ -221,7 +256,7 @@ impl TabBar {
                 };
                 // " " + the actual glyph width (⚠ and ⏳ are not the same).
                 let badge = tabs[idx].2.map_or(0, |g| 1 + crate::term::cell::char_cells(g));
-                text_cells(label) + extra + badge
+                TAB_PAD_COLS + text_cells(label) + extra + badge
             })
             .map(cells)
             .collect();
@@ -263,18 +298,13 @@ impl TabBar {
     }
 
     #[inline]
-    fn paint_badge(cursor: &mut RowCursor<'_>, item: &TabItem, theme: &Theme) {
+    fn paint_badge(cursor: &mut RowCursor<'_>, item: &TabItem, bg: u32, theme: &Theme) {
         if let Some(glyph) = item.badge {
-            cursor.write_str(
-                " ",
-                crate::term::pen::color::DEFAULT_FG_UI,
-                theme.tab_bar_bg,
-                false,
-            );
+            cursor.write_str(" ", crate::term::pen::color::DEFAULT_FG_UI, bg, false);
             cursor.write_str(
                 glyph.encode_utf8(&mut [0u8; 4]),
                 theme.attention_badge,
-                theme.tab_bar_bg,
+                bg,
                 true,
             );
         }
@@ -326,27 +356,27 @@ impl Widget for TabBar {
         }
 
         for item in &self.items {
+            let active = item.tab_idx == self.active_idx;
+            let (fg, bg, bold) = if active {
+                (theme.tab_active_fg, theme.tab_active_bg, true)
+            } else {
+                (theme.tab_inactive_fg, theme.tab_inactive_bg, false)
+            };
+            let end_col = (item.end_col as usize).min(screen.width);
             let mut cursor = RowCursor::new(
                 front_bar,
-                ColSpan::new(item.start_col as usize, screen.width),
+                ColSpan::new(item.start_col as usize, end_col),
             );
-            let active = item.tab_idx == self.active_idx;
-            let (fg, bold) = if active {
-                (theme.tab_active_fg, true)
-            } else {
-                (theme.tab_inactive_fg, false)
-            };
+            // Left padding cell of the rectangular tab pill
+            cursor.write_str(" ", fg, bg, bold);
             if active {
-                cursor.write_str("●", theme.tab_bullet, theme.tab_bar_bg, true);
-                cursor.write_str(
-                    " ",
-                    crate::term::pen::color::DEFAULT_FG_UI,
-                    theme.tab_bar_bg,
-                    false,
-                );
+                cursor.write_str("●", theme.tab_bullet, bg, true);
+                cursor.write_str(" ", fg, bg, false);
             }
-            cursor.write_str(&item.title, fg, theme.tab_bar_bg, bold);
-            Self::paint_badge(&mut cursor, item, theme);
+            cursor.write_str(&item.title, fg, bg, bold);
+            Self::paint_badge(&mut cursor, item, bg, theme);
+            // Right padding cell(s) to close the rectangle cleanly
+            cursor.fill(bg);
         }
     }
 }
@@ -463,4 +493,33 @@ fn test_tabbar_attention_badges() {
             .any(|c| c.codepoint == '⚠' as u32 && c.fg_color == theme.attention_badge),
         "badge painted with attention color"
     );
+}
+
+#[test]
+fn test_tabbar_rectangular_pills_and_top_bottom_position() {
+    let theme = Theme::tokyo_night();
+    let mut bar = TabBar::new(TabBarPosition::Top);
+    assert_eq!(TabBarPosition::parse("top"), Some(TabBarPosition::Top));
+    assert_eq!(TabBarPosition::parse("\"bottom\""), Some(TabBarPosition::Bottom));
+
+    let tabs = [(1, "one", None), (2, "two", None)];
+    bar.layout_tabs(&tabs, 0, 80);
+    let mut comp = Compositor::new(80, 10);
+    bar.draw(&mut comp, &theme);
+
+    let top_row = comp.front_row(0);
+    let t0_s = bar.items[0].start_col as usize;
+    let t0_e = bar.items[0].end_col as usize;
+    let t1_s = bar.items[1].start_col as usize;
+    let t1_e = bar.items[1].end_col as usize;
+    // Active tab pill uses tab_active_bg across its full rectangle
+    assert!(top_row[t0_s..t0_e]
+        .iter()
+        .all(|c| c.bg_color == theme.tab_active_bg));
+    // Inactive tab pill uses tab_inactive_bg across its full rectangle
+    assert!(top_row[t1_s..t1_e]
+        .iter()
+        .all(|c| c.bg_color == theme.tab_inactive_bg));
+    // Gap between pills keeps tab_bar_bg
+    assert_eq!(top_row[t0_e].bg_color, theme.tab_bar_bg);
 }

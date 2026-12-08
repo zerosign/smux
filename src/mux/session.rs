@@ -185,7 +185,7 @@ impl Session {
             compositor,
             display: Display::new(stdout_fd),
             loop_handle,
-            tab_bar: TabBar::new(TabBarPosition::Bottom),
+            tab_bar: TabBar::new(TabBarPosition::from_env_or_config()),
             host: HostInfo::detect(sock_path),
             should_exit: false,
             clipboard: crate::input::clipboard::Clipboard::default(),
