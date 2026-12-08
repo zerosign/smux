@@ -398,10 +398,10 @@ impl<'a> RowCursor<'a> {
 
     #[inline]
     pub fn fill(&mut self, bg: u32) {
-        let white = crate::term::pen::color::rgb(255, 255, 255);
-        while self.col < self.end_col {
-            self.row[self.col] = TerminalCell::new(' ', white, bg);
-            self.col += 1;
+        if self.col < self.end_col {
+            let white = crate::term::pen::color::rgb(255, 255, 255);
+            self.row[self.col..self.end_col].fill(TerminalCell::new(' ', white, bg));
+            self.col = self.end_col;
         }
     }
 }

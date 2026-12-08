@@ -13,17 +13,9 @@ use crate::ui::tabbar::TabBarAction;
 
 #[inline]
 fn has_decckm_toggle(bytes: &[u8]) -> bool {
-    let mut i = 0;
-    while i + 2 < bytes.len() {
-        if bytes[i] == 0x1b && bytes[i + 1] == b'[' {
-            match bytes[i + 2] {
-                b'A' | b'B' | b'C' | b'D' | b'H' | b'F' => return true,
-                _ => {}
-            }
-        }
-        i += 1;
-    }
-    false
+    bytes
+        .windows(3)
+        .any(|w| matches!(w, [0x1b, b'[', b'A' | b'B' | b'C' | b'D' | b'H' | b'F']))
 }
 
 #[inline]
@@ -34,22 +26,17 @@ pub fn rewrite_decckm_keys(bytes: &[u8], cursor_key_mode: bool) -> std::borrow::
     }
 
     let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if i + 2 < bytes.len() && bytes[i] == 0x1b && bytes[i + 1] == b'[' {
-            match bytes[i + 2] {
-                b'A' | b'B' | b'C' | b'D' | b'H' | b'F' => {
-                    out.push(0x1b);
-                    out.push(b'O');
-                    out.push(bytes[i + 2]);
-                    i += 3;
-                    continue;
-                }
-                _ => {}
-            }
+    let mut rest = bytes;
+    while let Some((&b, tail)) = rest.split_first() {
+        if b == 0x1b
+            && let [b'[', dir @ (b'A' | b'B' | b'C' | b'D' | b'H' | b'F'), next @ ..] = tail
+        {
+            out.extend_from_slice(&[0x1b, b'O', *dir]);
+            rest = next;
+        } else {
+            out.push(b);
+            rest = tail;
         }
-        out.push(bytes[i]);
-        i += 1;
     }
     std::borrow::Cow::Owned(out)
 }
