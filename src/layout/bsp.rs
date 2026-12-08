@@ -711,14 +711,16 @@ impl<T: Copy + Eq> BspArena<T> {
         self.first_leaf(parent_idx)
     }
 
+    fn parent_of(&self, node_idx: NodeId) -> Option<NodeId> {
+        let p = self.nodes.get(node_idx)?.parent();
+        (p != NULL_NODE && p < self.nodes.len()).then_some(p)
+    }
+
     /// Returns the immediate parent split axis for `target`, if any.
     #[must_use]
     pub fn parent_split_axis(&self, target: T) -> Option<SplitAxis> {
         let leaf_idx = self.find_leaf(target)?;
-        let parent_idx = self.nodes[leaf_idx].parent();
-        if parent_idx == NULL_NODE || parent_idx >= self.nodes.len() {
-            return None;
-        }
+        let parent_idx = self.parent_of(leaf_idx)?;
         match self.nodes[parent_idx] {
             BspNode::Split { axis, .. } => Some(axis),
             _ => None,
@@ -735,10 +737,9 @@ impl<T: Copy + Eq> BspArena<T> {
         let leaf_idx = self
             .find_leaf(target)
             .ok_or(BspError::TargetNotFound(target))?;
-        let parent_idx = self.nodes[leaf_idx].parent();
-        if parent_idx == NULL_NODE || parent_idx >= self.nodes.len() {
-            return Err(BspError::NoParentSplit(target));
-        }
+        let parent_idx = self
+            .parent_of(leaf_idx)
+            .ok_or(BspError::NoParentSplit(target))?;
 
         if let BspNode::Split {
             axis,
@@ -790,10 +791,9 @@ impl<T: Copy + Eq> BspArena<T> {
         let leaf_idx = self
             .find_leaf(target)
             .ok_or(BspError::TargetNotFound(target))?;
-        let parent_idx = self.nodes[leaf_idx].parent();
-        if parent_idx == NULL_NODE || parent_idx >= self.nodes.len() {
-            return Err(BspError::NoParentSplit(target));
-        }
+        let parent_idx = self
+            .parent_of(leaf_idx)
+            .ok_or(BspError::NoParentSplit(target))?;
 
         if let BspNode::Split {
             axis,
@@ -941,14 +941,7 @@ impl<T: Copy + Eq> BspArena<T> {
         };
 
         let mut curr = leaf_idx;
-        while let Some(parent_idx) = {
-            let p = self.nodes[curr].parent();
-            if p != NULL_NODE && p < self.nodes.len() {
-                Some(p)
-            } else {
-                None
-            }
-        } {
+        while let Some(parent_idx) = self.parent_of(curr) {
             if let BspNode::Split {
                 axis, ratio, rect, ..
             } = self.nodes[parent_idx]
