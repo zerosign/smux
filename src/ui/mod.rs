@@ -1,3 +1,4 @@
+pub mod builtin;
 pub mod compositor;
 pub mod scheduler;
 pub mod simd;
