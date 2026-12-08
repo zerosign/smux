@@ -5,12 +5,44 @@ use crate::layout::bsp::{Pos, Rect};
 use crate::layout::geom::cells;
 use crate::mux::attention;
 use crate::mux::osc_7501::Attention;
+use crate::mux::pane::Pane;
 use crate::mux::session::{InteractionMode, Session};
 use crate::term::cursor::{CursorShape, CursorStyle};
-use crate::ui::compositor::{FrameTx, Widget};
+use crate::ui::compositor::{Compositor, FrameTx, Widget};
 use crate::ui::simd::RenderExtras;
 use crate::ui::tabbar::{BarPass, ChromeOverlay};
 use crate::vte::{HostEvent, HostMirrors};
+
+fn highlight_pane_selection(
+    pane: &Pane,
+    clipped: Rect,
+    compositor: &mut Compositor,
+    bg: u32,
+    fg: u32,
+) {
+    let Some(sel) = pane.selection() else {
+        return;
+    };
+    let x0 = clipped.x as usize;
+    let w = clipped.width as usize;
+    let inner_h = clipped.height as usize;
+    for r in 0..inner_h {
+        let line = pane.abs_line(r);
+        let Some((c_start, c_end)) = sel.col_range(line, w) else {
+            continue;
+        };
+        let (c_start, c_end) = {
+            let cells = pane.line_cells(line);
+            let (s, e) = crate::term::cell::pair_closed_cols(cells, c_start, c_end);
+            (s.min(w), e.min(w))
+        };
+        if c_start >= c_end || c_start >= w {
+            continue;
+        }
+        let screen_r = clipped.y as usize + r;
+        compositor.highlight_span(screen_r, x0 + c_start..x0 + c_end, bg, fg);
+    }
+}
 
 impl Session {
     fn render_tab_bar(&mut self) {
@@ -120,7 +152,8 @@ impl Session {
                 }
             }
             pane.clear_damage();
-            pane.highlight_selection(
+            highlight_pane_selection(
+                pane,
                 clipped,
                 &mut self.compositor,
                 self.theme.selection_bg,
@@ -129,8 +162,11 @@ impl Session {
         }
 
         if !is_single_pane {
-            self.compositor
-                .draw_split_dividers(active_tab.bsp_arena(), active_pane_id, &self.theme);
+            active_tab
+                .bsp_arena()
+                .for_each_split_line(active_pane_id, |line| {
+                    line.draw(&mut self.compositor, &self.theme);
+                });
         }
 
         if let InteractionMode::Switcher(ref mut tree) = self.interaction

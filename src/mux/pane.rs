@@ -8,7 +8,7 @@ use crate::layout::bsp::{CellPx, GridPos, Rect};
 use crate::mux::osc_7501::ProgramStatus;
 use crate::term::cell::TerminalCell;
 use crate::term::ring::Buffer;
-use crate::ui::compositor::{Compositor, Viewport};
+use crate::ui::compositor::Viewport;
 use crate::vte::{PaneGrid, VteDispatcher};
 
 pub struct Pane {
@@ -76,6 +76,13 @@ impl Pane {
         if self.grid.modes().focus_reporting() {
             let seq: &[u8] = if focused { b"\x1b[I" } else { b"\x1b[O" };
             let _ = rustix::io::write(&self.pty.master, seq);
+        }
+    }
+
+    pub fn apply_color_scheme(&mut self, scheme: crate::vte::host::ColorScheme) {
+        *self.grid.host_mut().color_scheme_mut() = scheme;
+        if self.grid.modes().color_scheme_reporting() {
+            let _ = rustix::io::write(&self.pty.master, scheme.dsr_notification());
         }
     }
 
@@ -271,20 +278,6 @@ impl Pane {
         lines.join("\n")
     }
 
-    #[must_use]
-    pub fn selected_cells(&self, sel: Selection) -> Vec<TerminalCell> {
-        let mut res = Vec::new();
-        for abs_line in sel.start.line..=sel.end.line {
-            let row_cells = self.line_cells(abs_line);
-            let (col_start, col_end) = sel.col_range(abs_line, row_cells.len()).unwrap_or((0, 0));
-
-            if col_start < col_end && col_start < row_cells.len() {
-                res.extend_from_slice(&row_cells[col_start..col_end]);
-            }
-        }
-        res
-    }
-
     /// Starts a mouse drag selection at 1-based screen `(col, row)`.
     pub fn begin_selection(&mut self, col: u16, row: u16) {
         let local = self.bound().screen_1based_to_local(col, row);
@@ -294,8 +287,8 @@ impl Pane {
         let cm = self
             .copy_mode
             .get_or_insert_with(|| CopyModeState::new(local.col, local.row));
-        cm.set_cursor(GridPos::new(local_col, local.row));
-        cm.set_anchor(BufferPos::new(local_col, abs_line));
+        *cm.cursor_mut() = GridPos::new(local_col, local.row);
+        *cm.anchor_mut() = Some(BufferPos::new(local_col, abs_line));
         self.viewport.mark_damaged();
     }
 
@@ -314,8 +307,9 @@ impl Pane {
         let cm = self
             .copy_mode
             .get_or_insert_with(|| CopyModeState::new(local.col, local.row));
-        cm.set_cursor(GridPos::new(local.col, local.row));
-        cm.ensure_anchor(BufferPos::new(local.col, abs_line));
+        *cm.cursor_mut() = GridPos::new(local.col, local.row);
+        cm.anchor_mut()
+            .get_or_insert(BufferPos::new(local.col, abs_line));
         self.viewport.mark_damaged();
     }
 
@@ -330,7 +324,7 @@ impl Pane {
                     copied = Some(text);
                 }
             } else if !is_live && let Some(cm) = &mut self.copy_mode {
-                cm.clear_anchor();
+                *cm.anchor_mut() = None;
                 self.viewport.mark_damaged();
             }
         }
@@ -385,37 +379,6 @@ impl Pane {
                 bytes: total,
                 yielded: reads == max_reads,
             }
-        }
-    }
-
-    pub(crate) fn highlight_selection(
-        &self,
-        clipped: Rect,
-        compositor: &mut Compositor,
-        bg: u32,
-        fg: u32,
-    ) {
-        let Some(sel) = self.selection() else {
-            return;
-        };
-        let x0 = clipped.x as usize;
-        let w = clipped.width as usize;
-        let inner_h = clipped.height as usize;
-        for r in 0..inner_h {
-            let line = self.abs_line(r);
-            let Some((c_start, c_end)) = sel.col_range(line, w) else {
-                continue;
-            };
-            let (c_start, c_end) = {
-                let cells = self.line_cells(line);
-                let (s, e) = crate::term::cell::pair_closed_cols(cells, c_start, c_end);
-                (s.min(w), e.min(w))
-            };
-            if c_start >= c_end || c_start >= w {
-                continue;
-            }
-            let screen_r = clipped.y as usize + r;
-            compositor.highlight_span(screen_r, x0 + c_start..x0 + c_end, bg, fg);
         }
     }
 }

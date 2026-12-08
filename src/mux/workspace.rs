@@ -178,20 +178,12 @@ impl Workspace {
         any_pending
     }
 
-    pub fn apply_theme(&mut self, is_light: bool) {
-        let notif = if is_light {
-            b"\x1b[?997;2n"
-        } else {
-            b"\x1b[?997;1n"
-        };
+    pub fn apply_theme(&mut self, scheme: crate::vte::host::ColorScheme) {
         for tab in &mut self.tabs {
-            tab.apply_theme(is_light, notif);
+            tab.apply_theme(scheme);
         }
         for stashed in self.stashed.values_mut() {
-            stashed.pane.grid.host_mut().set_light_theme(is_light);
-            if stashed.pane.grid.modes().color_scheme_reporting() {
-                let _ = rustix::io::write(&stashed.pane.pty.master, notif);
-            }
+            stashed.pane.apply_color_scheme(scheme);
         }
     }
 
@@ -404,7 +396,7 @@ impl Workspace {
     /// Swaps the active pane with its immediate sibling in the split tree.
     ///
     /// # Errors
-    /// Returns an error string if there is no active pane or [`BspArena::swap_sibling_panes`] fails.
+    /// Returns an error string if there is no active pane or [`BspArena::swap_sibling`] fails.
     pub fn swap_pane(&mut self) -> Result<u32, String> {
         self.active_tab_mut().swap_pane()
     }

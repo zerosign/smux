@@ -1021,11 +1021,7 @@ impl<V: VteViewport> VteDispatcher<'_, V> {
             b'n' => {
                 let code = params.get(0, 0);
                 if is_private && code == 996 {
-                    let scheme = if self.grid.host.is_light_theme() {
-                        2
-                    } else {
-                        1
-                    };
+                    let scheme = self.grid.host.color_scheme() as u8;
                     let response = format!("\x1b[?997;{scheme}n");
                     self.write_pty_response(response.as_bytes());
                 } else if code == 5 {

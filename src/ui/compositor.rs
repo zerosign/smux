@@ -1,4 +1,4 @@
-use crate::layout::bsp::{BspArena, GridPos, GridSize, Rect, SplitAxis};
+use crate::layout::bsp::{GridPos, GridSize, Rect, SplitAxis, SplitLine};
 use crate::term::cell::TerminalCell;
 use crate::term::damage::DamageTracker;
 use crate::layout::geom::{cells, param_count};
@@ -298,41 +298,42 @@ impl Compositor {
         self.damage.mark_row(screen_r);
     }
 
-    pub fn draw_split_dividers(
-        &mut self,
-        bsp: &BspArena,
-        active_pane_id: u32,
-        theme: &crate::ui::theme::Theme,
-    ) {
+    /// Fills `rect` (clipped to the screen) with `cell`, marking only rows that changed.
+    pub fn fill_rect_diff(&mut self, rect: Rect, cell: TerminalCell) {
         let screen = Rect::new(0, 0, cells(self.cols), cells(self.rows));
-        bsp.for_each_divider(active_pane_id, |div| {
-            let clipped = div.rect.clip(screen);
-            let fg = if div.is_active {
-                theme.border_active
-            } else {
-                theme.border_inactive
-            };
-            let glyph = match div.axis {
-                SplitAxis::Vertical => '│',
-                SplitAxis::Horizontal => '─',
-            };
-            let cell = TerminalCell::new(glyph, fg, crate::term::pen::color::DEFAULT_BG);
-            for r in clipped.y as usize..clipped.bottom() as usize {
-                let c0 = clipped.x as usize;
-                let c1 = clipped.right() as usize;
-                let row = &mut self.front_row_mut(r)[c0..c1];
-                let mut row_dirty = false;
-                for dst in row {
-                    if *dst != cell {
-                        *dst = cell;
-                        row_dirty = true;
-                    }
-                }
-                if row_dirty {
-                    self.damage.mark_row(r);
+        let clipped = rect.clip(screen);
+        for r in clipped.y as usize..clipped.bottom() as usize {
+            let c0 = clipped.x as usize;
+            let c1 = clipped.right() as usize;
+            let row = &mut self.front_row_mut(r)[c0..c1];
+            let mut row_dirty = false;
+            for dst in row {
+                if *dst != cell {
+                    *dst = cell;
+                    row_dirty = true;
                 }
             }
-        });
+            if row_dirty {
+                self.damage.mark_row(r);
+            }
+        }
+    }
+}
+
+impl SplitLine {
+    /// Renders this split border line into `compositor` using `theme` colors.
+    pub fn draw(&self, compositor: &mut Compositor, theme: &crate::ui::theme::Theme) {
+        let fg = if self.is_active {
+            theme.border_active
+        } else {
+            theme.border_inactive
+        };
+        let glyph = match self.axis {
+            SplitAxis::Vertical => '│',
+            SplitAxis::Horizontal => '─',
+        };
+        let cell = TerminalCell::new(glyph, fg, crate::term::pen::color::DEFAULT_BG);
+        compositor.fill_rect_diff(self.rect, cell);
     }
 }
 
@@ -676,8 +677,8 @@ mod tests {
 
     #[test]
     fn draw_split_dividers_skips_damage_when_unchanged() {
-        let mut bsp = BspArena::new(1, Rect::new(0, 0, 11, 4));
-        bsp.split_pane(
+        let mut bsp = crate::layout::bsp::BspArena::new(1, Rect::new(0, 0, 11, 4));
+        bsp.split(
             1,
             2,
             SplitAxis::Vertical,
@@ -688,11 +689,11 @@ mod tests {
 
         let mut comp = Compositor::new(11, 4);
         comp.clear_damage();
-        comp.draw_split_dividers(&bsp, 1, &theme);
+        bsp.for_each_split_line(1, |line| line.draw(&mut comp, &theme));
         assert_ne!(comp.damage.mask, [0; 4]);
 
         comp.clear_damage();
-        comp.draw_split_dividers(&bsp, 1, &theme);
+        bsp.for_each_split_line(1, |line| line.draw(&mut comp, &theme));
         assert_eq!(comp.damage.mask, [0; 4]);
     }
 }

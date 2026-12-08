@@ -24,6 +24,26 @@ pub enum HostEvent {
     Sixel { pos: GridPos, data: Vec<u8> },
 }
 
+/// Outer/pane color scheme reported to DEC `?996n` / `?997n` queries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum ColorScheme {
+    #[default]
+    Dark = 1,
+    Light = 2,
+}
+
+impl ColorScheme {
+    #[inline]
+    #[must_use]
+    pub const fn dsr_notification(self) -> &'static [u8] {
+        match self {
+            Self::Dark => b"\x1b[?997;1n",
+            Self::Light => b"\x1b[?997;2n",
+        }
+    }
+}
+
 /// Host-terminal & UI metadata emitted/tracked per pane (OSC titles, CWD, progress, Sixel, APC).
 #[derive(Default)]
 pub struct HostBridge {
@@ -33,7 +53,7 @@ pub struct HostBridge {
     osc9_progress: Option<(u8, u8)>,
     pointer_shape: Option<String>,
     pending_events: Vec<HostEvent>,
-    is_light_theme: bool,
+    color_scheme: ColorScheme,
     /// Pane-local Sixel lifecycle: emitted/clear latches and the host-covered
     /// cell rect, consolidated on one state machine (docs/63).
     sixel: crate::vte::sixel::SixelState,
@@ -230,12 +250,12 @@ impl HostBridge {
     }
     #[inline]
     #[must_use]
-    pub fn is_light_theme(&self) -> bool {
-        self.is_light_theme
+    pub const fn color_scheme(&self) -> ColorScheme {
+        self.color_scheme
     }
     #[inline]
-    pub fn set_light_theme(&mut self, is_light: bool) {
-        self.is_light_theme = is_light;
+    pub fn color_scheme_mut(&mut self) -> &mut ColorScheme {
+        &mut self.color_scheme
     }
     #[inline]
     pub fn drain_events(&mut self) -> std::vec::Drain<'_, HostEvent> {
@@ -249,8 +269,8 @@ impl HostBridge {
     }
 
     #[cfg(test)]
-    pub(crate) fn set_cwd(&mut self, cwd: Option<PathBuf>) {
-        self.cwd = cwd;
+    pub(crate) fn cwd_mut(&mut self) -> &mut Option<PathBuf> {
+        &mut self.cwd
     }
 
     #[cfg(test)]
@@ -267,9 +287,9 @@ impl HostBridge {
     }
 
     pub fn clear_on_reset(&mut self) {
-        let is_light = self.is_light_theme;
+        let color_scheme = self.color_scheme;
         *self = Self::default();
-        self.is_light_theme = is_light;
+        self.color_scheme = color_scheme;
     }
 }
 

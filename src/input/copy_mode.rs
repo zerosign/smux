@@ -94,31 +94,14 @@ impl CopyModeState {
     }
 
     #[inline]
-    pub fn set_cursor(&mut self, pos: GridPos) {
-        self.cursor = pos;
-    }
-
-    #[inline]
     #[must_use]
     pub const fn anchor(&self) -> Option<BufferPos> {
         self.anchor
     }
 
     #[inline]
-    pub fn set_anchor(&mut self, pos: BufferPos) {
-        self.anchor = Some(pos);
-    }
-
-    #[inline]
-    pub fn ensure_anchor(&mut self, pos: BufferPos) {
-        if self.anchor.is_none() {
-            self.anchor = Some(pos);
-        }
-    }
-
-    #[inline]
-    pub fn clear_anchor(&mut self) {
-        self.anchor = None;
+    pub fn anchor_mut(&mut self) -> &mut Option<BufferPos> {
+        &mut self.anchor
     }
 
     #[inline]
@@ -383,13 +366,13 @@ impl Pane {
                     if let Some(cm) = self.copy_mode() {
                         if cm.anchor().is_some() {
                             if let Some(cm) = self.copy_mode_mut() {
-                                cm.clear_anchor();
+                                *cm.anchor_mut() = None;
                             }
                         } else {
                             let cursor = cm.cursor();
                             let abs_line = self.abs_line(cursor.row);
                             if let Some(cm) = self.copy_mode_mut() {
-                                cm.set_anchor(BufferPos::new(cursor.col, abs_line));
+                                *cm.anchor_mut() = Some(BufferPos::new(cursor.col, abs_line));
                             }
                         }
                         rendered = true;
@@ -449,7 +432,7 @@ mod tests {
         state.move_down(24);
         assert_eq!(state.cursor().row, 10);
 
-        state.set_anchor(BufferPos::new(5, 10));
+        *state.anchor_mut() = Some(BufferPos::new(5, 10));
         assert_eq!(state.anchor(), Some(BufferPos::new(5, 10)));
         assert_eq!(
             state.selection(10),

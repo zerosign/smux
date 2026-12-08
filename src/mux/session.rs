@@ -743,7 +743,7 @@ impl Session {
     /// Swap the active pane with its immediate sibling in the split tree.
     ///
     /// # Errors
-    /// Returns an error string if there is no active pane or [`BspArena::swap_sibling_panes`] fails.
+    /// Returns an error string if there is no active pane or [`BspArena::swap_sibling`] fails.
     pub fn swap_pane(&mut self) -> Result<(), String> {
         let target_pane_id = self.workspace.swap_pane()?;
         self.apply_layout_effect(LayoutEffect::TabGeometry(self.workspace.active_tab_idx()));

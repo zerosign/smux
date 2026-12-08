@@ -400,9 +400,13 @@ impl Session {
         let Some(t) = Theme::from_name(name) else {
             return r#"{"status":"error","message":"unknown theme name"}"#.to_string();
         };
-        let is_light = t.name == "light";
+        let scheme = if t.name == "light" {
+            crate::vte::host::ColorScheme::Light
+        } else {
+            crate::vte::host::ColorScheme::Dark
+        };
         self.theme = t;
-        self.workspace.apply_theme(is_light);
+        self.workspace.apply_theme(scheme);
         self.invalidate_all();
         self.needs_render = true;
         format!(r#"{{"status":"ok","theme":"{}"}}"#, self.theme.name)

@@ -153,7 +153,7 @@ impl Tab {
     pub fn split_pane_tree(&mut self, new_pane_id: u32, axis: SplitAxis) -> io::Result<Rect> {
         let (_r1, r2) = self
             .bsp_arena
-            .split_pane(self.active_pane_id, new_pane_id, axis, SplitRatio::HALF)
+            .split(self.active_pane_id, new_pane_id, axis, SplitRatio::HALF)
             .map_err(io::Error::other)?;
         Ok(r2)
     }
@@ -169,7 +169,7 @@ impl Tab {
         let removed = self.panes.remove(&pane_id);
         self.active_pane_id = self
             .bsp_arena
-            .remove_pane(pane_id)
+            .remove(pane_id)
             .or_else(|| self.panes.keys().next().copied())
             .unwrap_or(0);
         let next_active = self.active_pane_id;
@@ -184,7 +184,7 @@ impl Tab {
         let pane = self.panes.remove(&pane_id)?;
         self.active_pane_id = self
             .bsp_arena
-            .remove_pane(pane_id)
+            .remove(pane_id)
             .or_else(|| self.panes.keys().next().copied())
             .unwrap_or(0);
         self.apply_layout_and_notify_children();
@@ -197,7 +197,7 @@ impl Tab {
         let pane_id = pane.id;
         if self
             .bsp_arena
-            .split_pane(self.active_pane_id, pane_id, axis, SplitRatio::HALF)
+            .split(self.active_pane_id, pane_id, axis, SplitRatio::HALF)
             .is_ok()
         {
             self.active_pane_id = pane_id;
@@ -213,7 +213,7 @@ impl Tab {
         if self.panes.len() <= 1 || self.zoomed_pane.is_some() {
             return false;
         }
-        if self.bsp_arena.resize_pane(self.active_pane_id, dir, delta) {
+        if self.bsp_arena.resize_leaf(self.active_pane_id, dir, delta) {
             self.apply_layout_and_notify_children();
             true
         } else {
@@ -335,13 +335,13 @@ impl Tab {
     /// Swaps the active pane with its immediate sibling in the split tree.
     ///
     /// # Errors
-    /// Returns an error string if there is no active pane or [`BspArena::swap_sibling_panes`] fails.
+    /// Returns an error string if there is no active pane or [`BspArena::swap_sibling`] fails.
     pub fn swap_pane(&mut self) -> Result<u32, String> {
         if self.active_pane_id == 0 {
             return Err("No active pane".to_string());
         }
         self.bsp_arena
-            .swap_sibling_panes(self.active_pane_id)
+            .swap_sibling(self.active_pane_id)
             .map_err(|e| e.to_string())?;
         self.apply_layout_and_notify_children();
         Ok(self.active_pane_id)
@@ -369,12 +369,9 @@ impl Tab {
         any_pending
     }
 
-    pub fn apply_theme(&mut self, is_light: bool, notif: &[u8]) {
+    pub fn apply_theme(&mut self, scheme: crate::vte::host::ColorScheme) {
         for pane in self.panes.values_mut() {
-            pane.grid.host_mut().set_light_theme(is_light);
-            if pane.grid.modes().color_scheme_reporting() {
-                let _ = rustix::io::write(&pane.pty.master, notif);
-            }
+            pane.apply_color_scheme(scheme);
         }
     }
 }

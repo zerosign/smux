@@ -1631,12 +1631,12 @@ mod tests {
         assert_eq!(session.active_pane_cwd(), None);
 
         // Simulate shell emitting OSC 7 for /tmp
-        session.workspace.tab_mut(0).unwrap()
+        *session.workspace.tab_mut(0).unwrap()
             .pane_mut(p1)
             .unwrap()
             .grid
             .host_mut()
-            .set_cwd(Some(std::path::PathBuf::from("/tmp")));
+            .cwd_mut() = Some(std::path::PathBuf::from("/tmp"));
         assert_eq!(
             session.active_pane_cwd(),
             Some(std::path::PathBuf::from("/tmp"))

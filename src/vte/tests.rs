@@ -927,7 +927,7 @@ fn test_vte_mode_2048_2031_996n_osc22_and_modify_other_keys() {
     let n3 = rustix::io::read(&pipe_r, &mut buf).unwrap();
     assert_eq!(&buf[..n3], b"\x1b[?997;1n");
 
-    dispatcher.grid.host.set_light_theme(true);
+    *dispatcher.grid.host.color_scheme_mut() = crate::vte::host::ColorScheme::Light;
     parser.advance(&mut dispatcher, b"\x1b[?996n");
     let n4 = rustix::io::read(&pipe_r, &mut buf).unwrap();
     assert_eq!(&buf[..n4], b"\x1b[?997;2n");
