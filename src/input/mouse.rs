@@ -143,40 +143,41 @@ pub fn virtualize_mouse_for_pane(event: &MouseEvent, pane_rect: Rect) -> Option<
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_sgr_mouse_parser() {
-        let input = b"\x1b[<0;20;10M";
+    #[rstest::rstest]
+    #[case::left_press(
+        b"\x1b[<0;20;10M",
+        MouseEventKind::Press(MouseButton::Left),
+        false,
+        "\x1b[<0;10;5M"
+    )]
+    #[case::wheel_up(
+        b"\x1b[<64;20;10M",
+        MouseEventKind::Press(MouseButton::WheelUp),
+        false,
+        "\x1b[<64;10;5M"
+    )]
+    #[case::wheel_down(
+        b"\x1b[<65;20;10M",
+        MouseEventKind::Press(MouseButton::WheelDown),
+        false,
+        "\x1b[<65;10;5M"
+    )]
+    #[case::shift_left_press(b"\x1b[<4;20;10M", MouseEventKind::Press(MouseButton::Left), true)]
+    fn test_sgr_mouse_parser(
+        #[case] input: &[u8],
+        #[case] expected_kind: MouseEventKind,
+        #[case] expected_shift: bool,
+        #[case(opt)] expected_virt: Option<&str>,
+    ) {
         let (evt, consumed) = parse_sgr_mouse(input).unwrap();
-        assert_eq!(consumed, 11);
+        assert_eq!(consumed, input.len());
         assert_eq!(evt.col, 20);
         assert_eq!(evt.row, 10);
-        assert_eq!(evt.kind, MouseEventKind::Press(MouseButton::Left));
-
-        let virt = virtualize_mouse_for_pane(&evt, Rect::new(10, 5, 40, 20)).unwrap();
-        assert_eq!(virt, "\x1b[<0;10;5M");
-
-        // Test WheelUp virtualization
-        let wheel_input = b"\x1b[<64;20;10M";
-        let (wheel_evt, _) = parse_sgr_mouse(wheel_input).unwrap();
-        assert_eq!(wheel_evt.kind, MouseEventKind::Press(MouseButton::WheelUp));
-        let wheel_virt = virtualize_mouse_for_pane(&wheel_evt, Rect::new(10, 5, 40, 20)).unwrap();
-        assert_eq!(wheel_virt, "\x1b[<64;10;5M");
-
-        // Test WheelDown virtualization
-        let wheel_down_input = b"\x1b[<65;20;10M";
-        let (wheel_down_evt, _) = parse_sgr_mouse(wheel_down_input).unwrap();
-        assert_eq!(
-            wheel_down_evt.kind,
-            MouseEventKind::Press(MouseButton::WheelDown)
-        );
-        let wheel_down_virt =
-            virtualize_mouse_for_pane(&wheel_down_evt, Rect::new(10, 5, 40, 20)).unwrap();
-        assert_eq!(wheel_down_virt, "\x1b[<65;10;5M");
-
-        // Shift modifier (bit 4) is tracked for selection-bypass
-        assert!(!evt.shift);
-        let (shift_evt, _) = parse_sgr_mouse(b"\x1b[<4;20;10M").unwrap();
-        assert!(shift_evt.shift);
-        assert_eq!(shift_evt.kind, MouseEventKind::Press(MouseButton::Left));
+        assert_eq!(evt.kind, expected_kind);
+        assert_eq!(evt.shift, expected_shift);
+        if let Some(expected_virt) = expected_virt {
+            let virt = virtualize_mouse_for_pane(&evt, Rect::new(10, 5, 40, 20)).unwrap();
+            assert_eq!(virt, expected_virt);
+        }
     }
 }
