@@ -732,90 +732,65 @@ mod tests {
         assert!(e.is_idle());
     }
 
-    #[test]
-    fn test_prefix_char_bindings() {
-        let mut e = default_engine();
-        assert_eq!(
-            drive(&mut e, b"\x02%"),
-            vec![InputEvent::Execute(Action::SplitVertical)]
-        );
-        assert_eq!(
-            drive(&mut e, b"\x02H"),
-            vec![InputEvent::Execute(Action::ResizePaneLeft)]
-        );
-        assert_eq!(
-            drive(&mut e, b"\x02,"),
-            vec![InputEvent::Execute(Action::RenameTab)]
-        );
-        assert_eq!(
-            drive(&mut e, b"\x020"),
-            vec![InputEvent::Execute(Action::SelectTab(0))]
-        );
+    #[rstest::fixture]
+    fn engine() -> KeyEngine {
+        default_engine()
     }
 
-    #[test]
-    fn test_arrow_bindings() {
-        let mut e = default_engine();
-        // C-b + plain CSI arrow -> navigate
-        assert_eq!(
-            drive(&mut e, b"\x02\x1b[A"),
-            vec![InputEvent::Execute(Action::FocusPaneUp)]
-        );
-        // C-b + plain SS3 arrow -> navigate (DECCKM form)
-        assert_eq!(
-            drive(&mut e, b"\x02\x1bOD"),
-            vec![InputEvent::Execute(Action::FocusPaneLeft)]
-        );
-        // C-b + Ctrl+arrow -> navigate
-        assert_eq!(
-            drive(&mut e, b"\x02\x1b[1;5C"),
-            vec![InputEvent::Execute(Action::FocusPaneRight)]
-        );
-        // C-b + Shift+arrow -> resize
-        assert_eq!(
-            drive(&mut e, b"\x02\x1b[1;2A"),
-            vec![InputEvent::Execute(Action::ResizePaneUp)]
-        );
-        // C-s + plain arrow -> resize (secondary prefix)
-        assert_eq!(
-            drive(&mut e, b"\x13\x1b[D"),
-            vec![InputEvent::Execute(Action::ResizePaneLeft)]
-        );
-        assert_eq!(
-            drive(&mut e, b"\x13\x1b[1;3C"),
-            vec![InputEvent::Execute(Action::ResizePaneRight)]
-        );
-        // Same packet, prefix and arrow in one read
-        assert_eq!(
-            drive(&mut e, b"\x02\x1b[B"),
-            vec![InputEvent::Execute(Action::FocusPaneDown)]
-        );
-        assert!(e.is_idle());
+    #[rstest::rstest]
+    #[case::split_vertical(b"\x02%", Action::SplitVertical)]
+    #[case::resize_left(b"\x02H", Action::ResizePaneLeft)]
+    #[case::rename_tab(b"\x02,", Action::RenameTab)]
+    #[case::select_tab_0(b"\x020", Action::SelectTab(0))]
+    fn test_prefix_char_bindings(
+        mut engine: KeyEngine,
+        #[case] bytes: &[u8],
+        #[case] expected: Action,
+    ) {
+        assert_eq!(drive(&mut engine, bytes), vec![InputEvent::Execute(expected)]);
+        assert!(engine.is_idle());
     }
 
-    #[test]
-    fn test_double_prefix_literal() {
-        let mut e = default_engine();
-        assert_eq!(
-            drive(&mut e, b"\x02\x02"),
-            vec![InputEvent::Execute(Action::SendLiteral(0x02))]
-        );
-        assert_eq!(
-            drive(&mut e, b"\x13\x13"),
-            vec![InputEvent::Execute(Action::SendLiteral(0x13))]
-        );
+    #[rstest::rstest]
+    #[case::cb_csi_up(b"\x02\x1b[A", Action::FocusPaneUp)]
+    #[case::cb_ss3_left(b"\x02\x1bOD", Action::FocusPaneLeft)]
+    #[case::cb_ctrl_right(b"\x02\x1b[1;5C", Action::FocusPaneRight)]
+    #[case::cb_shift_up(b"\x02\x1b[1;2A", Action::ResizePaneUp)]
+    #[case::cs_left(b"\x13\x1b[D", Action::ResizePaneLeft)]
+    #[case::cs_alt_right(b"\x13\x1b[1;3C", Action::ResizePaneRight)]
+    #[case::cb_csi_down(b"\x02\x1b[B", Action::FocusPaneDown)]
+    fn test_arrow_bindings(
+        mut engine: KeyEngine,
+        #[case] bytes: &[u8],
+        #[case] expected: Action,
+    ) {
+        assert_eq!(drive(&mut engine, bytes), vec![InputEvent::Execute(expected)]);
+        assert!(engine.is_idle());
     }
 
-    #[test]
-    fn test_dead_end_prefix_is_suppressed() {
-        let mut e = default_engine();
-        // C-b then an unbound byte: the whole chord is suppressed (tmux-style) —
-        // a mistyped prefix must never inject 0x02 or the stray key into the child.
-        assert_eq!(drive(&mut e, b"\x02\x01"), vec![]);
-        assert_eq!(drive(&mut e, b"\x02Q"), vec![]);
-        assert!(e.is_idle());
-        // ...but a mistyped C-s followed by a printable key is equally inert.
-        assert_eq!(drive(&mut e, b"\x13z"), vec![]);
+    #[rstest::rstest]
+    #[case::ctrl_b(b"\x02\x02", 0x02)]
+    #[case::ctrl_s(b"\x13\x13", 0x13)]
+    fn test_double_prefix_literal(
+        mut engine: KeyEngine,
+        #[case] bytes: &[u8],
+        #[case] literal: u8,
+    ) {
+        assert_eq!(
+            drive(&mut engine, bytes),
+            vec![InputEvent::Execute(Action::SendLiteral(literal))]
+        );
+        assert!(engine.is_idle());
+    }
+
+    #[rstest::rstest]
+    #[case::cb_ctrl_a(b"\x02\x01")]
+    #[case::cb_upper_q(b"\x02Q")]
+    #[case::cs_z(b"\x13z")]
+    fn test_dead_end_prefix_is_suppressed(mut engine: KeyEngine, #[case] bytes: &[u8]) {
+        // Unbound byte after a prefix suppresses the whole chord (tmux-style).
+        assert_eq!(drive(&mut engine, bytes), vec![]);
+        assert!(engine.is_idle());
     }
 
     #[test]
