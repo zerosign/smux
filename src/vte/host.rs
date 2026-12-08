@@ -19,6 +19,7 @@ pub struct HostMirrors<'a> {
 pub enum HostEvent {
     Notification { title: String, msg: String },
     ApcForward(Vec<u8>),
+    ClipboardWrite { target: String, data: String },
     PointerShape(String),
     Sixel { pos: GridPos, data: Vec<u8> },
 }
@@ -445,6 +446,14 @@ impl<R: ReplySink> OscHandler<'_, R> {
                 if data == "?" {
                     let response = format!("\x1b]52;{target};\x1b\\");
                     self.reply.write_reply(response.as_bytes());
+                } else if !target.is_empty()
+                    && !target.bytes().any(|b| b < 0x20 || b == 0x7f || b == b';')
+                    && !data.bytes().any(|b| b < 0x20 || b == 0x7f)
+                {
+                    self.host.push_event(HostEvent::ClipboardWrite {
+                        target: target.to_string(),
+                        data: data.to_string(),
+                    });
                 }
             }
             0 | 2 => {

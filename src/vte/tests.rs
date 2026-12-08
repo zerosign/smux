@@ -652,6 +652,17 @@ fn test_vte_osc_52_query_response() {
     let n = rustix::io::read(&pipe_r, &mut buf).unwrap();
     // Must send empty response to avoid hanging Neovim ':registers' (Foot #2493)
     assert_eq!(&buf[..n], b"\x1b]52;c;\x1b\\");
+
+    // Child clipboard write forwards sanitized OSC 52 payload to HostEvent; control chars dropped.
+    parser.advance(&mut dispatcher, b"\x1b]52;c;aGVsbG8=\x07");
+    parser.advance(&mut dispatcher, b"\x1b]52;c;bad\x1bpayload\x07");
+    assert_eq!(
+        dispatcher.grid.host_mut().drain_events().collect::<Vec<_>>(),
+        vec![HostEvent::ClipboardWrite {
+            target: "c".into(),
+            data: "aGVsbG8=".into(),
+        }]
+    );
 }
 
 #[test]

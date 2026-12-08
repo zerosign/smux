@@ -333,6 +333,9 @@ impl Session {
                 HostEvent::ApcForward(apc) => {
                     tx.write_apc(&apc);
                 }
+                HostEvent::ClipboardWrite { target, data } => {
+                    tx.write_raw(&format!("\x1b]52;{target};{data}\x1b\\"));
+                }
                 // Pane-local pointer shape was stored by the OSC handler and
                 // the mirror diff above owns emission; Sixel reaches the
                 // host through its own blit path — neither needs a frame here.
