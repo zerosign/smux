@@ -410,14 +410,45 @@ impl FrameSink for Vec<u8> {
     }
 }
 
+/// Change-only state latch that runs an emitter only when the tracked value differs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DiffState<T>(T);
+
+impl<T> DiffState<T> {
+    #[must_use]
+    pub const fn new(initial: T) -> Self {
+        Self(initial)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn get(&self) -> &T {
+        &self.0
+    }
+
+    /// Updates `self` and invokes `emit` only when `next != self.0`.
+    #[inline]
+    pub fn update(&mut self, next: T, emit: impl FnOnce(&T)) -> bool
+    where
+        T: PartialEq,
+    {
+        if self.0 == next {
+            return false;
+        }
+        emit(&next);
+        self.0 = next;
+        true
+    }
+}
+
 /// Outer terminal output sink and last-emitted wire state.
 pub struct Display<S: FrameSink = HostStdout> {
     pub stdout: S,
     pub buf: FrameBuffer,
     pub cursor: PhysicalCursor,
     pub pen: Pen,
-    osc9: Option<(u8, u8)>,
-    pointer: Option<Box<str>>,
+    osc9: DiffState<Option<(u8, u8)>>,
+    pointer: DiffState<Option<Box<str>>>,
 }
 
 impl Display<HostStdout> {
@@ -436,8 +467,8 @@ impl<S: FrameSink> Display<S> {
             buf: FrameBuffer::with_capacity(65536),
             cursor: PhysicalCursor::UNKNOWN,
             pen: Pen::DEFAULT,
-            osc9: None,
-            pointer: None,
+            osc9: DiffState::new(None),
+            pointer: DiffState::new(None),
         }
     }
 
@@ -485,30 +516,25 @@ impl<S: FrameSink> Display<S> {
 
     /// Diffs and emits OSC 9 progress into the current frame buffer.
     pub fn set_progress(&mut self, osc9: Option<(u8, u8)>) {
-        if osc9 == self.osc9 {
-            return;
-        }
-        match osc9 {
-            Some((state, percent)) => self.buf.write_osc9_progress(state, percent),
+        self.osc9.update(osc9, |next| match next {
+            Some((state, percent)) => self.buf.write_osc9_progress(*state, *percent),
             None => self.buf.write_osc9_progress_off(),
-        }
-        self.osc9 = osc9;
+        });
     }
 
     /// Diffs and emits OSC 22 pointer shape into the current frame buffer.
     pub fn set_pointer(&mut self, pointer: Option<&str>) {
-        if pointer == self.pointer.as_deref() {
+        if pointer == self.pointer.get().as_deref() {
             return;
         }
-        match pointer {
+        self.pointer.update(pointer.map(Box::<str>::from), |next| match next {
             Some(shape) => {
                 self.buf.write_str("\x1b]22;");
                 self.buf.write_str(shape);
                 self.buf.write_str("\x1b\\");
             }
             None => self.buf.write_str("\x1b]22;default\x1b\\"),
-        }
-        self.pointer = pointer.map(Box::<str>::from);
+        });
     }
 
     /// Flushes `self.buf` to the underlying [`FrameSink`].

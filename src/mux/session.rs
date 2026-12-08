@@ -96,6 +96,15 @@ impl InteractionMode {
     }
 }
 
+/// Scoped layout/chrome invalidation level after a workspace or focus mutation.
+#[derive(Clone, Copy)]
+pub(super) enum LayoutEffect {
+    /// Only chrome (split dividers, tab bar, title) needs re-diffing.
+    ChromeOnly,
+    /// Tab tree geometry changed; notify panes and redraw if that tab is active.
+    TabGeometry(usize),
+}
+
 pub struct Session {
     pub workspace: Workspace,
     pub screen_cols: u16,
@@ -351,6 +360,25 @@ impl Session {
         }
     }
 
+    /// Applies a scoped layout/chrome invalidation effect without over-clearing background tabs.
+    pub(super) fn apply_layout_effect(&mut self, effect: LayoutEffect) {
+        match effect {
+            LayoutEffect::ChromeOnly => {
+                self.tab_bar.mark_dirty();
+                self.needs_render = true;
+            }
+            LayoutEffect::TabGeometry(tab_idx) => {
+                self.note_tree_resized_tab(tab_idx);
+                if tab_idx == self.workspace.active_tab_idx() {
+                    self.invalidate_all();
+                } else {
+                    self.tab_bar.mark_dirty();
+                    self.needs_render = true;
+                }
+            }
+        }
+    }
+
     pub fn switch_tab(&mut self, idx: usize) {
         if let Some((prev_pane, next_pane)) = self.workspace.switch_tab(idx) {
             self.update_pane_focus(prev_pane, next_pane);
@@ -399,9 +427,7 @@ impl Session {
 
     pub fn resize_pane(&mut self, dir: ResizeDirection, delta: u16) {
         if self.workspace.active_tab_mut().resize_pane(dir, delta) {
-            self.note_tree_resized_tab(self.workspace.active_tab_idx());
-            self.invalidate_all();
-            self.needs_render = true;
+            self.apply_layout_effect(LayoutEffect::TabGeometry(self.workspace.active_tab_idx()));
         }
     }
 
@@ -560,9 +586,7 @@ impl Session {
 
         self.workspace.insert_split_pane(new_pane);
         // Both the split target and the new pane got new cell rects.
-        self.note_tree_resized_tab(self.workspace.active_tab_idx());
-
-        self.invalidate_all();
+        self.apply_layout_effect(LayoutEffect::TabGeometry(self.workspace.active_tab_idx()));
 
         Ok(new_pane_id)
     }
@@ -570,16 +594,14 @@ impl Session {
     pub fn toggle_zoom(&mut self) {
         let workspace = self.workspace_rect();
         if self.workspace.toggle_zoom(workspace) {
-            self.note_tree_resized_tab(self.workspace.active_tab_idx());
-            self.invalidate_all();
+            self.apply_layout_effect(LayoutEffect::TabGeometry(self.workspace.active_tab_idx()));
         }
     }
 
     pub fn focus_direction(&mut self, dir_x: i32, dir_y: i32) {
         if let Some((prev_id, id)) = self.workspace.focus_direction(dir_x, dir_y) {
             self.update_pane_focus(prev_id, id);
-            self.invalidate_all();
-            self.needs_render = true;
+            self.apply_layout_effect(LayoutEffect::ChromeOnly);
         }
     }
 
@@ -713,11 +735,7 @@ impl Session {
     /// Returns an error string if there is no active pane or [`BspArena::toggle_split_axis`] fails.
     pub fn flip_split(&mut self) -> Result<SplitAxis, String> {
         let new_axis = self.workspace.flip_split()?;
-        self.note_tree_resized_tab(self.workspace.active_tab_idx());
-        self.invalidate_all();
-        self.compositor.mark_all_dirty();
-        self.tab_bar.mark_dirty();
-        self.needs_render = true;
+        self.apply_layout_effect(LayoutEffect::TabGeometry(self.workspace.active_tab_idx()));
         log::info!("Toggled active split axis to {new_axis:?}");
         Ok(new_axis)
     }
@@ -728,11 +746,7 @@ impl Session {
     /// Returns an error string if there is no active pane or [`BspArena::swap_sibling_panes`] fails.
     pub fn swap_pane(&mut self) -> Result<(), String> {
         let target_pane_id = self.workspace.swap_pane()?;
-        self.note_tree_resized_tab(self.workspace.active_tab_idx());
-        self.invalidate_all();
-        self.compositor.mark_all_dirty();
-        self.tab_bar.mark_dirty();
-        self.needs_render = true;
+        self.apply_layout_effect(LayoutEffect::TabGeometry(self.workspace.active_tab_idx()));
         log::info!("Swapped sibling panes for active pane #{target_pane_id}");
         Ok(())
     }

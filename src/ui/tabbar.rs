@@ -287,6 +287,30 @@ impl Widget for TabBar {
         self.bounds
     }
 
+    fn layout(&mut self, screen: GridSize) -> crate::layout::geom::Insets {
+        let layout = self.position.layout(screen);
+        self.bounds = layout.chrome;
+        match self.position {
+            TabBarPosition::Top => crate::layout::geom::Insets {
+                top: 1,
+                right: 0,
+                bottom: 0,
+                left: 0,
+            },
+            TabBarPosition::Bottom => crate::layout::geom::Insets {
+                top: 0,
+                right: 0,
+                bottom: 1,
+                left: 0,
+            },
+        }
+    }
+
+    #[inline]
+    fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
     fn draw(&mut self, compositor: &mut Compositor, theme: &Theme) {
         let screen = compositor.size();
         let layout = self.position.layout(screen);

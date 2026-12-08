@@ -247,8 +247,9 @@ impl Session {
             MouseEventKind::Drag(MouseButton::Left) => {
                 if let Some(ratio) = drag.axis.drag_ratio(drag.bounds, col_0, row_0) {
                     self.workspace.set_split_ratio(drag.split_node_id, ratio);
-                    self.note_tree_resized_tab(self.workspace.active_tab_idx());
-                    self.invalidate_all();
+                    self.apply_layout_effect(crate::mux::session::LayoutEffect::TabGeometry(
+                        self.workspace.active_tab_idx(),
+                    ));
                 }
                 true
             }

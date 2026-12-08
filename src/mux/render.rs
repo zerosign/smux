@@ -133,7 +133,9 @@ impl Session {
                 .draw_split_dividers(active_tab.bsp_arena(), active_pane_id, &self.theme);
         }
 
-        if let InteractionMode::Switcher(ref mut tree) = self.interaction {
+        if let InteractionMode::Switcher(ref mut tree) = self.interaction
+            && tree.is_dirty()
+        {
             tree.draw(&mut self.compositor, &self.theme);
         }
     }

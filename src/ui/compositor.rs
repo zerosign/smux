@@ -313,6 +313,17 @@ impl Compositor {
 /// Zero-overhead static-dispatch interface for UI widgets rendered onto the compositor.
 pub trait Widget {
     fn bounds(&self) -> Rect;
+
+    /// Recomputes layout bounds for `screen`; docked chrome returns reserved [`Insets`].
+    fn layout(&mut self, _screen: GridSize) -> crate::layout::geom::Insets {
+        crate::layout::geom::Insets::ZERO
+    }
+
+    /// Whether internal state, theme, or bounds changed since the last draw.
+    fn is_dirty(&self) -> bool {
+        true
+    }
+
     fn draw(&mut self, compositor: &mut Compositor, theme: &crate::ui::theme::Theme);
 }
 

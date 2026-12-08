@@ -393,6 +393,15 @@ impl Widget for PaneSwitcher {
         self.bounds
     }
 
+    fn layout(&mut self, screen: GridSize) -> Insets {
+        if screen.width >= 20 && screen.height >= 5 && !self.entries.is_empty() {
+            let header_len = crate::term::cell::text_cells(" Windows, Panes & Stash ")
+                + crate::term::cell::text_cells("[j/k: Move | Enter: Select/Restore | Esc: Exit]");
+            let _ = self.layout_box(screen, header_len);
+        }
+        Insets::ZERO
+    }
+
     fn draw(&mut self, compositor: &mut Compositor, theme: &Theme) {
         let screen = compositor.size();
         if screen.width < 20 || screen.height < 5 || self.entries.is_empty() {
