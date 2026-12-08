@@ -67,57 +67,51 @@ impl FrameBuffer {
     }
 
     #[inline]
-    pub fn write_rgb_fg(&mut self, r: u32, g: u32, b: u32) {
-        self.buf.extend_from_slice(b"\x1b[38;2;");
+    fn write_sgr_rgb(&mut self, prefix: &[u8], r: u32, g: u32, b: u32) {
+        self.buf.extend_from_slice(prefix);
         push_decimal(&mut self.buf, r);
         self.buf.push(b';');
         push_decimal(&mut self.buf, g);
         self.buf.push(b';');
         push_decimal(&mut self.buf, b);
         self.buf.push(b'm');
+    }
+
+    #[inline]
+    fn write_sgr_256(&mut self, prefix: &[u8], idx: u8) {
+        self.buf.extend_from_slice(prefix);
+        push_decimal(&mut self.buf, u32::from(idx));
+        self.buf.push(b'm');
+    }
+
+    #[inline]
+    pub fn write_rgb_fg(&mut self, r: u32, g: u32, b: u32) {
+        self.write_sgr_rgb(b"\x1b[38;2;", r, g, b);
     }
 
     #[inline]
     pub fn write_rgb_bg(&mut self, r: u32, g: u32, b: u32) {
-        self.buf.extend_from_slice(b"\x1b[48;2;");
-        push_decimal(&mut self.buf, r);
-        self.buf.push(b';');
-        push_decimal(&mut self.buf, g);
-        self.buf.push(b';');
-        push_decimal(&mut self.buf, b);
-        self.buf.push(b'm');
+        self.write_sgr_rgb(b"\x1b[48;2;", r, g, b);
     }
 
     #[inline]
     pub fn write_256_fg(&mut self, idx: u8) {
-        self.buf.extend_from_slice(b"\x1b[38;5;");
-        push_decimal(&mut self.buf, u32::from(idx));
-        self.buf.push(b'm');
+        self.write_sgr_256(b"\x1b[38;5;", idx);
     }
 
     #[inline]
     pub fn write_256_bg(&mut self, idx: u8) {
-        self.buf.extend_from_slice(b"\x1b[48;5;");
-        push_decimal(&mut self.buf, u32::from(idx));
-        self.buf.push(b'm');
+        self.write_sgr_256(b"\x1b[48;5;", idx);
     }
 
     #[inline]
     pub fn write_sgr58_rgb(&mut self, r: u8, g: u8, b: u8) {
-        self.buf.extend_from_slice(b"\x1b[58;2;");
-        push_decimal(&mut self.buf, u32::from(r));
-        self.buf.push(b';');
-        push_decimal(&mut self.buf, u32::from(g));
-        self.buf.push(b';');
-        push_decimal(&mut self.buf, u32::from(b));
-        self.buf.push(b'm');
+        self.write_sgr_rgb(b"\x1b[58;2;", u32::from(r), u32::from(g), u32::from(b));
     }
 
     #[inline]
     pub fn write_sgr58_indexed(&mut self, idx: u8) {
-        self.buf.extend_from_slice(b"\x1b[58;5;");
-        push_decimal(&mut self.buf, u32::from(idx));
-        self.buf.push(b'm');
+        self.write_sgr_256(b"\x1b[58;5;", idx);
     }
 
     #[inline]
