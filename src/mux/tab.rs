@@ -162,11 +162,13 @@ impl Tab {
         let new_pane_id = pane.id;
         self.panes.insert(new_pane_id, pane);
         self.active_pane_id = new_pane_id;
+        self.zoomed_pane = None;
         self.apply_layout_and_notify_children();
     }
 
     pub fn remove_pane(&mut self, pane_id: u32) -> (Option<Pane>, u32, bool) {
         let removed = self.panes.remove(&pane_id);
+        self.zoomed_pane = None;
         self.active_pane_id = self
             .bsp_arena
             .remove(pane_id)
@@ -182,6 +184,7 @@ impl Tab {
     pub fn stash_remove_pane(&mut self, pane_id: u32) -> Option<(Pane, Option<SplitAxis>)> {
         let origin_axis = self.bsp_arena.parent_split_axis(pane_id);
         let pane = self.panes.remove(&pane_id)?;
+        self.zoomed_pane = None;
         self.active_pane_id = self
             .bsp_arena
             .remove(pane_id)
@@ -237,13 +240,21 @@ impl Tab {
         self.apply_layout_and_notify_children();
     }
 
+    /// Clears zoom if active and restores all panes to their BSP layout.
+    pub fn unzoom(&mut self) -> bool {
+        if self.zoomed_pane.take().is_some() {
+            self.apply_layout_and_notify_children();
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn toggle_zoom(&mut self, bounds: Rect) -> bool {
         if self.panes.len() <= 1 {
             return false;
         }
-        if self.zoomed_pane.take().is_some() {
-            self.apply_layout_and_notify_children();
-        } else {
+        if !self.unzoom() {
             let active_id = self.active_pane_id;
             self.zoomed_pane = Some(active_id);
             if let Some(pane) = self.panes.get_mut(&active_id) {
@@ -262,6 +273,7 @@ impl Tab {
             return None;
         }
         let prev_id = self.active_pane_id;
+        self.unzoom();
         self.active_pane_id = pane_id;
         Some(prev_id)
     }
@@ -296,7 +308,7 @@ impl Tab {
 
         let id = best_id?;
         let prev_id = self.active_pane_id;
-        self.zoomed_pane = None;
+        self.unzoom();
         self.active_pane_id = id;
         Some((prev_id, id))
     }
@@ -312,6 +324,7 @@ impl Tab {
             .position(|&id| id == self.active_pane_id)?;
         let prev_id = self.active_pane_id;
         let next_id = pane_ids[(pos + 1) % pane_ids.len()];
+        self.unzoom();
         self.active_pane_id = next_id;
         Some((prev_id, next_id))
     }
@@ -328,6 +341,7 @@ impl Tab {
             .bsp_arena
             .toggle_split_axis(self.active_pane_id)
             .map_err(|e| e.to_string())?;
+        self.zoomed_pane = None;
         self.apply_layout_and_notify_children();
         Ok(new_axis)
     }
@@ -343,6 +357,7 @@ impl Tab {
         self.bsp_arena
             .swap_sibling(self.active_pane_id)
             .map_err(|e| e.to_string())?;
+        self.zoomed_pane = None;
         self.apply_layout_and_notify_children();
         Ok(self.active_pane_id)
     }

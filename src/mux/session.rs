@@ -599,9 +599,15 @@ impl Session {
     }
 
     pub fn focus_direction(&mut self, dir_x: i32, dir_y: i32) {
+        let was_zoomed = self.workspace.active_tab().zoomed_pane().is_some();
         if let Some((prev_id, id)) = self.workspace.focus_direction(dir_x, dir_y) {
             self.update_pane_focus(prev_id, id);
-            self.apply_layout_effect(LayoutEffect::ChromeOnly);
+            let effect = if was_zoomed {
+                LayoutEffect::TabGeometry(self.workspace.active_tab_idx())
+            } else {
+                LayoutEffect::ChromeOnly
+            };
+            self.apply_layout_effect(effect);
         }
     }
 

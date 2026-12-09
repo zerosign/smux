@@ -1462,6 +1462,110 @@ mod tests {
         assert_eq!(last_live, "line-19");
     }
 
+    #[rstest]
+    fn test_split_and_close_while_zoomed_unzooms_cleanly(mut session: TestSession) {
+        let p1 = session.add_pane(0, Viewport::new(0, 0, 120, 39));
+        let _p2 = session.split_pane(0, SplitAxis::Vertical);
+
+        // Focus p1 and zoom it.
+        session.session.workspace.active_tab_mut().focus_pane(p1);
+        session.session.toggle_zoom();
+        assert_eq!(session.session.workspace.active_tab().zoomed_pane(), Some(p1));
+        assert_eq!(
+            session.session.workspace.active_tab().pane(p1).unwrap().bound().width,
+            120
+        );
+
+        // Splitting while zoomed must unzoom first and render the new active pane.
+        let p3 = session.split_pane(0, SplitAxis::Horizontal);
+        assert_eq!(session.session.workspace.active_tab().zoomed_pane(), None);
+        assert_eq!(session.session.workspace.active_tab().active_pane_id(), p3);
+        let p1_rect = session.session.workspace.active_tab().pane(p1).unwrap().bound();
+        let p3_rect = session.session.workspace.active_tab().pane(p3).unwrap().bound();
+        assert_eq!(p1_rect.width, 60);
+        assert_eq!(p3_rect.width, 60);
+
+        session
+            .session
+            .workspace
+            .active_tab_mut()
+            .pane_mut(p3)
+            .unwrap()
+            .feed_vte(b"typed");
+        session.session.needs_render = true;
+        session.session.render_frame().unwrap();
+        let row = session.session.compositor.front_row(p3_rect.y as usize);
+        let text: String = row[p3_rect.x as usize..p3_rect.x as usize + 5]
+            .iter()
+            .filter_map(|c| char::from_u32(c.codepoint))
+            .collect();
+        assert_eq!(text, "typed");
+
+        // Closing the zoomed pane must also clear zoom so remaining panes render.
+        session.session.toggle_zoom();
+        assert_eq!(session.session.workspace.active_tab().zoomed_pane(), Some(p3));
+        session.session.remove_pane(p3);
+        assert_eq!(session.session.workspace.active_tab().zoomed_pane(), None);
+    }
+
+    #[rstest]
+    fn test_focus_direction_unzoom_restores_pane_geometry(mut session: TestSession) {
+        let p1 = session.add_pane(0, Viewport::new(0, 0, 120, 39));
+        let p2 = session.split_pane(0, SplitAxis::Vertical);
+
+        session.session.workspace.active_tab_mut().focus_pane(p1);
+        session.session.toggle_zoom();
+        assert_eq!(
+            session.session.workspace.active_tab().pane(p1).unwrap().bound().width,
+            120
+        );
+
+        session.session.focus_direction(1, 0);
+        assert_eq!(session.session.workspace.active_tab().zoomed_pane(), None);
+        assert_eq!(session.session.workspace.active_tab().active_pane_id(), p2);
+        assert_eq!(
+            session.session.workspace.active_tab().pane(p1).unwrap().bound().width,
+            60
+        );
+        assert_eq!(
+            session.session.workspace.active_tab().pane(p2).unwrap().bound().width,
+            59
+        );
+    }
+
+    #[rstest]
+    fn test_resize_syncs_pane_cursor_and_renders_new_typing(mut session: TestSession) {
+        let p1 = session.add_pane(0, Viewport::new(0, 0, 120, 39));
+        {
+            let pane = session.session.workspace.active_tab_mut().pane_mut(p1).unwrap();
+            pane.feed_vte(b"\x1b[35;50Hhi");
+            assert_eq!(pane.grid.cursor_pos().row, 34);
+        }
+
+        // Shrink host terminal from 120x40 to 80x20.
+        session.session.handle_resize(80, 20);
+        {
+            let pane = session.session.workspace.active_tab().pane(p1).unwrap();
+            assert_eq!(pane.viewport().cursor(), pane.grid.cursor_pos());
+            assert!(pane.grid.cursor_pos().row < 19);
+        }
+
+        // Typing after resize must appear in the pane and compositor buffer.
+        {
+            let pane = session.session.workspace.active_tab_mut().pane_mut(p1).unwrap();
+            pane.feed_vte(b"\r\nnext");
+        }
+        session.session.render_frame().unwrap();
+        let pane = session.session.workspace.active_tab().pane(p1).unwrap();
+        let r = pane.bound().y as usize + pane.grid.cursor_pos().row;
+        let row = session.session.compositor.front_row(r);
+        let text: String = row[..4]
+            .iter()
+            .filter_map(|c| char::from_u32(c.codepoint))
+            .collect();
+        assert_eq!(text, "next");
+    }
+
     // ---- Layout ownership regressions (docs/65 Rule 6) -------------------
 
     fn bar_text(session: &Session) -> String {

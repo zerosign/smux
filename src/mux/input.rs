@@ -493,9 +493,15 @@ impl Session {
             Action::Detach => self.should_exit = true,
             Action::SelectTab(idx) => self.switch_tab(idx as usize),
             Action::FocusNextPane => {
+                let was_zoomed = self.workspace.active_tab().zoomed_pane().is_some();
                 if let Some((prev_id, next_id)) = self.workspace.focus_next_pane() {
                     self.update_pane_focus(prev_id, next_id);
-                    self.needs_render = true;
+                    let effect = if was_zoomed {
+                        super::session::LayoutEffect::TabGeometry(self.workspace.active_tab_idx())
+                    } else {
+                        super::session::LayoutEffect::ChromeOnly
+                    };
+                    self.apply_layout_effect(effect);
                     log::debug!("Switched active pane focus to {next_id}");
                 }
             }

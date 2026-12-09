@@ -193,6 +193,14 @@ impl Pane {
     pub fn resize(&mut self, rect: Rect) {
         self.viewport.resize(rect);
         self.grid.resize(rect.grid_size(), &mut self.buffer);
+        self.viewport.sync_cursor(self.grid.cursor_pos());
+        if self.viewport.scroll_offset() > 0 {
+            let total_lines = self.buffer.head() + self.grid.height();
+            let max_scroll = total_lines.saturating_sub(rect.height as usize);
+            if self.viewport.scroll_offset() > max_scroll {
+                self.viewport.scroll_to(max_scroll);
+            }
+        }
         self.pty.resize(rect, self.cell_px);
     }
 

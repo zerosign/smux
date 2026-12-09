@@ -415,6 +415,11 @@ impl ScreenBuffer {
         self.scroll_bottom = size.height.saturating_sub(1);
         self.reset_row_map();
         self.clear_all_wide();
+        for r in 0..self.height {
+            if self.row_cells(r).iter().any(|c| c.width == 2) {
+                self.mark_row_wide(r);
+            }
+        }
         scroll_off
     }
 }
