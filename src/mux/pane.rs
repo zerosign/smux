@@ -203,8 +203,15 @@ impl Pane {
     }
 
     pub fn resize(&mut self, rect: Rect) {
-        let size = rect.grid_size();
+        let prev = self.viewport.bound();
+        if prev == rect {
+            return;
+        }
         self.viewport.resize(rect);
+        if prev.grid_size() == rect.grid_size() {
+            return;
+        }
+        let size = rect.grid_size();
         self.grid.resize(size, &mut self.buffer);
         self.viewport.sync_cursor(self.grid.cursor_pos());
         self.clamp_scrollback();

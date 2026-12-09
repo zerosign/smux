@@ -1566,6 +1566,37 @@ mod tests {
         assert_eq!(text, "next");
     }
 
+    #[rstest]
+    fn test_resize_skips_unchanged_pane_and_pre_render_clear(mut session: TestSession) {
+        let p1 = session.add_pane(0, Viewport::new(0, 0, 120, 39));
+        let p2 = session.split_pane(0, SplitAxis::Vertical);
+        let _p3 = session.split_pane(0, SplitAxis::Horizontal);
+        session.session.render_frame().unwrap();
+
+        // Drain stdout_r from initial render.
+        let mut buf = [0u8; 4096];
+        while rustix::io::read(&session.stdout_r, &mut buf).is_ok() {}
+
+        // Resizing the p2/p3 split must leave untouched neighbor p1 undamaged.
+        session.session.workspace.active_tab_mut().resize_pane(ResizeDirection::Down, 4);
+        assert!(
+            session.session.workspace.active_tab().pane(p1).unwrap().viewport().damage().is_empty(),
+            "unchanged neighbor p1 must not be re-damaged"
+        );
+        assert!(
+            !session.session.workspace.active_tab().pane(p2).unwrap().viewport().damage().is_empty(),
+            "resized pane p2 must be damaged"
+        );
+
+        // Host handle_resize must not emit \x1b[2J before render_frame().
+        session.session.handle_resize(100, 30);
+        let pre_render = rustix::io::read(&session.stdout_r, &mut buf);
+        assert!(
+            pre_render.is_err(),
+            "handle_resize must not flush pre-render clear_screen"
+        );
+    }
+
     // ---- Layout ownership regressions (docs/65 Rule 6) -------------------
 
     fn bar_text(session: &Session) -> String {

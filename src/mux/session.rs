@@ -438,8 +438,7 @@ impl Session {
         self.screen_cols = new_cols;
         self.screen_rows = new_rows;
         self.compositor = Compositor::new(new_cols as usize, new_rows as usize);
-
-        self.display.clear_screen();
+        self.display.cursor.invalidate();
 
         let new_bounds = self.workspace_rect();
         self.workspace.resize_all(new_bounds);
