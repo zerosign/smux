@@ -47,6 +47,12 @@ impl Tab {
 
     #[inline]
     #[must_use]
+    pub const fn is_zoomed(&self) -> bool {
+        self.zoomed_pane.is_some()
+    }
+
+    #[inline]
+    #[must_use]
     pub const fn bsp_arena(&self) -> &BspArena {
         &self.bsp_arena
     }
@@ -213,7 +219,7 @@ impl Tab {
     }
 
     pub fn resize_pane(&mut self, dir: ResizeDirection, delta: u16) -> bool {
-        if self.panes.len() <= 1 || self.zoomed_pane.is_some() {
+        if self.panes.len() <= 1 || self.is_zoomed() {
             return false;
         }
         if self.bsp_arena.resize_leaf(self.active_pane_id, dir, delta) {

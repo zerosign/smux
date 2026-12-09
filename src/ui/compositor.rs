@@ -64,6 +64,11 @@ impl Viewport {
     }
 
     #[inline]
+    pub fn clamp_scroll(&mut self, max: usize) {
+        self.scroll_offset = self.scroll_offset.min(max);
+    }
+
+    #[inline]
     #[must_use]
     pub const fn damage(&self) -> &DamageTracker {
         &self.damage

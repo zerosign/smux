@@ -198,10 +198,7 @@ impl Pane {
 
     fn clamp_scrollback(&mut self) {
         if self.is_scrolled_back() {
-            let max = self.max_scroll();
-            if self.viewport.scroll_offset() > max {
-                self.viewport.scroll_to(max);
-            }
+            self.viewport.clamp_scroll(self.max_scroll());
         }
     }
 

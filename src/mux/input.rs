@@ -273,7 +273,7 @@ impl Session {
         // Check if mouse press lands on a split divider
         if let MouseEventKind::Press(MouseButton::Left) = event.kind {
             let active_tab = self.workspace.active_tab();
-            if active_tab.pane_count() > 1 && active_tab.zoomed_pane().is_none() {
+            if active_tab.pane_count() > 1 && !active_tab.is_zoomed() {
                 let col_0 = col.saturating_sub(1);
                 let row_0 = row.saturating_sub(1);
                 if let Some((node_id, axis, bounds)) = active_tab.find_divider_at(col_0, row_0) {
@@ -493,7 +493,7 @@ impl Session {
             Action::Detach => self.should_exit = true,
             Action::SelectTab(idx) => self.switch_tab(idx as usize),
             Action::FocusNextPane => {
-                let was_zoomed = self.workspace.active_tab().zoomed_pane().is_some();
+                let was_zoomed = self.workspace.is_zoomed();
                 if let Some((prev_id, next_id)) = self.workspace.focus_next_pane() {
                     self.update_pane_focus(prev_id, next_id);
                     let effect = if was_zoomed {

@@ -292,6 +292,12 @@ impl Workspace {
         self.active_tab_mut().toggle_zoom(bounds)
     }
 
+    #[inline]
+    #[must_use]
+    pub fn is_zoomed(&self) -> bool {
+        self.active_tab().is_zoomed()
+    }
+
     pub fn write_to_pane(&mut self, pane_id: u32, data: &[u8]) -> Option<bool> {
         self.active_tab_mut()
             .pane_mut(pane_id)

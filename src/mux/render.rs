@@ -88,7 +88,7 @@ impl Session {
 
     fn compose_panes(&mut self, screen_rect: Rect) {
         let active_tab = self.workspace.active_tab_mut();
-        let is_single_pane = active_tab.pane_count() == 1 || active_tab.zoomed_pane().is_some();
+        let is_single_pane = active_tab.pane_count() == 1 || active_tab.is_zoomed();
         let zoomed_id = active_tab.zoomed_pane();
         let active_pane_id = active_tab.active_pane_id();
 
