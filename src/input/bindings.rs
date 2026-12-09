@@ -513,6 +513,7 @@ pub fn default_bindings() -> Vec<(Vec<u8>, Action)> {
     add("C-b x", Action::ForceClosePane);
     add("C-b X", Action::ClosePane);
     add("C-b z", Action::ToggleZoom);
+    add("C-b C-z", Action::ToggleZoom);
     add("C-b s", Action::StashPane);
     add("C-b S", Action::StashPane);
     add("C-b Space", Action::ToggleSplit);
@@ -537,11 +538,15 @@ pub fn default_bindings() -> Vec<(Vec<u8>, Action)> {
 
     // Tabs & tree
     add("C-b c", Action::NewTab);
+    add("C-b C-c", Action::NewTab);
     add("C-b &", Action::CloseTab);
     add("C-b n", Action::NextTab);
+    add("C-b C-n", Action::NextTab);
     add("C-b p", Action::PrevTab);
+    add("C-b C-p", Action::PrevTab);
     add("C-b w", Action::ChooseTree);
     add("C-b W", Action::ChooseTree);
+    add("C-b C-w", Action::ChooseTree);
     add("C-b r", Action::RenameTab);
     add("C-b R", Action::RenameTab);
     add("C-b ,", Action::RenameTab);
@@ -742,6 +747,8 @@ mod tests {
     #[case::resize_left(b"\x02H", Action::ResizePaneLeft)]
     #[case::rename_tab(b"\x02,", Action::RenameTab)]
     #[case::select_tab_0(b"\x020", Action::SelectTab(0))]
+    #[case::choose_tree_ctrl_w(b"\x02\x17", Action::ChooseTree)]
+    #[case::next_tab_ctrl_n(b"\x02\x0e", Action::NextTab)]
     fn test_prefix_char_bindings(
         mut engine: KeyEngine,
         #[case] bytes: &[u8],
