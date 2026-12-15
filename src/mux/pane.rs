@@ -1,7 +1,7 @@
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 
-use calloop::RegistrationToken;
+use calloop::{LoopHandle, RegistrationToken};
 
 use crate::input::copy_mode::{BufferPos, CopyModeState, Selection};
 use crate::layout::bsp::{CellPx, GridPos, Rect};
@@ -11,11 +11,40 @@ use crate::term::ring::Buffer;
 use crate::ui::compositor::Viewport;
 use crate::vte::{PaneGrid, VteDispatcher};
 
+pub struct PaneSignal {
+    pub(crate) token: Option<RegistrationToken>,
+    pub(crate) pidfd_token: Option<RegistrationToken>,
+}
+
+impl PaneSignal {
+    // TODO: we need to implement register for the signal also 
+    // pub fn register; 
+    
+    // unregister signals handler for pane 
+    pub fn unregister<'a, S>(&self, handle: &mut LoopHandle<'a, S>) {
+        if let Some(token) = self.token {
+            let () = handle.remove(token);
+        }
+
+        if let Some(token) = self.pidfd_token {
+            let () = handle.remove(token);
+        }
+    }
+}
+
+impl Default for PaneSignal {
+    fn default() -> PaneSignal {
+        Self {
+            token: None,
+            pidfd_token: None,
+        }
+    }
+}
+
 pub struct Pane {
     pub id: u32,
     pub pty: crate::mux::pty::PtySession,
-    pub(crate) token: Option<RegistrationToken>,
-    pub(crate) pidfd_token: Option<RegistrationToken>,
+    pub(crate) signals: PaneSignal,
     buffer: Buffer,
     viewport: Viewport,
     program_status: ProgramStatus,
@@ -47,11 +76,11 @@ impl Pane {
         let pty_raw_fd = pty_master.as_raw_fd();
         let grid = PaneGrid::new(viewport.bound().grid_size(), pty_raw_fd);
         let parser = crate::parser::SmuxParser::new();
+
         Ok(Self {
             id,
             pty: crate::mux::pty::PtySession::new(child_pid, pty_master),
-            token: None,
-            pidfd_token: None,
+            signals: Default::default(),
             buffer,
             viewport,
             program_status: ProgramStatus::new(),

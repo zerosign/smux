@@ -5,20 +5,20 @@ use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
 use calloop::generic::Generic;
 use calloop::{Interest, LoopHandle, Mode, PostAction};
 
-use crate::layout::bsp::{CellPx, GridSize, Rect, ResizeDirection, SplitAxis};
-use crate::term::cell::TerminalCell;
-use crate::ui::switcher::PaneSwitcher;
-use crate::ui::compositor::{Compositor, Viewport};
 use crate::input::bindings::KeyEngine;
-use crate::layout::geom::ScreenLayout;
 use crate::input::paste::{PASTE_END, PASTE_START};
+use crate::layout::bsp::{CellPx, GridSize, Rect, ResizeDirection, SplitAxis};
+use crate::layout::geom::ScreenLayout;
+use crate::mux::pane::Drain;
+use crate::mux::tree_event::TreeEvent;
+pub use crate::mux::workspace::{Pane, StashedPane, Tab, Workspace};
+use crate::term::cell::TerminalCell;
+use crate::ui::compositor::{Compositor, Viewport};
 use crate::ui::scheduler::{FrameScheduler, PerformanceConfig};
 use crate::ui::sink::Display;
+use crate::ui::switcher::PaneSwitcher;
 use crate::ui::tabbar::{TabBar, TabBarPosition};
 use crate::ui::theme::Theme;
-use crate::mux::tree_event::TreeEvent;
-use crate::mux::pane::Drain;
-pub use crate::mux::workspace::{Pane, StashedPane, Tab, Workspace};
 
 #[derive(Debug, Clone, Copy)]
 pub struct SplitDragState {
@@ -384,7 +384,11 @@ impl Session {
             self.update_pane_focus(prev_pane, next_pane);
             self.invalidate_all();
             self.update_window_title();
-            log::debug!("Switched to tab idx {} (id {})", idx, self.workspace.active_tab().id);
+            log::debug!(
+                "Switched to tab idx {} (id {})",
+                idx,
+                self.workspace.active_tab().id
+            );
         }
     }
 
@@ -483,14 +487,16 @@ impl Session {
             })
             .map_err(|_e| io::Error::other("Failed to register PTY with calloop"))?;
 
-        pane.token = Some(token);
+        pane.signals.token = Some(token);
+        // pane.token = Some(token);
 
         if child_pid > 0
             && let Some(pid) = Pid::from_raw(i32::try_from(child_pid).unwrap_or(-1))
             && let Ok(pfd) = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::NONBLOCK)
         {
             let pidfd_source = Generic::new(pfd, Interest::READ, Mode::Level);
-            pane.pidfd_token = self
+
+            pane.signals.pidfd_token = self
                 .loop_handle
                 .insert_source(pidfd_source, move |_readiness, _fd, session| {
                     log::info!(
@@ -507,12 +513,7 @@ impl Session {
 
     fn unregister_pane(&mut self, pane: &Pane) {
         self.workspace.untrack_pid(pane.pty.pid);
-        if let Some(token) = pane.token {
-            let () = self.loop_handle.remove(token);
-        }
-        if let Some(token) = pane.pidfd_token {
-            let () = self.loop_handle.remove(token);
-        }
+        pane.signals.unregister(&mut self.loop_handle);
     }
 
     /// Emits `FocusOut` (\x1b[O) to previous pane and `FocusIn` (\x1b[I) to newly focused pane
@@ -703,7 +704,8 @@ impl Session {
         self.note_tree_event(TreeEvent::Detached {
             pane_id: target_pane_id,
         });
-        let (origin_axis, close_empty) = self.workspace.stash_pane_at(active_tab_idx, target_pane_id);
+        let (origin_axis, close_empty) =
+            self.workspace.stash_pane_at(active_tab_idx, target_pane_id);
         // The sibling expands into the vacated cells.
         self.note_tree_resized_tab(active_tab_idx);
         if close_empty {
@@ -870,7 +872,6 @@ impl Session {
         }
     }
 }
-
 
 #[cfg(test)]
 #[path = "session_tests.rs"]
