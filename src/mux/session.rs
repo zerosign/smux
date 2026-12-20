@@ -347,14 +347,13 @@ impl Session {
     /// Geometry changed for every pane in `tab_idx` (layout collapse, split,
     /// zoom, screen resize). One pass, no per-pane lookup.
     pub(super) fn note_tree_resized_tab(&mut self, tab_idx: usize) {
-        let mut stale = false;
-        if let Some(tab) = self.workspace.tab_mut(tab_idx) {
-            for (&pane_id, pane) in tab.panes_mut() {
+        let stale = self.workspace.tab_mut(tab_idx).is_some_and(|tab| {
+            tab.panes_mut().fold(false, |acc, (&pane_id, pane)| {
                 let host = pane.grid.host_mut();
                 host.note_tree_event(TreeEvent::Resized { pane_id });
-                stale |= host.take_sixel_cleared();
-            }
-        }
+                acc | host.take_sixel_cleared()
+            })
+        });
         if stale {
             self.compositor.invalidate_sixel();
         }

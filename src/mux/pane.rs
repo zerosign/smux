@@ -368,18 +368,18 @@ impl Pane {
     /// Finishes a mouse drag selection, returning the selected text if non-empty.
     pub fn finish_selection(&mut self) -> Option<String> {
         let is_live = !self.is_scrolled_back();
-        let mut copied = None;
-        if let Some(sel) = self.selection() {
+        let copied = self.selection().and_then(|sel| {
             if !sel.is_point() {
                 let text = self.selected_text(sel);
-                if !text.is_empty() {
-                    copied = Some(text);
+                (!text.is_empty()).then_some(text)
+            } else {
+                if !is_live && let Some(cm) = &mut self.copy_mode {
+                    *cm.anchor_mut() = None;
+                    self.viewport.mark_damaged();
                 }
-            } else if !is_live && let Some(cm) = &mut self.copy_mode {
-                *cm.anchor_mut() = None;
-                self.viewport.mark_damaged();
+                None
             }
-        }
+        });
         if is_live {
             self.copy_mode = None;
             self.viewport.mark_damaged();

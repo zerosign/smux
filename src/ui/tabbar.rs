@@ -286,12 +286,10 @@ impl TabBar {
 
     #[must_use]
     pub fn handle_click(&self, col: u16) -> Option<TabBarAction> {
-        for item in &self.items {
-            if col >= item.start_col && col < item.end_col {
-                return Some(TabBarAction::SelectTab(item.tab_idx));
-            }
-        }
-        None
+        self.items
+            .iter()
+            .find(|item| col >= item.start_col && col < item.end_col)
+            .map(|item| TabBarAction::SelectTab(item.tab_idx))
     }
 
     #[inline]

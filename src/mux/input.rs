@@ -290,17 +290,16 @@ impl Session {
         // 2. Pane hit-testing
         let pane_id = {
             let active_tab = self.workspace.active_tab();
-            let hit_pane_id = active_tab
+            let Some(id) = active_tab
                 .panes()
                 .iter()
                 .find(|(_, pane)| pane.bound().contains_1based(col, row))
-                .map(|(&id, _)| id);
-
-            match hit_pane_id {
-                Some(id) => id,
-                None if is_drag_or_release => active_tab.active_pane_id(),
-                None => return,
-            }
+                .map(|(&id, _)| id)
+                .or_else(|| is_drag_or_release.then_some(active_tab.active_pane_id()))
+            else {
+                return;
+            };
+            id
         };
 
         if let MouseEventKind::Press(MouseButton::Left) = event.kind

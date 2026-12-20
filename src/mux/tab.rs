@@ -313,22 +313,17 @@ impl Tab {
         let cur_id = self.active_pane_id;
         let cur_rect = self.panes.get(&cur_id).map(Pane::bound)?;
 
-        let mut best_id = None;
-        let mut min_cost = i64::MAX;
-
-        for (&pane_id, pane) in &self.panes {
-            if pane_id == cur_id {
-                continue;
-            }
-            if let Some(c) = cur_rect.directional_focus_cost(pane.bound(), dir_x, dir_y)
-                && c < min_cost
-            {
-                min_cost = c;
-                best_id = Some(pane_id);
-            }
-        }
-
-        let id = best_id?;
+        let id = self
+            .panes
+            .iter()
+            .filter(|&(&pane_id, _)| pane_id != cur_id)
+            .filter_map(|(&pane_id, pane)| {
+                cur_rect
+                    .directional_focus_cost(pane.bound(), dir_x, dir_y)
+                    .map(|cost| (cost, pane_id))
+            })
+            .min_by_key(|&(cost, _)| cost)
+            .map(|(_, pane_id)| pane_id)?;
         let prev_id = self.active_pane_id;
         self.unzoom();
         self.active_pane_id = id;

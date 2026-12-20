@@ -193,12 +193,13 @@ impl Session {
 
         // If a pane that previously emitted Sixel cleared/exited its screen, invalidate
         // the Sixel backing buffer so blank cells erase leftover outer-terminal pixels.
-        let mut any_sixel_cleared = false;
-        for (_, pane) in self.workspace.active_tab_mut().panes_mut() {
-            if pane.grid.host_mut().take_sixel_cleared() {
-                any_sixel_cleared = true;
-            }
-        }
+        let any_sixel_cleared = self
+            .workspace
+            .active_tab_mut()
+            .panes_mut()
+            .fold(false, |acc, (_, pane)| {
+                acc | pane.grid.host_mut().take_sixel_cleared()
+            });
         if any_sixel_cleared {
             self.compositor.invalidate_sixel();
         }
