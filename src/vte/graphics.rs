@@ -336,17 +336,17 @@ impl<'a> IntoIterator for &'a RectList {
 /// Parsed subset of a Kitty Graphics KV header (`a=p,i=3,x=0,y=12,w=80,h=48,z=1,q=2`).
 #[cfg(feature = "kitty-graphics")]
 pub struct KvHeader {
-    pub action: Option<u8>,
-    pub id: Option<u32>,
-    pub quiet: u8,
-    pub x: u32,
-    pub y: u32,
-    pub w: u32,
-    pub h: u32,
+    pub(super) action: Option<u8>,
+    pub(super) id: Option<u32>,
+    pub(super) quiet: u8,
+    pub(super) x: u32,
+    pub(super) y: u32,
+    pub(super) w: u32,
+    pub(super) h: u32,
     /// Declared column/row counts (`c=`/`r=`), authoritative when present.
-    pub cols: Option<u32>,
-    pub rows: Option<u32>,
-    pub z: i16,
+    pub(super) cols: Option<u32>,
+    pub(super) rows: Option<u32>,
+    pub(super) z: i16,
 }
 
 #[cfg(feature = "kitty-graphics")]

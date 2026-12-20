@@ -147,6 +147,23 @@ impl PixelOverlay {
     pub const fn is_unbounded(&self) -> bool {
         self.unbounded
     }
+
+    /// Projects active pane-local pixel rects (and whole-pane fallback when
+    /// unbounded) into clipped screen-space rectangles.
+    pub fn push_screen_rects(&self, clipped: crate::layout::bsp::Rect, out: &mut Vec<crate::layout::bsp::Rect>) {
+        for layer in self.layers() {
+            for &r in layer.rects() {
+                let sr = crate::layout::bsp::Rect::new(clipped.x + r.x, clipped.y + r.y, r.width, r.height)
+                    .clip(clipped);
+                if sr.width > 0 && sr.height > 0 {
+                    out.push(sr);
+                }
+            }
+        }
+        if self.unbounded {
+            out.push(clipped);
+        }
+    }
 }
 
 /// Partial state of a `OSC 99` notification awaiting its body payload.

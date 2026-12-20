@@ -3,7 +3,7 @@ mod imp {
 use crate::layout::bsp::SplitAxis;
 use crate::mux::session::Session;
 use crate::mux::tab::TabPanes;
-use crate::mux::workspace::{FocusMatch, PaneVisit};
+use crate::mux::workspace::{FocusMatch, Pane, PaneVisit};
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -238,164 +238,167 @@ pub fn run_client_command(cmd_args: &[String]) -> std::io::Result<()> {
     Ok(())
 }
 
-impl Session {
-    fn cmd_list_tabs(&self) -> String {
-        let signals = self.attention.tabs(&self.workspace);
-        let mut list = Vec::new();
-        for (idx, tab) in self.workspace.tabs().iter().enumerate() {
-            let active = self.workspace.is_active_tab(tab.id);
-            let att = signals
-                .get(idx)
-                .copied()
-                .flatten()
+fn pane_process(pane: &Pane, fallback: &str) -> String {
+    pane.pty
+        .process_name()
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+fn list_tabs(session: &Session) -> String {
+    let signals = session.attention.tabs(&session.workspace);
+    let mut list = Vec::new();
+    for (idx, tab) in session.workspace.tabs().iter().enumerate() {
+        let active = session.workspace.is_active_tab(tab.id);
+        let att = signals
+            .get(idx)
+            .copied()
+            .flatten()
+            .map_or_else(|| "null".to_string(), |a| format!(r#""{}""#, a.as_str()));
+        list.push(format!(
+            r#"{{"id":{},"title":"{}","active":{},"attention":{}}}"#,
+            tab.id, tab.title, active, att
+        ));
+    }
+    format!(r#"{{"status":"ok","tabs":[{}]}}"#, list.join(","))
+}
+
+fn list_tree(session: &Session) -> String {
+    let mut tabs_json = Vec::new();
+    for tab in session.workspace.tabs() {
+        let active_tab = session.workspace.is_active_tab(tab.id);
+        let mut panes_json = Vec::new();
+        for pane in tab.ordered_panes() {
+            let proc_name = pane_process(pane, "shell");
+            let att = session
+                .attention
+                .pane(pane)
                 .map_or_else(|| "null".to_string(), |a| format!(r#""{}""#, a.as_str()));
-            list.push(format!(
-                r#"{{"id":{},"title":"{}","active":{},"attention":{}}}"#,
-                tab.id, tab.title, active, att
+            panes_json.push(format!(
+                r#"{{"id":{},"active":{},"process":"{}","width":{},"height":{},"attention":{}}}"#,
+                pane.id,
+                pane.id == tab.active_pane_id(),
+                proc_name,
+                pane.bound().width,
+                pane.bound().height,
+                att
             ));
         }
-        format!(r#"{{"status":"ok","tabs":[{}]}}"#, list.join(","))
+        tabs_json.push(format!(
+            r#"{{"id":{},"title":"{}","active":{},"panes":[{}]}}"#,
+            tab.id,
+            tab.title,
+            active_tab,
+            panes_json.join(",")
+        ));
     }
+    let meta = session.host.json_fields();
+    format!(
+        r#"{{"status":"ok",{meta},"session":{{{meta}}},"tree":[{}]}}"#,
+        tabs_json.join(",")
+    )
+}
 
-    fn cmd_list_tree(&self) -> String {
-        let mut tabs_json = Vec::new();
-        for tab in self.workspace.tabs() {
-            let active_tab = self.workspace.is_active_tab(tab.id);
-            let mut panes_json = Vec::new();
+fn list_panes(session: &Session, all: bool) -> String {
+    let mut list = Vec::new();
+    if all {
+        for tab in session.workspace.tabs() {
+            let is_active_tab = session.workspace.is_active_tab(tab.id);
             for pane in tab.ordered_panes() {
-                let proc_name =
-                    pane.pty.process_name().unwrap_or_else(|| "shell".to_string());
-                let att = self
-                    .attention
-                    .pane(pane)
-                    .map_or_else(|| "null".to_string(), |a| format!(r#""{}""#, a.as_str()));
-                panes_json.push(format!(
-                    r#"{{"id":{},"active":{},"process":"{}","width":{},"height":{},"attention":{}}}"#,
-                    pane.id,
-                    pane.id == tab.active_pane_id(),
-                    proc_name,
-                    pane.bound().width,
-                    pane.bound().height,
-                    att
-                ));
-            }
-            tabs_json.push(format!(
-                r#"{{"id":{},"title":"{}","active":{},"panes":[{}]}}"#,
-                tab.id,
-                tab.title,
-                active_tab,
-                panes_json.join(",")
-            ));
-        }
-        let meta = self.host.json_fields();
-        format!(
-            r#"{{"status":"ok",{meta},"session":{{{meta}}},"tree":[{}]}}"#,
-            tabs_json.join(",")
-        )
-    }
-
-    fn cmd_list_panes(&self, all: bool) -> String {
-        let mut list = Vec::new();
-        if all {
-            for tab in self.workspace.tabs() {
-                let is_active_tab = self.workspace.is_active_tab(tab.id);
-                for pane in tab.ordered_panes() {
-                    let proc_name = pane.pty.process_name()
-                        .unwrap_or_else(|| "shell".to_string());
-                    list.push(format!(
-                        r#"{{"id":{},"tab_id":{},"process":"{}","x":{},"y":{},"width":{},"height":{},"active":{}}}"#,
-                        pane.id,
-                        tab.id,
-                        proc_name,
-                        pane.bound().x,
-                        pane.bound().y,
-                        pane.bound().width,
-                        pane.bound().height,
-                        is_active_tab && pane.id == tab.active_pane_id(),
-                    ));
-                }
-            }
-        } else {
-            let active_tab = self.workspace.active_tab();
-            for (id, pane) in active_tab.panes() {
+                let proc_name = pane_process(pane, "shell");
                 list.push(format!(
-                    r#"{{"id":{},"x":{},"y":{},"width":{},"height":{},"active":{},"bytes":{},"cursor_col":{},"cursor_row":{}}}"#,
-                    id,
+                    r#"{{"id":{},"tab_id":{},"process":"{}","x":{},"y":{},"width":{},"height":{},"active":{}}}"#,
+                    pane.id,
+                    tab.id,
+                    proc_name,
                     pane.bound().x,
                     pane.bound().y,
                     pane.bound().width,
                     pane.bound().height,
-                    *id == active_tab.active_pane_id(),
-                    self.bytes_ingested,
-                    pane.grid.cursor_col(),
-                    pane.grid.cursor_row(),
+                    is_active_tab && pane.id == tab.active_pane_id(),
                 ));
             }
         }
-        let meta = self.host.json_fields();
-        format!(
-            r#"{{"status":"ok",{meta},"session":{{{meta}}},"panes":[{}]}}"#,
-            list.join(",")
-        )
-    }
-
-    fn cmd_split_pane(&mut self, axis: SplitAxis) -> String {
-        match self.spawn_split(axis) {
-            Ok(id) => format!(r#"{{"status":"ok","pane_id":{id}}}"#),
-            Err(e) => format!(r#"{{"status":"error","message":"{e}"}}"#),
-        }
-    }
-
-    fn cmd_focus(&mut self, query: &str) -> String {
-        match self.focus_target(query) {
-            Ok(FocusMatch::Pane { pane_id, tab_id, .. }) => {
-                format!(r#"{{"status":"ok","focused_pane":{pane_id},"tab_id":{tab_id}}}"#)
-            }
-            Ok(FocusMatch::Tab { tab_id, .. }) => {
-                format!(r#"{{"status":"ok","focused_tab":{tab_id}}}"#)
-            }
-            Ok(FocusMatch::Process {
-                pane_id,
-                tab_id,
-                process,
-                ..
-            }) => format!(
-                r#"{{"status":"ok","focused_pane":{pane_id},"process":"{process}","tab_id":{tab_id}}}"#
-            ),
-            Err(msg) => format!(r#"{{"status":"error","message":"{msg}"}}"#),
-        }
-    }
-
-    fn cmd_set_theme(&mut self, name: &str) -> String {
-        match self.set_theme(name) {
-            Ok(theme_name) => format!(r#"{{"status":"ok","theme":"{theme_name}"}}"#),
-            Err(msg) => format!(r#"{{"status":"error","message":"{msg}"}}"#),
-        }
-    }
-
-    fn cmd_close_tab(&mut self, tab_id: Option<u32>) -> String {
-        match self.close_tab_by_id(tab_id) {
-            Ok(()) => r#"{"status":"ok"}"#.to_string(),
-            Err(msg) => format!(r#"{{"status":"error","message":"{msg}"}}"#),
-        }
-    }
-
-    fn cmd_list_stashed(&self) -> String {
-        let mut list = Vec::new();
-        for (&pid, stashed) in self.workspace.stashed() {
-            let proc_name = stashed.pane.pty.process_name()
-                .unwrap_or_else(|| "task".to_string());
+    } else {
+        let active_tab = session.workspace.active_tab();
+        for (id, pane) in active_tab.panes() {
             list.push(format!(
-                r#"{{"id":{},"process":"{}","origin_tab_id":{},"stashed_secs_ago":{}}}"#,
-                pid,
-                proc_name,
-                stashed.origin_tab_id,
-                stashed.stashed_at.elapsed().as_secs()
+                r#"{{"id":{},"x":{},"y":{},"width":{},"height":{},"active":{},"bytes":{},"cursor_col":{},"cursor_row":{}}}"#,
+                id,
+                pane.bound().x,
+                pane.bound().y,
+                pane.bound().width,
+                pane.bound().height,
+                *id == active_tab.active_pane_id(),
+                session.bytes_ingested,
+                pane.grid.cursor_col(),
+                pane.grid.cursor_row(),
             ));
         }
-        format!(r#"{{"status":"ok","stashed_panes":[{}]}}"#, list.join(","))
     }
+    let meta = session.host.json_fields();
+    format!(
+        r#"{{"status":"ok",{meta},"session":{{{meta}}},"panes":[{}]}}"#,
+        list.join(",")
+    )
+}
 
+fn split_pane(session: &mut Session, axis: SplitAxis) -> String {
+    match session.spawn_split(axis) {
+        Ok(id) => format!(r#"{{"status":"ok","pane_id":{id}}}"#),
+        Err(e) => format!(r#"{{"status":"error","message":"{e}"}}"#),
+    }
+}
+
+fn focus(session: &mut Session, query: &str) -> String {
+    match session.focus_target(query) {
+        Ok(FocusMatch::Pane { pane_id, tab_id, .. }) => {
+            format!(r#"{{"status":"ok","focused_pane":{pane_id},"tab_id":{tab_id}}}"#)
+        }
+        Ok(FocusMatch::Tab { tab_id, .. }) => {
+            format!(r#"{{"status":"ok","focused_tab":{tab_id}}}"#)
+        }
+        Ok(FocusMatch::Process {
+            pane_id,
+            tab_id,
+            process,
+            ..
+        }) => format!(
+            r#"{{"status":"ok","focused_pane":{pane_id},"process":"{process}","tab_id":{tab_id}}}"#
+        ),
+        Err(msg) => format!(r#"{{"status":"error","message":"{msg}"}}"#),
+    }
+}
+
+fn set_theme(session: &mut Session, name: &str) -> String {
+    match session.set_theme(name) {
+        Ok(theme_name) => format!(r#"{{"status":"ok","theme":"{theme_name}"}}"#),
+        Err(msg) => format!(r#"{{"status":"error","message":"{msg}"}}"#),
+    }
+}
+
+fn close_tab(session: &mut Session, tab_id: Option<u32>) -> String {
+    match session.close_tab_id(tab_id) {
+        Ok(()) => r#"{"status":"ok"}"#.to_string(),
+        Err(msg) => format!(r#"{{"status":"error","message":"{msg}"}}"#),
+    }
+}
+
+fn list_stashed(session: &Session) -> String {
+    let mut list = Vec::new();
+    for (&pid, stashed) in session.workspace.stashed() {
+        let proc_name = pane_process(&stashed.pane, "task");
+        list.push(format!(
+            r#"{{"id":{},"process":"{}","origin_tab_id":{},"stashed_secs_ago":{}}}"#,
+            pid,
+            proc_name,
+            stashed.origin_tab_id,
+            stashed.stashed_at.elapsed().as_secs()
+        ));
+    }
+    format!(r#"{{"status":"ok","stashed_panes":[{}]}}"#, list.join(","))
+}
+
+impl Session {
     /// Dispatch one line of the control plane. docs/65 Rule 3 at the socket
     /// boundary: [`ControlCommand::parse`] tokenizes once; the handlers below
     /// only ever see typed fields, so no branch re-inspects raw input.
@@ -406,7 +409,7 @@ impl Session {
         };
 
         match cmd {
-            ControlCommand::ListTabs => self.cmd_list_tabs(),
+            ControlCommand::ListTabs => list_tabs(self),
             ControlCommand::NewTab { title } => match self.new_tab(title.as_deref()) {
                 Ok(new_id) => format!(r#"{{"status":"ok","tab_id":{new_id}}}"#),
                 Err(e) => format!(r#"{{"status":"error","message":"{e}"}}"#),
@@ -416,25 +419,25 @@ impl Session {
                 format!(r#"{{"status":"ok","title":"{title}"}}"#)
             }
             ControlCommand::SelectTab { tab_id } => {
-                if tab_id.is_some_and(|id| self.select_tab_by_id(id)) {
+                if tab_id.is_some_and(|id| self.switch_tab_id(id)) {
                     r#"{"status":"ok"}"#.to_string()
                 } else {
                     r#"{"status":"error","message":"tab not found"}"#.to_string()
                 }
             }
-            ControlCommand::CloseTab { tab_id } => self.cmd_close_tab(tab_id),
+            ControlCommand::CloseTab { tab_id } => close_tab(self, tab_id),
             ControlCommand::ChooseTree => {
                 self.open_switcher();
                 r#"{"status":"ok","message":"choose-tree opened"}"#.to_string()
             }
-            ControlCommand::ListTree => self.cmd_list_tree(),
+            ControlCommand::ListTree => list_tree(self),
             ControlCommand::Session => {
                 let meta = self.host.json_fields();
                 format!(r#"{{"status":"ok",{meta},"session":{{{meta}}}}}"#)
             }
-            ControlCommand::ListPanes { all } => self.cmd_list_panes(all),
-            ControlCommand::SplitPane { axis } => self.cmd_split_pane(axis),
-            ControlCommand::Focus { query } => self.cmd_focus(&query),
+            ControlCommand::ListPanes { all } => list_panes(self, all),
+            ControlCommand::SplitPane { axis } => split_pane(self, axis),
+            ControlCommand::Focus { query } => focus(self, &query),
             ControlCommand::ClosePane { pane_id } => {
                 let pid = pane_id.unwrap_or_else(|| self.workspace.active_tab().active_pane_id());
                 self.remove_pane(pid);
@@ -456,8 +459,8 @@ impl Session {
                 Ok(()) => r#"{"status":"ok","message":"swapped sibling panes"}"#.to_string(),
                 Err(e) => format!(r#"{{"status":"error","message":"{e}"}}"#),
             },
-            ControlCommand::ListStashed => self.cmd_list_stashed(),
-            ControlCommand::SetTheme { name } => self.cmd_set_theme(&name),
+            ControlCommand::ListStashed => list_stashed(self),
+            ControlCommand::SetTheme { name } => set_theme(self, &name),
             ControlCommand::SendKeys { keys } => {
                 if let Some(pane) = self.workspace.active_pane() {
                     let _ = rustix::io::write(&pane.pty.master, keys.as_bytes());

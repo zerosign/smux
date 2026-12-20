@@ -13,7 +13,7 @@ use crate::mux::pane::Drain;
 pub use crate::mux::workspace::{Pane, StashedPane, Tab, Workspace};
 use crate::term::cell::TerminalCell;
 use crate::ui::compositor::{Compositor, Viewport};
-use crate::ui::scheduler::{FrameScheduler, PerformanceConfig};
+use crate::ui::scheduler::{FlushMode, FrameScheduler, PerformanceConfig};
 use crate::ui::sink::Display;
 use crate::ui::switcher::PaneSwitcher;
 use crate::ui::tabbar::{TabBar, TabBarPosition};
@@ -121,39 +121,39 @@ pub(super) enum LayoutEffect {
 }
 
 pub struct Session {
-    pub workspace: Workspace,
-    pub screen_cols: u16,
-    pub screen_rows: u16,
-    pub needs_render: bool,
-    pub compositor: Compositor,
-    pub display: Display,
+    pub(crate) workspace: Workspace,
+    pub(crate) screen_cols: u16,
+    pub(crate) screen_rows: u16,
+    pub(crate) needs_render: bool,
+    pub(crate) compositor: Compositor,
+    pub(crate) display: Display,
     loop_handle: LoopHandle<'static, Session>,
-    pub tab_bar: TabBar,
-    pub host: HostInfo,
-    pub should_exit: bool,
-    pub clipboard: crate::input::clipboard::Clipboard,
-    pub interaction: InteractionMode,
+    pub(crate) tab_bar: TabBar,
+    pub(crate) host: HostInfo,
+    pub(crate) should_exit: bool,
+    pub(crate) clipboard: crate::input::clipboard::Clipboard,
+    pub(crate) interaction: InteractionMode,
     /// Bracketed-paste framing and 25 ms retry timer (`crate::input::paste`).
-    pub paste: crate::input::paste::Paste,
+    pub(crate) paste: crate::input::paste::Paste,
     /// Reusable scratch buffer for PTY reads.
     pty_buf: Vec<u8>,
     /// Total PTY bytes ingested across the session.
-    pub bytes_ingested: usize,
+    pub(crate) bytes_ingested: usize,
     /// Whether the previous tick hit `MAX_PTY_READS_PER_TICK` and yielded early.
-    pub pty_yielded: bool,
+    pub(crate) pty_yielded: bool,
     /// Frame-pacing scheduler for render debouncing.
-    pub scheduler: FrameScheduler,
+    pub(crate) scheduler: FrameScheduler,
     /// Configurable scheduler and PTY drain tuning parameters.
-    pub perf: PerformanceConfig,
+    pub(crate) perf: PerformanceConfig,
     /// Active visual theme palette across all smux UI elements.
-    pub theme: Theme,
+    pub(crate) theme: Theme,
     pub(crate) attention: crate::mux::attention::Attention,
     pub(crate) features: crate::config::FeaturePolicy,
     spawn_shells: bool,
     /// Timestamp of the last stdin input, used for hybrid idle `epoll_wait` timeout.
-    pub last_input_at: Option<std::time::Instant>,
-    pub cell_px: CellPx,
-    pub keys: KeyEngine,
+    pub(crate) last_input_at: Option<std::time::Instant>,
+    pub(crate) cell_px: CellPx,
+    pub(crate) keys: KeyEngine,
 }
 
 impl Session {
@@ -263,13 +263,77 @@ impl Session {
         Rect::new(0, 0, self.screen_cols, self.screen_rows)
     }
 
+    #[inline]
+    #[must_use]
+    pub const fn should_exit(&self) -> bool {
+        self.should_exit
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn bytes_ingested(&self) -> usize {
+        self.bytes_ingested
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn batch_drain_iters(&self) -> usize {
+        self.perf.batch_drain_iters
+    }
+
+    /// Clones the paste-flush timer descriptor so the event loop can arm it.
+    ///
+    /// # Errors
+    /// Returns an `io::Error` if duplicating the timer descriptor fails.
+    pub fn clone_paste_flush_fd(&self) -> io::Result<OwnedFd> {
+        self.paste.try_clone_flush_fd()
+    }
+
+    /// Computes the next `epoll_wait` dispatch timeout and resets the PTY yield flag.
+    pub fn next_dispatch_timeout(&mut self) -> Option<std::time::Duration> {
+        let recently_active = self
+            .last_input_at
+            .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(200));
+        let timeout = if self.pty_yielded {
+            Some(std::time::Duration::ZERO)
+        } else if self.needs_render || recently_active {
+            Some(self.perf.batch_debounce())
+        } else {
+            None
+        };
+        self.pty_yielded = false;
+        timeout
+    }
+
+    /// Evaluates whether a pending render should run now or wait for coalescing.
+    pub fn evaluate_render(&mut self, now: std::time::Instant) -> Option<FlushMode> {
+        if !self.needs_render {
+            return None;
+        }
+        let is_syncing = self
+            .workspace
+            .active_pane()
+            .is_some_and(|p| p.grid.modes().sync_output());
+        Some(self.scheduler.evaluate(now, is_syncing))
+    }
+
+    /// Renders a frame and notifies the pacing scheduler on completion.
+    ///
+    /// # Errors
+    /// Returns an `io::Error` if flushing frame output fails.
+    pub fn finish_render(&mut self, now: std::time::Instant) -> io::Result<()> {
+        self.render_frame()?;
+        self.scheduler.on_render_complete(now);
+        Ok(())
+    }
+
     /// The single screen/chrome/content split (docs/65 Rule 6). Every pane
     /// rect, PTY size, and render clip derives from `content`; the bar's own
     /// row derives from `chrome`. Call sites must not re-derive `rows - 1`.
     #[inline]
     #[must_use]
     pub fn layout(&self) -> ScreenLayout {
-        self.tab_bar.position.layout(GridSize::new(
+        self.tab_bar.position().layout(GridSize::new(
             self.screen_cols as usize,
             self.screen_rows as usize,
         ))
@@ -352,7 +416,7 @@ impl Session {
         self.needs_render = true;
     }
 
-    pub fn select_tab_by_id(&mut self, tab_id: u32) -> bool {
+    pub fn switch_tab_id(&mut self, tab_id: u32) -> bool {
         let Some(pos) = self.workspace.tab_idx_by_id(tab_id) else {
             return false;
         };
@@ -364,7 +428,7 @@ impl Session {
     ///
     /// # Errors
     /// Returns an error string when only one tab remains or `tab_id` does not exist.
-    pub fn close_tab_by_id(&mut self, tab_id: Option<u32>) -> Result<(), &'static str> {
+    pub fn close_tab_id(&mut self, tab_id: Option<u32>) -> Result<(), &'static str> {
         if self.workspace.tab_count() <= 1 {
             return Err("cannot close last tab");
         }

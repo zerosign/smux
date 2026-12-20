@@ -106,7 +106,7 @@ struct TabItem {
 /// all lived as three loose fields on Session; one feature, one owner.
 #[derive(Debug, Clone)]
 pub struct TabBar {
-    pub position: TabBarPosition,
+    position: TabBarPosition,
     items: Vec<TabItem>,
     active_idx: usize,
     bounds: Rect,
@@ -133,6 +133,12 @@ impl TabBar {
     #[inline]
     pub fn mark_dirty(&mut self) {
         self.dirty = true;
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn position(&self) -> TabBarPosition {
+        self.position
     }
 
     pub fn set_position(&mut self, position: TabBarPosition) {

@@ -9,7 +9,7 @@ use super::sgr::SgrHandler;
 use super::{VteDispatcher, VteViewport};
 
 impl<V: VteViewport> VteDispatcher<'_, V> {
-    fn csi_cursor_motion(&mut self, params: &CsiParams, action: u8) -> bool {
+    fn cursor_motion(&mut self, params: &CsiParams, action: u8) -> bool {
         match action {
             // Cursor Position (CUP / HVP)
             b'H' | b'f' => {
@@ -152,7 +152,7 @@ impl<V: VteViewport> VteDispatcher<'_, V> {
         }
     }
 
-    fn csi_erase_and_scroll(&mut self, params: &CsiParams, is_private: bool, action: u8) -> bool {
+    fn erase_and_scroll(&mut self, params: &CsiParams, is_private: bool, action: u8) -> bool {
         match action {
             // Erase in Display (ED)
             b'J' => self.erase_in_display(params.get(0, 0)),
@@ -240,7 +240,7 @@ impl<V: VteViewport> VteDispatcher<'_, V> {
         true
     }
 
-    fn csi_dch_ich(&mut self, params: &CsiParams, action: u8) -> bool {
+    fn dch_ich(&mut self, params: &CsiParams, action: u8) -> bool {
         let n = (params.get(0, 1) as usize).max(1);
         let row = self.grid.cursor.pos.row;
         let row_start = self.grid.row_start(row);
@@ -293,7 +293,7 @@ impl<V: VteViewport> VteDispatcher<'_, V> {
         }
     }
 
-    fn csi_queries(
+    fn queries(
         &mut self,
         params: &CsiParams,
         intermediates: &[u8],
@@ -383,7 +383,7 @@ impl<V: VteViewport> VteDispatcher<'_, V> {
         }
     }
 
-    fn csi_style_and_reset(
+    fn style_and_reset(
         &mut self,
         params: &CsiParams,
         intermediates: &[u8],
@@ -445,7 +445,7 @@ impl<V: VteViewport> VteDispatcher<'_, V> {
         }
     }
 
-    fn csi_modes_and_cursor_stack(
+    fn modes_and_cursor_stack(
         &mut self,
         params: &CsiParams,
         intermediates: &[u8],
@@ -516,12 +516,12 @@ impl<V: VteViewport> VteDispatcher<'_, V> {
 
     pub(super) fn dispatch_csi(&mut self, params: &CsiParams, intermediates: &[u8], action: u8) {
         let is_private = params.has_prefix(b'?') || intermediates.first() == Some(&b'?');
-        if self.csi_cursor_motion(params, action)
-            || self.csi_erase_and_scroll(params, is_private, action)
-            || self.csi_dch_ich(params, action)
-            || self.csi_queries(params, intermediates, is_private, action)
-            || self.csi_style_and_reset(params, intermediates, is_private, action)
-            || self.csi_modes_and_cursor_stack(params, intermediates, is_private, action)
+        if self.cursor_motion(params, action)
+            || self.erase_and_scroll(params, is_private, action)
+            || self.dch_ich(params, action)
+            || self.queries(params, intermediates, is_private, action)
+            || self.style_and_reset(params, intermediates, is_private, action)
+            || self.modes_and_cursor_stack(params, intermediates, is_private, action)
         {
             self.sync_cursor();
             return;

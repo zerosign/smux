@@ -134,20 +134,10 @@ fn compose_pane(
             }
         }
         let overlay = pane.grid.host_mut().take_pixels();
-        let to_screen =
-            |r: Rect| Rect::new(clipped.x + r.x, clipped.y + r.y, r.width, r.height).clip(clipped);
         for layer in overlay.layers() {
             reemit_strips(compositor, clipped, max_rows, layer.touched(), layer.rects());
-            for &r in layer.rects() {
-                let sr = to_screen(r);
-                if sr.width > 0 && sr.height > 0 {
-                    screen_pixels.push(sr);
-                }
-            }
         }
-        if overlay.is_unbounded() {
-            screen_pixels.push(clipped);
-        }
+        overlay.push_screen_rects(clipped, screen_pixels);
     }
 
     pane.clear_damage();

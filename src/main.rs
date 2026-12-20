@@ -109,57 +109,34 @@ CONFIG:
 
 fn run_event_loop(event_loop: &mut EventLoop<Session>, session: &mut Session) -> io::Result<()> {
     loop {
-        let recently_active = session
-            .last_input_at
-            .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(200));
-        
-        let timeout = if session.pty_yielded {
-            Some(std::time::Duration::ZERO)
-        } else if session.needs_render || recently_active {
-            Some(session.perf.batch_debounce())
-        } else {
-            None
-        };
-
-        session.pty_yielded = false;
+        let timeout = session.next_dispatch_timeout();
 
         event_loop
             .dispatch(timeout, session)
             .map_err(|e| io::Error::other(e.to_string()))?;
 
-        if session.should_exit {
+        if session.should_exit() {
             log::info!("Session should_exit is true, exiting event loop");
             break;
         }
 
-        let is_syncing = session
-            .workspace
-            .active_pane()
-            .is_some_and(|p| p.grid.modes().sync_output());
-
-        if session.needs_render {
-            let now = std::time::Instant::now();
-            match session.scheduler.evaluate(now, is_syncing) {
-                FlushMode::Immediate => {
-                    session.render_frame()?;
-                    session.scheduler.on_render_complete(now);
-                }
-                FlushMode::BatchDebounced => {
-                    // Drain coalesced PTY packets to prevent rendering incomplete frame bursts
-                    for _ in 0..session.perf.batch_drain_iters {
-                        let prev_bytes = session.bytes_ingested;
-                        event_loop
-                            .dispatch(Some(std::time::Duration::ZERO), session)
-                            .map_err(|e| io::Error::other(e.to_string()))?;
-                        if session.bytes_ingested == prev_bytes || session.should_exit {
-                            break;
-                        }
+        let now = std::time::Instant::now();
+        match session.evaluate_render(now) {
+            Some(FlushMode::Immediate) => session.finish_render(now)?,
+            Some(FlushMode::BatchDebounced) => {
+                // Drain coalesced PTY packets to prevent rendering incomplete frame bursts
+                for _ in 0..session.batch_drain_iters() {
+                    let prev_bytes = session.bytes_ingested();
+                    event_loop
+                        .dispatch(Some(std::time::Duration::ZERO), session)
+                        .map_err(|e| io::Error::other(e.to_string()))?;
+                    if session.bytes_ingested() == prev_bytes || session.should_exit() {
+                        break;
                     }
-                    session.render_frame()?;
-                    session.scheduler.on_render_complete(now);
                 }
-                FlushMode::Wait => {}
+                session.finish_render(now)?;
             }
+            Some(FlushMode::Wait) | None => {}
         }
     }
     Ok(())
@@ -174,7 +151,7 @@ fn register_aux_sources(
     // has pending paste output (non-blocking PTY writes that hit EAGAIN).
     // Disarmed (zero interval) whenever drained, so the loop never wakes for it.
     let flush_source = Generic::new(
-        session.paste.try_clone_flush_fd().expect("clone flush timerfd"),
+        session.clone_paste_flush_fd().expect("clone flush timerfd"),
         Interest::READ,
         Mode::Level,
     );

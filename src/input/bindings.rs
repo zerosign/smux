@@ -594,22 +594,22 @@ pub fn default_bindings() -> Vec<(Vec<u8>, Action)> {
 // ---------------------------------------------------------------------------
 
 #[derive(serde::Deserialize, Default)]
-pub struct SettingsFile {
+pub(crate) struct SettingsFile {
     #[serde(default, rename = "resize-step")]
-    pub resize_step: Option<u16>,
+    pub(crate) resize_step: Option<u16>,
     #[serde(default)]
-    pub unbind: Vec<String>,
+    pub(crate) unbind: Vec<String>,
 }
 
 #[derive(serde::Deserialize, Default)]
-pub struct KeybindsFile {
+pub(crate) struct KeybindsFile {
     #[serde(default)]
-    pub settings: SettingsFile,
+    pub(crate) settings: SettingsFile,
     #[serde(default)]
-    pub performance: Option<crate::ui::scheduler::PerformanceConfig>,
+    pub(crate) performance: Option<crate::ui::scheduler::PerformanceConfig>,
     /// sequence spec -> action name, e.g. "C-s Up" = "resize-up"
     #[serde(default)]
-    pub keys: BTreeMap<String, String>,
+    pub(crate) keys: BTreeMap<String, String>,
 }
 
 impl Default for KeyEngine {
@@ -637,7 +637,7 @@ impl KeyEngine {
     }
 
     #[must_use]
-    pub fn build_from_parts(
+    pub(crate) fn build_from_parts(
         settings: &SettingsFile,
         keys: &BTreeMap<String, String>,
     ) -> (Self, Vec<String>) {
