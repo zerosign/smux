@@ -23,15 +23,11 @@ use crate::layout::bsp::{CellPx, GridPos, GridSize, Rect};
 use crate::term::damage::DamageTracker;
 use crate::layout::geom::{PxExtent, cells, count};
 
-/// Pane-local Sixel lifecycle: emitted/needs-repaint latches and the
-/// currently-covered cell rect, with all transitions as methods.
+/// Pane-local Sixel lifecycle: emitted flag and currently-covered cell rect.
 #[derive(Default)]
 pub struct SixelState {
     /// A live image was forwarded and the host may still show it.
     emitted: bool,
-    /// Edge latch: the screen was wiped while an image was live, so the
-    /// compositor must force-overwrite its region (`take_cleared` consumer).
-    cleared_latch: bool,
     /// Cell rect (pane-local virtual grid) currently carrying host pixels.
     overlay: Option<Rect>,
     /// Rows where a cell write or erase actually overlapped `overlay` columns.
@@ -40,7 +36,7 @@ pub struct SixelState {
 
 impl SixelState {
     /// A sixel DCS was just forwarded: re-arm the overlay for the covered
-    /// rect (None when the extent is unknowable → only full-clear safety).
+    /// rect (None when the extent is unknowable → whole-pane fallback).
     #[inline]
     pub fn note_image(&mut self, covered: Option<Rect>) {
         self.emitted = true;
@@ -48,22 +44,18 @@ impl SixelState {
         self.touched_rows.clear();
     }
 
-    /// The pane's screen was cleared while graphics may be live: drop the
-    /// overlay, latch for compositor-wide invalidation (`take_cleared`).
+    /// Drops the live image and overlay tracking (screen clear / alt-screen / resize).
     #[inline]
-    pub fn note_screen_clear(&mut self) {
-        if self.emitted {
-            self.emitted = false;
-            self.cleared_latch = true;
-            self.overlay = None;
-            self.touched_rows.clear();
-        }
+    pub fn clear(&mut self) {
+        self.emitted = false;
+        self.overlay = None;
+        self.touched_rows.clear();
     }
 
-    /// Render-side consumption of the screen-clear latch.
     #[inline]
-    pub fn take_cleared(&mut self) -> bool {
-        std::mem::take(&mut self.cleared_latch)
+    #[must_use]
+    pub fn is_unbounded(&self) -> bool {
+        self.emitted && self.overlay.is_none()
     }
 
     /// Cells the host may currently paint pixels over (docs/63 forcing rule:
@@ -93,20 +85,6 @@ impl SixelState {
     #[inline]
     pub fn take_touched_rows(&mut self) -> DamageTracker {
         std::mem::take(&mut self.touched_rows)
-    }
-
-    /// Pane-tree lifecycle (docs/65 §6). Detach and resize both invalidate the
-    /// one fact this struct owns: the pane-local overlay rect no longer maps
-    /// to host cells, while the host may still be showing the pixels. That is
-    /// exactly `note_screen_clear` — drop tracking AND raise the
-    /// full-invalidation latch. A focus change is pixel-irrelevant.
-    #[inline]
-    pub fn note_tree_event(&mut self, ev: crate::mux::event::TreeEvent) {
-        use crate::mux::event::TreeEvent;
-        match ev {
-            TreeEvent::Detached { .. } | TreeEvent::Resized { .. } => self.note_screen_clear(),
-            TreeEvent::Focused { .. } => {}
-        }
     }
 
     /// Content shifted (scroll region ops): coordinates go stale; rows are
@@ -411,20 +389,19 @@ mod tests {
         s.arm_from_payload(b"\"1;1;32;32", GridPos::new(16, 8), screen, cell);
         assert_eq!(s.overlay().map(|r| (r.width, r.height)), Some((4, 2)));
 
-        // Screen clear: overlay gone, cleared latch raised exactly once.
-        s.note_screen_clear();
+        // Clear drops both emitted flag and overlay.
+        s.clear();
         assert_eq!(s.overlay(), None);
-        assert!(s.take_cleared());
-        assert!(!s.take_cleared(), "latch is edge-triggered");
+        assert!(!s.emitted);
 
-        // Re-arm by a new image, then scroll: overlay drops without a
-        // screen-clear latch (scroll damage re-emits rows itself).
+        // Re-arm by a new image, then scroll: overlay drops while emitted remains.
         s.arm_from_payload(b"\"1;1;16;16", GridPos::new(0, 0), screen, cell);
         s.disarm();
         assert_eq!(s.overlay(), None);
-        assert!(!s.take_cleared(), "disarm is not a screen clear");
+        assert!(s.is_unbounded());
 
         // Cursor already off-screen: no overlay (nothing to force).
+        s.clear();
         s.arm_from_payload(b"\"1;1;16;16", GridPos::new(25, 1), screen, cell);
         assert_eq!(s.overlay(), None);
     }

@@ -10,7 +10,6 @@ use crate::input::paste::{PASTE_END, PASTE_START};
 use crate::layout::bsp::{CellPx, GridSize, Rect, ResizeDirection, SplitAxis};
 use crate::layout::geom::ScreenLayout;
 use crate::mux::pane::Drain;
-use crate::mux::event::TreeEvent;
 pub use crate::mux::workspace::{Pane, StashedPane, Tab, Workspace};
 use crate::term::cell::TerminalCell;
 use crate::ui::compositor::{Compositor, Viewport};
@@ -302,7 +301,7 @@ impl Session {
     }
 
     pub fn invalidate_all(&mut self) {
-        self.compositor.invalidate_sixel();
+        self.compositor.invalidate_pixels();
         for r in 0..self.screen_rows as usize {
             let row = self.compositor.front_row_mut(r);
             for cell in row.iter_mut() {
@@ -315,50 +314,6 @@ impl Session {
         self.needs_render = true;
     }
 
-    /// Route one structural tree event to the state that must not outlive the
-    /// mutation (docs/65 §6). The match is the contract: every event variant
-    /// has to be answered, or the compiler rejects a future pixel source that
-    /// forgets one.
-    ///
-    /// Pixel owners are consumed BEFORE the pane is removed (`Detached`) so
-    /// their full-invalidation latch still reaches the compositor; the host's
-    /// mirrors are intentionally untouched here because they are diffed
-    /// change-only off the active pane at render time (docs/63) — forgetting
-    /// them would suppress the "clear on focus" emission.
-    fn note_tree_event(&mut self, ev: TreeEvent) {
-        match ev {
-            TreeEvent::Focused { .. } => {}
-            TreeEvent::Detached { pane_id } | TreeEvent::Resized { pane_id } => {
-                let stale = match self.workspace.pane_mut(pane_id) {
-                    Some(pane) => {
-                        let host = pane.grid.host_mut();
-                        host.note_tree_event(ev);
-                        host.take_sixel_cleared()
-                    }
-                    None => false,
-                };
-                if stale {
-                    self.compositor.invalidate_sixel();
-                }
-            }
-        }
-    }
-
-    /// Geometry changed for every pane in `tab_idx` (layout collapse, split,
-    /// zoom, screen resize). One pass, no per-pane lookup.
-    pub(super) fn note_tree_resized_tab(&mut self, tab_idx: usize) {
-        let stale = self.workspace.tab_mut(tab_idx).is_some_and(|tab| {
-            tab.panes_mut().fold(false, |acc, (&pane_id, pane)| {
-                let host = pane.grid.host_mut();
-                host.note_tree_event(TreeEvent::Resized { pane_id });
-                acc | host.take_sixel_cleared()
-            })
-        });
-        if stale {
-            self.compositor.invalidate_sixel();
-        }
-    }
-
     /// Applies a scoped layout/chrome invalidation effect without over-clearing background tabs.
     pub(super) fn apply_layout_effect(&mut self, effect: LayoutEffect) {
         match effect {
@@ -367,7 +322,6 @@ impl Session {
                 self.needs_render = true;
             }
             LayoutEffect::TabGeometry(tab_idx) => {
-                self.note_tree_resized_tab(tab_idx);
                 if tab_idx == self.workspace.active_tab_idx() {
                     self.invalidate_all();
                 } else {
@@ -403,20 +357,6 @@ impl Session {
         if self.workspace.tab_count() <= 1 {
             return false;
         }
-        let Some(tab) = self.workspace.tab_mut(idx) else {
-            return false;
-        };
-        // Every pane in the tab leaves the visible tree with it; latch host
-        // invalidation before the state is dropped (docs/65 §6).
-        let mut stale_pixels = false;
-        for (&pane_id, pane) in tab.panes_mut() {
-            let host = pane.grid.host_mut();
-            host.note_tree_event(TreeEvent::Detached { pane_id });
-            stale_pixels |= host.take_sixel_cleared();
-        }
-        if stale_pixels {
-            self.compositor.invalidate_sixel();
-        }
         let Some((tab, new_idx)) = self.workspace.remove_tab(idx) else {
             return false;
         };
@@ -445,10 +385,6 @@ impl Session {
 
         let new_bounds = self.workspace_rect();
         self.workspace.resize_all(new_bounds);
-
-        for tab_idx in 0..self.workspace.tab_count() {
-            self.note_tree_resized_tab(tab_idx);
-        }
         self.invalidate_all();
     }
 
@@ -521,17 +457,6 @@ impl Session {
         if prev_pane_id == next_pane_id {
             return;
         }
-        // Canonical focus funnel: pixel owners get the lifecycle event they
-        // currently ignore (focus does not move pixels), so a future
-        // focus-scoped feature must state its policy there.
-        self.note_tree_event(TreeEvent::Focused {
-            pane_id: prev_pane_id,
-            active: false,
-        });
-        self.note_tree_event(TreeEvent::Focused {
-            pane_id: next_pane_id,
-            active: true,
-        });
         if let Some(prev) = self.workspace.pane(prev_pane_id) {
             prev.notify_focus(false);
         }
@@ -557,9 +482,7 @@ impl Session {
         pane.set_cell_px(self.cell_px);
         self.register_pane(&mut pane)?;
 
-        if self.workspace.insert_pane_in_active_tab(pane, rect) {
-            self.note_tree_resized_tab(self.workspace.active_tab_idx());
-        }
+        let _ = self.workspace.insert_pane_in_active_tab(pane, rect);
         self.invalidate_all();
 
         Ok(pane_id)
@@ -612,15 +535,11 @@ impl Session {
 
     /// Close a pane inside a known tab index, updating layout and exit state.
     fn close_pane_in_tab(&mut self, tab_idx: usize, pane_id: u32) {
-        // Before the pane is dropped: its pixel owners latch host invalidation.
-        self.note_tree_event(TreeEvent::Detached { pane_id });
         // Remove pane and its calloop event source tokens
         let (removed, next_active, tab_empty) = self.workspace.remove_pane_in_tab(tab_idx, pane_id);
         if let Some(pane) = removed {
             self.unregister_pane(&pane);
         }
-        // The collapse resizes the surviving sibling(s).
-        self.note_tree_resized_tab(tab_idx);
 
         // Empty tab handling
         if tab_empty {
@@ -698,15 +617,8 @@ impl Session {
     /// Returns an error string if no pane can be stashed.
     pub fn stash_pane(&mut self) -> Result<u32, String> {
         let (active_tab_idx, target_pane_id) = self.workspace.validate_stash()?;
-        // The pane leaves the visible tree: its pixel owners latch host
-        // invalidation before the state moves to the stash pool (docs/65 §6).
-        self.note_tree_event(TreeEvent::Detached {
-            pane_id: target_pane_id,
-        });
         let (origin_axis, close_empty) =
             self.workspace.stash_pane_at(active_tab_idx, target_pane_id);
-        // The sibling expands into the vacated cells.
-        self.note_tree_resized_tab(active_tab_idx);
         if close_empty {
             self.close_tab(active_tab_idx);
         }

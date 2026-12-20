@@ -1,5 +1,4 @@
 pub mod attention;
-pub mod event;
 pub mod input;
 pub mod ipc;
 pub mod osc_7501;

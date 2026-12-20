@@ -107,7 +107,13 @@ fn reemit_strips<'a>(
     }
 }
 
-fn compose_pane(pane: &mut Pane, screen_rect: Rect, compositor: &mut Compositor, theme: &Theme) {
+fn compose_pane(
+    pane: &mut Pane,
+    screen_rect: Rect,
+    compositor: &mut Compositor,
+    theme: &Theme,
+    screen_pixels: &mut Vec<Rect>,
+) {
     let clipped = pane.bound().clip(screen_rect);
     if clipped.width == 0 || clipped.height == 0 {
         pane.clear_damage();
@@ -129,15 +135,33 @@ fn compose_pane(pane: &mut Pane, screen_rect: Rect, compositor: &mut Compositor,
                 compositor.blit_row(clipped, r, pane.grid.row_cells(r));
             }
         }
-        let overlay = pane.grid.host().sixel_overlay();
-        let touched = pane.grid.host_mut().take_sixel_touched_rows();
-        if let Some(ov) = overlay {
-            reemit_strips(compositor, clipped, max_rows, &touched, &[ov]);
+        let overlay = pane.grid.host_mut().take_pixel_overlay();
+        let to_screen =
+            |r: Rect| Rect::new(clipped.x + r.x, clipped.y + r.y, r.width, r.height).clip(clipped);
+        if let Some(ov) = overlay.sixel.0 {
+            reemit_strips(compositor, clipped, max_rows, &overlay.sixel.1, &[ov]);
+            let sr = to_screen(ov);
+            if sr.width > 0 && sr.height > 0 {
+                screen_pixels.push(sr);
+            }
         }
-        if !pane.grid.host().graphics_is_empty() {
-            let gtouched = pane.grid.host_mut().take_graphics_touched_rows();
-            let rects = pane.grid.host().graphics_rects();
-            reemit_strips(compositor, clipped, max_rows, &gtouched, &rects);
+        if !overlay.graphics.0.is_empty() {
+            reemit_strips(
+                compositor,
+                clipped,
+                max_rows,
+                &overlay.graphics.1,
+                &overlay.graphics.0,
+            );
+            for &r in &overlay.graphics.0 {
+                let sr = to_screen(r);
+                if sr.width > 0 && sr.height > 0 {
+                    screen_pixels.push(sr);
+                }
+            }
+        }
+        if overlay.unbounded {
+            screen_pixels.push(clipped);
         }
     }
 
@@ -280,9 +304,17 @@ impl Session {
         let is_single_pane = active_tab.pane_count() == 1 || active_tab.is_zoomed();
         let active_pane_id = active_tab.active_pane_id();
 
+        let mut screen_pixels = Vec::new();
         for (_, pane) in active_tab.visible_panes_mut() {
-            compose_pane(pane, screen_rect, &mut self.compositor, &self.theme);
+            compose_pane(
+                pane,
+                screen_rect,
+                &mut self.compositor,
+                &self.theme,
+                &mut screen_pixels,
+            );
         }
+        self.compositor.sync_pixels(screen_pixels);
 
         if !is_single_pane {
             active_tab
@@ -311,9 +343,6 @@ impl Session {
         self.render_tab_bar();
         let screen_rect = self.workspace_rect();
         self.compose_panes(screen_rect);
-        if self.workspace.active_tab_mut().take_sixel_cleared() {
-            self.compositor.invalidate_sixel();
-        }
 
         let (cursor_pos, cursor_style) = self.cursor_state(screen_rect);
         let extras = FrameExtras::collect(self.workspace.active_tab());

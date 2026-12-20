@@ -358,7 +358,7 @@ impl<R: ReplySink, V: super::VteViewport> ModeHandler<'_, R, V> {
         self.screen.reset_row_map();
         self.screen.clear_all_wide();
         self.viewport.mark_all(self.screen.height);
-        self.host.clear_sixel_if_emitted();
+        self.host.clear_pixels();
     }
 
     fn enter_alt_screen(&mut self, clear_if_already_active: bool) {
@@ -399,7 +399,7 @@ impl<R: ReplySink, V: super::VteViewport> ModeHandler<'_, R, V> {
         self.screen.reset_row_map();
         self.screen.clear_all_wide();
         self.viewport.mark_all(self.screen.height);
-        self.host.clear_sixel_if_emitted();
+        self.host.clear_pixels();
     }
 
     pub(super) fn set_dec_mode(&mut self, mode: u16, enable: bool) {

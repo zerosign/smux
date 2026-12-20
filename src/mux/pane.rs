@@ -236,6 +236,7 @@ impl Pane {
         if prev == rect {
             return;
         }
+        self.grid.host_mut().clear_pixels();
         self.viewport.resize(rect);
         if prev.grid_size() == rect.grid_size() {
             return;

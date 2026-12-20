@@ -1993,7 +1993,7 @@ mod attention_tests {
     }
 
     /// Feed a sixel image to `pane_id` and render so the compositor's
-    /// host-pixel mirror goes live (overlay armed, `sixel_active` set).
+    /// live-pixel rect list includes it (overlay armed, `has_live_pixels` set).
     fn arm_sixel(session: &mut Session, pane_id: u32, stdout_r: &OwnedFd) {
         feed(
             pane_id,
@@ -2010,54 +2010,54 @@ mod attention_tests {
             "test precondition: overlay must be armed"
         );
         assert!(
-            session.compositor.sixel_active(),
+            session.compositor.has_live_pixels(),
             "test precondition: host pixel mirror must be live"
         );
     }
 
     #[rstest]
-    fn tree_event_detach_and_resize_latch_host_invalidation(mut session_80x24: TestSession) {
+    fn pixel_lifecycle_across_focus_detach_and_resize(mut session_80x24: TestSession) {
         let p1 = session_80x24.add_nb_pane(411);
+        let p2 = session_80x24.split_nb_pane(412, SplitAxis::Vertical);
         let session = &mut session_80x24.session;
         let stdout_r = &session_80x24.stdout_r;
         arm_sixel(session, p1, stdout_r);
 
-        // A focus change is pixel-irrelevant: it must NOT invalidate.
-        session.note_tree_event(TreeEvent::Focused {
-            pane_id: p1,
-            active: true,
-        });
+        // A focus change keeps both panes visible and live pixels intact.
+        session.update_pane_focus(p1, p2);
+        let _ = render_and_drain(session, stdout_r);
         assert!(
-            session.compositor.sixel_active(),
+            session.compositor.has_live_pixels(),
             "focus must not invalidate live pixels"
-        );
-
-        // Detach consumes the latch BEFORE the pane is dropped, so the host
-        // learns the pixels are stale and the pane-local overlay is gone.
-        session.note_tree_event(TreeEvent::Detached { pane_id: p1 });
-        assert!(
-            !session.compositor.sixel_active(),
-            "detach must invalidate host pixels"
         );
         assert!(
             session.workspace.tabs()[0].panes()[&p1]
                 .grid
                 .host()
                 .sixel_overlay()
-                .is_none(),
-            "detach must drop the stale pane-local overlay"
+                .is_some(),
+            "focus must preserve pane-local overlay"
         );
 
-        // Resize is the same edge: rects no longer map to host cells.
-        arm_sixel(session, p1, stdout_r);
-        session.note_tree_event(TreeEvent::Resized { pane_id: p1 });
-        assert!(!session.compositor.sixel_active());
+        // Resize clears pane-local pixel overlays and reconciles compositor state.
+        session.handle_resize(100, 30);
+        let _ = render_and_drain(session, stdout_r);
+        assert!(!session.compositor.has_live_pixels());
         assert!(
             session.workspace.tabs()[0].panes()[&p1]
                 .grid
                 .host()
                 .sixel_overlay()
                 .is_none()
+        );
+
+        // Re-arm and close pane: next render drops the detached pane's pixel rect.
+        arm_sixel(session, p1, stdout_r);
+        session.remove_pane(p1);
+        let _ = render_and_drain(session, stdout_r);
+        assert!(
+            !session.compositor.has_live_pixels(),
+            "closing a pane must remove its pixel rects on the next frame"
         );
     }
 

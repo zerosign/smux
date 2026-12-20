@@ -449,7 +449,7 @@ impl PaneGrid {
         } else {
             self.clear_row_extras_range(phys_r, start..end);
         }
-        self.host.note_sixel_span_write(row, start, end);
+        self.host.note_span_write(row, start, end);
         viewport.mark_row(row);
     }
 
@@ -470,7 +470,7 @@ impl PaneGrid {
         // Scrolling re-emits every region row with shifted content, which
         // overwrites any host graphics there; the overlay rect's coordinates
         // are stale afterwards, so drop it rather than mis-force (docs/63).
-        self.host.disarm_sixel_overlay();
+        self.host.disarm_pixels();
         if self.screen.has_wide_chars {
             for r in top..=bottom {
                 self.screen.mark_row_wide(r);
@@ -661,7 +661,7 @@ impl<V: VteViewport> VteDispatcher<'_, V> {
                     self.grid.row_start(self.grid.cursor.pos.row) + self.grid.cursor.pos.col;
                 if pad_idx < self.grid.screen.cells.len() {
                     self.grid.screen.cells[pad_idx] = TerminalCell::default();
-                    self.grid.host.note_sixel_span_write(
+                    self.grid.host.note_span_write(
                         self.grid.cursor.pos.row,
                         self.grid.cursor.pos.col,
                         self.grid.cursor.pos.col + char_w,
@@ -941,7 +941,7 @@ impl<V: VteViewport> VteDispatcher<'_, V> {
                 for c in &mut self.grid.screen.cells[dst + count..row_start + w] {
                     *c = empty;
                 }
-                self.grid.host.note_sixel_span_write(row, cur, w);
+                self.grid.host.note_span_write(row, cur, w);
                 self.viewport.mark_row(row);
                 true
             }
@@ -958,7 +958,7 @@ impl<V: VteViewport> VteDispatcher<'_, V> {
                 for c in &mut self.grid.screen.cells[src..src + shift] {
                     *c = empty;
                 }
-                self.grid.host.note_sixel_span_write(row, cur, w);
+                self.grid.host.note_span_write(row, cur, w);
                 self.viewport.mark_row(row);
                 true
             }
@@ -1259,7 +1259,7 @@ impl<V: VteViewport> VteDispatcher<'_, V> {
         }
 
         if col > start_col {
-            self.grid.host.note_sixel_span_write(cur_row, start_col, col);
+            self.grid.host.note_span_write(cur_row, start_col, col);
             self.viewport.mark_row(cur_row);
             self.grid.cursor.pos.col = col;
             self.grid.last_graphic_char = last_ch;
@@ -1316,7 +1316,7 @@ impl<V: VteViewport> TerminalHandler for VteDispatcher<'_, V> {
             if start_idx + to_write <= self.grid.screen.cells.len() {
                 self.write_ascii_chunk_to_row(cur_row, start_idx, chunk);
 
-                self.grid.host.note_sixel_span_write(
+                self.grid.host.note_span_write(
                     cur_row,
                     self.grid.cursor.pos.col,
                     self.grid.cursor.pos.col + to_write,
@@ -1405,7 +1405,7 @@ impl<V: VteViewport> TerminalHandler for VteDispatcher<'_, V> {
                 let prev_width = self.grid.screen.cells[idx].width;
                 if prev_flags == 0 && prev_width <= 1 {
                     self.grid.screen.cells[idx] = self.grid.cursor.pen.stamp_cell(cp, 1);
-                    self.grid.host.note_sixel_span_write(
+                    self.grid.host.note_span_write(
                         self.grid.cursor.pos.row,
                         self.grid.cursor.pos.col,
                         self.grid.cursor.pos.col + 1,
@@ -1481,7 +1481,7 @@ impl<V: VteViewport> TerminalHandler for VteDispatcher<'_, V> {
                     .extras
                     .note_grapheme_anchor(phys_r, self.grid.cursor.pos.col);
             }
-            self.grid.host.note_sixel_span_write(
+            self.grid.host.note_span_write(
                 self.grid.cursor.pos.row,
                 self.grid.cursor.pos.col,
                 self.grid.cursor.pos.col + char_w,

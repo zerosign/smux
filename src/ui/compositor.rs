@@ -113,7 +113,7 @@ pub struct Compositor {
     pub cols: usize,
     pub rows: usize,
     damage: DamageTracker,
-    sixel_active: bool,
+    live_pixels: Vec<Rect>,
 }
 
 impl Compositor {
@@ -129,47 +129,50 @@ impl Compositor {
             cols,
             rows,
             damage,
-            sixel_active: false,
+            live_pixels: Vec::new(),
         }
     }
 
-    #[inline]
-    pub fn mark_sixel_active(&mut self) {
-        self.sixel_active = true;
-    }
-
-    /// Whether the host may still show pixels forwarded since the last
-    /// invalidation (docs/63 host mirror).
+    /// Whether the host currently holds forwarded pixels in any live rect.
     #[inline]
     #[must_use]
-    pub fn sixel_active(&self) -> bool {
-        self.sixel_active
+    pub fn has_live_pixels(&self) -> bool {
+        !self.live_pixels.is_empty()
     }
 
-    /// Invalidates the outer-terminal backing buffer if Sixel pixels are active,
-    /// forcing blank cells to overwrite leftover Sixel graphics on the next diff.
-    #[inline]
-    pub fn invalidate_sixel(&mut self) {
-        if self.sixel_active {
-            self.back.fill(TerminalCell::SENTINEL);
-            self.sixel_active = false;
+    /// Forces every previously live pixel rect to re-emit on the next diff.
+    pub fn invalidate_pixels(&mut self) {
+        for rect in std::mem::take(&mut self.live_pixels) {
+            self.force_reemit(rect);
         }
     }
 
-    /// Surgical sibling of `invalidate_sixel` (docs/63): marks one screen rect
-    /// as "host content unknown" so the next diff re-emits those cells even if
-    /// the grid thinks they are unchanged — how forwarded Sixel pixels get
-    /// deleted when an app overwrites the area with the same blanks it had
-    /// before the image was drawn.
+    /// Declaratively reconciles screen rects carrying forwarded host pixels.
+    /// Any previously live rect absent from `next` is force-reemitted so the
+    /// outer terminal overwrites leftover pixels on the next diff.
+    pub fn sync_pixels(&mut self, next: Vec<Rect>) {
+        let prev = std::mem::replace(&mut self.live_pixels, next);
+        for old in prev {
+            if !self.live_pixels.contains(&old) {
+                self.force_reemit(old);
+            }
+        }
+    }
+
+    /// Marks one screen rect as "host content unknown" so the next diff
+    /// re-emits those cells even if the grid thinks they are unchanged —
+    /// overwriting forwarded host pixels when cleared, resized, or overwritten.
     pub fn force_reemit(&mut self, rect: Rect) {
         let last_row = rect.bottom().min(cells(self.rows));
+        let c0 = (rect.x as usize).min(self.cols);
+        let c1 = (rect.right() as usize).min(self.cols);
+        if c0 >= c1 {
+            return;
+        }
         for r in (rect.y as usize).min(self.rows)..last_row as usize {
             let row = &mut self.back[r * self.cols..(r + 1) * self.cols];
-            let c0 = (rect.x as usize).min(self.cols);
-            let c1 = (rect.right() as usize).min(self.cols);
-            if c0 < c1 {
-                row[c0..c1].fill(TerminalCell::SENTINEL);
-            }
+            row[c0..c1].fill(TerminalCell::SENTINEL);
+            self.damage.mark_row(r);
         }
     }
 
@@ -479,7 +482,6 @@ impl<S: crate::ui::sink::FrameSink> FrameTx for RenderTx<'_, S> {
         );
         scope.write_sixel(pos, data);
         self.sync_started = scope.into_sync_started();
-        self.compositor.mark_sixel_active();
     }
 
     fn finish_frame(
@@ -550,7 +552,7 @@ pub trait RenderBackend {
         Self: 'a;
 
     fn size(&self) -> GridSize;
-    fn invalidate_sixel(&mut self);
+    fn invalidate_pixels(&mut self);
     fn force_full_redraw(&mut self);
     fn clear_screen(&mut self);
     fn emit(&mut self, bytes: &[u8]);
@@ -587,8 +589,8 @@ impl<S: crate::ui::sink::FrameSink> RenderBackend for PtyBackend<S> {
     }
 
     #[inline]
-    fn invalidate_sixel(&mut self) {
-        self.compositor.invalidate_sixel();
+    fn invalidate_pixels(&mut self) {
+        self.compositor.invalidate_pixels();
     }
 
     #[inline]

@@ -61,8 +61,6 @@ pub struct GraphicsState {
     slots: [Slot; MAX_IMAGES],
     count: u8,
     seq: u64,
-    /// A screen-clear happened while pixels were live (compositor latch).
-    cleared_latch: bool,
     /// Rows whose cell writes overlapped any live rect (driven by render).
     touched_rows: DamageTracker,
     /// Next pseudo-id for placements without `i=` (anonymous images).
@@ -74,6 +72,14 @@ impl GraphicsState {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.count == 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn has_unbounded(&self) -> bool {
+        self.slots
+            .iter()
+            .any(|s| s.id != 0 && (s.rect.width == 0 || s.rect.height == 0))
     }
 
     /// Copy of live rects for the render force-pass (stack-bound, zero alloc).
@@ -164,43 +170,10 @@ impl GraphicsState {
         // render re-checks against the (smaller) snapshot — over-force only.
     }
 
-    /// The pane's screen was cleared while graphics were live.
+    /// Drops all placements and touched-row tracking.
     #[inline]
-    pub fn note_screen_clear(&mut self) {
-        if self.count > 0 {
-            self.remove_all();
-            self.cleared_latch = true;
-        }
-    }
-
-    /// Pane-tree lifecycle (docs/65 §6). Detach/resize make every pane-local
-    /// rect stale while the host still holds the pixels, so the ledger drops
-    /// and raises the compositor full-invalidation latch (`note_screen_clear`);
-    /// this is the silent-loss path, unlike client-explicit deletes. Focus is
-    /// pixel-irrelevant.
-    #[inline]
-    pub fn note_tree_event(&mut self, ev: crate::mux::event::TreeEvent) {
-        use crate::mux::event::TreeEvent;
-        match ev {
-            TreeEvent::Detached { .. } | TreeEvent::Resized { .. } => self.note_screen_clear(),
-            TreeEvent::Focused { .. } => {}
-        }
-    }
-
-    /// Scroll-region content shift: pane-local rects go stale; the scroll's
-    /// wholesale row damage repaints over host pixels.
-    #[inline]
-    pub fn disarm(&mut self) {
-        self.slots = [EMPTY_SLOT; MAX_IMAGES];
-        self.count = 0;
-        self.touched_rows.clear();
-        // No latch: unlike a clear, scrolled-away images are the host's
-        // problem exactly like sixel's stale-scroll limitation (docs/63 §4).
-    }
-
-    #[inline]
-    pub fn take_cleared(&mut self) -> bool {
-        std::mem::take(&mut self.cleared_latch)
+    pub fn clear(&mut self) {
+        self.remove_all();
     }
 
     #[inline]
@@ -235,17 +208,23 @@ impl GraphicsState {
 /// the compositor mutates).
 #[derive(Default, Clone, Copy)]
 pub struct RectList {
-    items: [Rect; MAX_IMAGES],
+    items: [Rect; MAX_IMAGES + 1],
     len: u8,
 }
 
 impl RectList {
-    fn push(&mut self, r: Rect) {
-        if (self.len as usize) < MAX_IMAGES {
+    pub(crate) fn push(&mut self, r: Rect) {
+        if (self.len as usize) < self.items.len() {
             self.items[self.len as usize] = r;
             self.len += 1;
         }
     }
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
     /// The live rects, in insertion order.
     #[inline]
     pub fn iter(&self) -> std::slice::Iter<'_, Rect> {
@@ -414,11 +393,9 @@ mod tests {
         // Targeted delete.
         g.note_delete(Some(2));
         assert_eq!(g.count, 1);
-        // Ambiguous delete (no id) clears the ledger; the forwarded APC tells
-        // the host to erase, so no full-invalidation latch is raised.
+        // Ambiguous delete (no id) clears the ledger.
         g.note_delete(None);
         assert!(g.is_empty());
-        assert!(!g.take_cleared());
     }
 
     #[test]
@@ -440,12 +417,8 @@ mod tests {
         assert!(!g.slots.iter().any(|s| s.id == 1));
         assert_eq!(rects.iter().count(), MAX_IMAGES);
 
-        g.note_screen_clear();
+        g.clear();
         assert!(g.is_empty());
-        assert!(g.take_cleared());
-        g.disarm();
-        assert!(g.is_empty());
-        assert!(!g.take_cleared());
     }
 
     #[test]

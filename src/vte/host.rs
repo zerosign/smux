@@ -62,11 +62,24 @@ pub struct HostBridge {
     graphics: crate::vte::graphics::GraphicsState,
     /// Level-latched BEL from this pane (docs/62). A latch, never a queue:
     /// bell floods stay O(1) and idempotent. Consumed by Session's attention
-    /// drain via `take_bell_latch` following the `take_sixel_cleared` pattern.
+    /// drain via `take_bell_latch`.
     bell_latched: bool,
     /// Kitty desktop-notification two-stage accumulator (`OSC 99`), single slot
     /// like foot's `term->kitty_notification`; id changes replace it.
     kitty_note: Option<KittyNoteState>,
+}
+
+/// Combined pane-local host-pixel forcing state drained per frame.
+pub struct PixelOverlay {
+    pub sixel: (
+        Option<crate::layout::bsp::Rect>,
+        crate::term::damage::DamageTracker,
+    ),
+    pub graphics: (
+        crate::vte::graphics::RectList,
+        crate::term::damage::DamageTracker,
+    ),
+    pub unbounded: bool,
 }
 
 /// Partial state of a `OSC 99` notification awaiting its body payload.
@@ -77,12 +90,12 @@ pub struct KittyNoteState {
 }
 
 impl HostBridge {
-    /// Screen-clear path: both host-pixel sources drop their envelopes and
-    /// raise the compositor full-invalidation latch.
+    /// Screen-clear / resize path: drop pane-local host-pixel envelopes.
+    /// The compositor detects their removal declaratively via `sync_pixels`.
     #[inline]
-    pub fn clear_sixel_if_emitted(&mut self) {
-        self.sixel.note_screen_clear();
-        self.graphics.note_screen_clear();
+    pub fn clear_pixels(&mut self) {
+        self.sixel.clear();
+        self.graphics.clear();
     }
 
     /// DCS capture arm: measures the payload and re-arms the lifecycle with
@@ -127,37 +140,18 @@ impl HostBridge {
         self.graphics.is_empty()
     }
 
-    /// Copy of live placement rects for the render force-pass (docs/63-style,
-    /// z-aware exactness deferred; over-counting unions are safe by design).
-    #[inline]
-    #[must_use]
-    pub fn graphics_rects(&self) -> crate::vte::graphics::RectList {
-        self.graphics.snapshot_rects()
-    }
-
-    #[inline]
-    pub fn take_graphics_touched_rows(&mut self) -> crate::term::damage::DamageTracker {
-        self.graphics.take_touched_rows()
-    }
-
-    /// Pane-local rect currently carrying forwarded Sixel pixels (docs/63).
+    /// Pane-local rect currently carrying forwarded Sixel pixels.
     #[inline]
     #[must_use]
     pub fn sixel_overlay(&self) -> Option<crate::layout::bsp::Rect> {
         self.sixel.overlay()
     }
 
-    /// Cell span writes gate forcing for BOTH pixel sources (docs/65:
-    /// "sixel" in the name is historical — this is the overlay hook).
+    /// Cell span writes gate forcing for BOTH pixel sources.
     #[inline]
-    pub(super) fn note_sixel_span_write(&mut self, row: usize, start_col: usize, end_col: usize) {
+    pub(super) fn note_span_write(&mut self, row: usize, start_col: usize, end_col: usize) {
         self.sixel.note_span_write(row, start_col, end_col);
         self.graphics.note_span_write(row, start_col, end_col);
-    }
-
-    #[inline]
-    pub fn take_sixel_touched_rows(&mut self) -> crate::term::damage::DamageTracker {
-        self.sixel.take_touched_rows()
     }
 
     /// Drains only `HostEvent::Sixel` events, leaving notifications/other events intact.
@@ -179,28 +173,23 @@ impl HostBridge {
     /// Scroll-region content shift: pane-local coordinates go stale, and the
     /// scroll's wholesale row damage overwrites host pixels.
     #[inline]
-    pub(super) fn disarm_sixel_overlay(&mut self) {
+    pub(super) fn disarm_pixels(&mut self) {
         self.sixel.disarm();
-        self.graphics.disarm();
+        self.graphics.clear();
     }
 
-    /// Drains the overlay-clear latch of BOTH pixel sources (docs/65: the
-    /// compositor's sixel invalidation is the generic "host may hold stale
-    /// pixels" mechanism).
+    /// Drains per-frame pane-local pixel overlay state (rects + touched rows)
+    /// across both Sixel and Kitty/iTerm2 graphics sources.
     #[inline]
-    pub fn take_sixel_cleared(&mut self) -> bool {
-        let a = self.sixel.take_cleared();
-        let b = self.graphics.take_cleared();
-        a || b
-    }
-
-    /// Deliver a pane-tree lifecycle event to BOTH pixel owners (docs/65 §6).
-    /// Exhaustive inside each owner, so a third pixel source must state what
-    /// detach/resize/focus mean for it.
-    #[inline]
-    pub fn note_tree_event(&mut self, ev: crate::mux::event::TreeEvent) {
-        self.sixel.note_tree_event(ev);
-        self.graphics.note_tree_event(ev);
+    pub fn take_pixel_overlay(&mut self) -> PixelOverlay {
+        PixelOverlay {
+            sixel: (self.sixel.overlay(), self.sixel.take_touched_rows()),
+            graphics: (
+                self.graphics.snapshot_rects(),
+                self.graphics.take_touched_rows(),
+            ),
+            unbounded: self.sixel.is_unbounded() || self.graphics.has_unbounded(),
+        }
     }
 
     #[inline]
