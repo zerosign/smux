@@ -1,45 +1,110 @@
 //! Attention feature owner (docs/62, contract: docs/65).
 //!
-//! Sixel owns its pane's pixel ledger; keybindings own the chord trie; this
-//! file owns everything *Session-level* about attention. The split follows
-//! the same ingestion-vs-egress boundary as `vte::sixel`:
-//!
+//! Owns session-level attention state and egress policy:
 //! - **Ingest (stays in `vte::host::HostBridge`)**: `bell_latched`,
-//!   `kitty_note`, `HostEvent::Notification` — protocol arrival is the
-//!   protocol handler's job.
-//! - **Derivation (this file)**: `pane_attention` / `tab_attention` — the
-//!   single truth shared by tab-bar badges and IPC `attention` fields.
-//! - **Egress (this file)**: `drain_hidden` — attributed notifications for
-//!   hidden and stashed panes, focus-aware bell policy for the visible one.
-//!   The visible pane's raw `HostEvent` pump (presentation: APC/pointer) stays
-//!   in Session because presentation is not attention.
+//!   `kitty_note`, `HostEvent::Notification`.
+//! - **Derivation (this module)**: `pane` / `tabs` / `tab_badges` — single
+//!   truth shared by tab-bar badges and IPC `attention` fields.
+//! - **Egress (`Attention::flush`)**: active-pane watch-aware bell forwarding
+//!   plus attributed `OSC 777` notifications across active, hidden, and stashed
+//!   panes.
 
-use std::collections::HashMap;
-
-use crate::mux::osc_7501::Attention;
+use crate::mux::osc_7501::Attention as Signal;
 use crate::mux::pane::Pane;
-use crate::mux::tab::{StashedPane, Tab};
+use crate::mux::tab::Tab;
+use crate::mux::workspace::Workspace;
 use crate::ui::sink::FrameBuffer;
 use crate::vte::host::HostEvent;
 
+/// Session-level attention coordinator holding cross-frame watch history.
+#[derive(Debug, Default)]
+pub struct Attention {
+    /// (`tab_idx`, `pane_id`) visible at the end of the previous rendered frame;
+    /// lets `flush` distinguish "bell while watched" from "bell arrived before focus".
+    prev_active_key: Option<(usize, u32)>,
+}
+
+impl Attention {
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            prev_active_key: None,
+        }
+    }
+
+    /// Emits attributed notifications and watch-aware bells across the active,
+    /// hidden, and stashed panes for one rendered frame, then records focus history.
+    pub fn flush(
+        &mut self,
+        workspace: &mut Workspace,
+        active_notifications: Vec<(String, String)>,
+        fb: &mut FrameBuffer,
+    ) {
+        let active_visible = (
+            workspace.active_tab_idx(),
+            workspace.active_tab().active_pane_id(),
+        );
+        // On the first frame there is no prior focus, so treat it as watched since spawn.
+        let was_same_active = self.prev_active_key.is_none_or(|key| key == active_visible);
+
+        if !active_notifications.is_empty() {
+            let active_tab = workspace.active_tab();
+            if let Some(pane) = active_tab.pane(active_visible.1) {
+                let pane_label = label(active_tab.id, pane);
+                for (title, msg) in active_notifications {
+                    fb.write_str(&seq(&pane_label, &title, &msg));
+                }
+            }
+        }
+
+        let (tabs, stashed) = workspace.tabs_and_stashed_mut();
+        for (tab_idx, tab) in tabs.iter_mut().enumerate() {
+            let tab_id = tab.id;
+            for (pane_id, pane) in tab.panes_mut() {
+                if (tab_idx, *pane_id) == active_visible {
+                    if pane.grid.host().bell_latched() {
+                        if was_same_active {
+                            fb.write_str("\x07");
+                        }
+                        pane.grid.host_mut().take_bell_latch();
+                    }
+                    continue;
+                }
+                let pane_label = label(tab_id, pane);
+                for event in pane.grid.host_mut().drain_events() {
+                    if let HostEvent::Notification { title, msg } = event {
+                        fb.write_str(&seq(&pane_label, &title, &msg));
+                    }
+                }
+            }
+        }
+
+        for (&s_id, stashed_pane) in stashed.iter_mut() {
+            let pane_label = format!("stashed #{s_id} · {}", stashed_pane.pane.label("pane"));
+            for event in stashed_pane.pane.grid.host_mut().drain_events() {
+                if let HostEvent::Notification { title, msg } = event {
+                    fb.write_str(&seq(&pane_label, &title, &msg));
+                }
+            }
+            stashed_pane.pane.grid.host_mut().take_bell_latch();
+        }
+
+        self.prev_active_key = Some(active_visible);
+    }
+}
+
 /// Pane attribution for host-side attention events: "tab N · <title|proc>".
-/// Titles come from the pane's own OSC 0/2 (`HostBridge`), falling back to
-/// the child process name, mirroring the choose-tree naming source.
+#[inline]
 #[must_use]
-pub fn attention_label(tab_id: u32, pane: &Pane) -> String {
-    let raw = pane.grid.host().title();
-    let base = if raw.is_empty() {
-        pane.pty.process_name().unwrap_or_else(|| "pane".to_string())
-    } else {
-        raw.to_string()
-    };
-    format!("tab {tab_id} · {base}")
+pub fn label(tab_id: u32, pane: &Pane) -> String {
+    format!("tab {tab_id} · {}", pane.label("pane"))
 }
 
 /// OSC 777 emission with control/terminator sanitization so application
 /// text can never break out of the notification sequence on the host.
 #[must_use]
-pub fn attention_seq(label: &str, title: &str, msg: &str) -> String {
+pub fn seq(label: &str, title: &str, msg: &str) -> String {
     let final_title = if title.is_empty() {
         label.to_string()
     } else {
@@ -53,26 +118,24 @@ pub fn attention_seq(label: &str, title: &str, msg: &str) -> String {
     format!("\x1b]777;notify;{safe_title};{safe_msg}\x07")
 }
 
-/// Highest attention source for one pane: a latched bell outranks program
-/// state (Bell is the top `Attention` variant, so `max()` suffices).
-pub fn pane_attention(pane: &Pane) -> Option<Attention> {
+/// Highest attention signal for one pane: a latched bell outranks program
+/// state (Bell is the top `Signal` variant, so `max()` suffices).
+#[must_use]
+pub fn pane(pane: &Pane) -> Option<Signal> {
     pane.grid
         .host()
         .bell_latched()
-        .then_some(Attention::Bell)
+        .then_some(Signal::Bell)
         .max(
             pane.program_status()
                 .most_urgent_state()
-                .and_then(Attention::from_state),
+                .and_then(Signal::from_state),
         )
 }
 
-/// Per-tab attention (docs/62 §2.2): derived every frame over each tab's
-/// UNWATCHED panes. Returns the source (not a glyph) so tab-bar badges and
-/// IPC `attention` fields share one truth. Never stored; clears the frame
-/// the signal is acknowledged.
+/// Per-tab attention signal derived across each tab's UNWATCHED panes.
 #[must_use]
-pub fn tab_attention(tabs: &[Tab], active_tab_idx: usize) -> Vec<Option<Attention>> {
+pub fn tabs(tabs: &[Tab], active_tab_idx: usize) -> Vec<Option<Signal>> {
     tabs.iter()
         .enumerate()
         .map(|(tab_idx, tab)| {
@@ -81,76 +144,20 @@ pub fn tab_attention(tabs: &[Tab], active_tab_idx: usize) -> Vec<Option<Attentio
                 .filter(|(pane_id, _)| {
                     !(tab_idx == active_tab_idx && **pane_id == tab.active_pane_id())
                 })
-                .filter_map(|(_, pane)| pane_attention(pane))
+                .filter_map(|(_, p)| pane(p))
                 .max()
         })
         .collect()
 }
 
-/// Attention egress for one rendered frame (docs/62 §2.1) for everything
-/// BEYOND the visible pane:
-///
-/// - visible pane: bell policy — while continuously watched, raw BEL is
-///   forwarded (foot's own urgency policy applies); a pane that just became
-///   visible consumes its latch silently (arrival == acknowledgment).
-/// - hidden panes: attributed notifications drain out, presentation events
-///   dropped, bell latches KEPT (they are the tab badge source).
-/// - stashed panes (docs/54): no badge surface exists, so notifications emit
-///   attributed and bell/presentation state is consumed silently instead of
-///   queueing forever.
-///
-/// `was_same_active` = the visible pane was also visible last frame
-/// (Session's `prev_active_key` edge detector); no first-frame special case
-/// lives here (Session decides it).
-pub fn drain<S: std::hash::BuildHasher>(
-    tabs: &mut [Tab],
-    stashed: &mut HashMap<u32, StashedPane, S>,
-    active_visible: (usize, u32),
-    was_same_active: bool,
-    fb: &mut FrameBuffer,
-) {
-    for (tab_idx, tab) in tabs.iter_mut().enumerate() {
-        let tab_id = tab.id;
-        for (pane_id, pane) in tab.panes_mut() {
-            if (tab_idx, *pane_id) == active_visible {
-                if pane.grid.host().bell_latched() {
-                    if was_same_active {
-                        fb.write_str("\x07");
-                    }
-                    pane.grid.host_mut().take_bell_latch();
-                }
-                continue;
-            }
-            let label = attention_label(tab_id, pane);
-            for event in pane.grid.host_mut().drain_events() {
-                if let HostEvent::Notification { title, msg } = event {
-                    fb.write_str(&attention_seq(&label, &title, &msg));
-                }
-            }
-        }
-    }
-
-    for (&s_id, stashed_pane) in stashed.iter_mut() {
-        let base = {
-            let raw = stashed_pane.pane.grid.host().title();
-            if raw.is_empty() {
-                stashed_pane
-                    .pane
-                    .pty
-                    .process_name()
-                    .unwrap_or_else(|| "pane".to_string())
-            } else {
-                raw.to_string()
-            }
-        };
-        let label = format!("stashed #{s_id} · {base}");
-        for event in stashed_pane.pane.grid.host_mut().drain_events() {
-            if let HostEvent::Notification { title, msg } = event {
-                fb.write_str(&attention_seq(&label, &title, &msg));
-            }
-        }
-        stashed_pane.pane.grid.host_mut().take_bell_latch();
-    }
+/// Per-tab UI badge glyph derived from `tabs(...)` so UI stays decoupled from
+/// protocol-level attention variants.
+#[must_use]
+pub fn tab_badges(all_tabs: &[Tab], active_tab_idx: usize) -> Vec<Option<char>> {
+    tabs(all_tabs, active_tab_idx)
+        .into_iter()
+        .map(|sig| sig.map(Signal::glyph))
+        .collect()
 }
 
 #[cfg(test)]
@@ -158,17 +165,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn attention_seq_sanitizes_escapes_and_semicolons() {
+    fn seq_sanitizes_escapes_and_semicolons() {
         // Title: control bytes AND ';' are stripped (terminator break-out
         // defense); message: control bytes stripped only.
-        let seq = attention_seq(
+        let out = seq(
             "tab 1 · shell",
             "evil\x1b[2;3H;\x07title",
             "bo\x07dy\x1bmsg",
         );
-        assert!(seq.starts_with("\x1b]777;notify;"));
-        assert!(seq.ends_with('\x07'));
-        let inner = &seq["\x1b]777;notify;".len()..seq.len() - 1];
+        assert!(out.starts_with("\x1b]777;notify;"));
+        assert!(out.ends_with('\x07'));
+        let inner = &out["\x1b]777;notify;".len()..out.len() - 1];
         let (title, msg) = inner.split_once(';').unwrap();
         assert!(!title.contains(';'), "title must not contain ';'");
         assert!(
@@ -176,7 +183,6 @@ mod tests {
             "title must be control-free"
         );
         assert!(msg.chars().all(|c| !c.is_control()));
-        // Ordinary text survives.
         assert!(title.contains("evil"));
         assert!(title.contains("title"));
         assert!(msg.contains("bo"));
@@ -185,9 +191,9 @@ mod tests {
     }
 
     #[test]
-    fn attention_seq_title_falls_back_to_label() {
-        let seq = attention_seq("tab 2 · zsh", "", "hi");
-        let inner = &seq["\x1b]777;notify;".len()..seq.len() - 1];
+    fn seq_title_falls_back_to_label() {
+        let out = seq("tab 2 · zsh", "", "hi");
+        let inner = &out["\x1b]777;notify;".len()..out.len() - 1];
         let (title, msg) = inner.split_once(';').unwrap();
         assert_eq!(title, "tab 2 · zsh");
         assert_eq!(msg, "hi");

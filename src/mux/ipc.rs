@@ -239,11 +239,10 @@ pub fn run_client_command(cmd_args: &[String]) -> std::io::Result<()> {
 
 impl Session {
     fn cmd_list_tabs(&self) -> String {
-        let attention =
-            attention::tab_attention(self.workspace.tabs(), self.workspace.active_tab_idx());
+        let signals = attention::tabs(self.workspace.tabs(), self.workspace.active_tab_idx());
         let mut list = Vec::new();
         for (idx, tab) in self.workspace.tabs().iter().enumerate() {
-            let att = attention
+            let att = signals
                 .get(idx)
                 .copied()
                 .flatten()
@@ -269,7 +268,7 @@ impl Session {
                 let pane = &tab.panes()[&p_id];
                 let proc_name =
                     pane.pty.process_name().unwrap_or_else(|| "shell".to_string());
-                let att = attention::pane_attention(pane)
+                let att = attention::pane(pane)
                     .map_or_else(|| "null".to_string(), |a| format!(r#""{}""#, a.as_str()));
                 panes_json.push(format!(
                     r#"{{"id":{},"active":{},"process":"{}","width":{},"height":{},"attention":{}}}"#,

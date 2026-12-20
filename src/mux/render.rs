@@ -4,7 +4,6 @@ use std::io;
 use crate::layout::bsp::{Pos, Rect};
 use crate::layout::geom::cells;
 use crate::mux::attention;
-use crate::mux::osc_7501::Attention;
 use crate::mux::pane::Pane;
 use crate::mux::session::{InteractionMode, Session};
 use crate::mux::tab::Tab;
@@ -171,12 +170,14 @@ fn compose_pane(
 
 struct FrameEvents {
     sixels: Vec<(Pos, Vec<u8>)>,
+    notifications: Vec<(String, String)>,
     active: Vec<HostEvent>,
 }
 
 impl FrameEvents {
     fn drain(active_tab: &mut Tab, screen_rect: Rect) -> Self {
         let mut sixels = Vec::new();
+        let mut notifications = Vec::new();
         let mut active = Vec::new();
         let active_id = active_tab.active_pane_id();
         for (pane_id, pane) in active_tab.visible_panes_mut() {
@@ -191,6 +192,7 @@ impl FrameEvents {
                 for event in pane.grid.host_mut().drain_events() {
                     match event {
                         HostEvent::Sixel { pos, data } => push_sixel(pos, data),
+                        HostEvent::Notification { title, msg } => notifications.push((title, msg)),
                         other => active.push(other),
                     }
                 }
@@ -200,7 +202,11 @@ impl FrameEvents {
                 }
             }
         }
-        Self { sixels, active }
+        Self {
+            sixels,
+            notifications,
+            active,
+        }
     }
 
     fn emit_sixels(&self, tx: &mut impl FrameTx) {
@@ -209,46 +215,26 @@ impl FrameEvents {
         }
     }
 
-    fn flush(
-        self,
-        workspace: &mut Workspace,
-        prev_active_key: &mut Option<(usize, u32)>,
-        tx: &mut impl FrameTx,
-    ) {
-        let active_visible = (
-            workspace.active_tab_idx(),
-            workspace.active_tab().active_pane_id(),
-        );
-        // On the first frame there is no prior focus, so treat it as watched since spawn.
-        let was_same_active = prev_active_key.is_none_or(|key| key == active_visible);
-
+    fn flush_active(self, workspace: &Workspace, tx: &mut impl FrameTx) -> Vec<(String, String)> {
         let active_tab = workspace.active_tab();
-        let active_label = active_tab
-            .pane(active_visible.1)
-            .map(|pane| attention::attention_label(active_tab.id, pane));
-
         let mirrors = active_tab
-            .pane(active_visible.1)
+            .active_pane()
             .map_or_else(HostMirrors::default, |p| p.grid.host().mirrors());
         tx.sync_mirrors(mirrors);
 
         for event in self.active {
             match event {
-                HostEvent::Notification { title, msg } => {
-                    if let Some(label) = active_label.as_deref() {
-                        tx.write_raw(&attention::attention_seq(label, &title, &msg));
-                    }
-                }
                 HostEvent::ApcForward(apc) => tx.write_apc(&apc),
                 HostEvent::ClipboardWrite { target, data } => {
                     tx.write_raw(&format!("\x1b]52;{target};{data}\x1b\\"));
                 }
-                HostEvent::PointerShape(_) | HostEvent::Sixel { .. } => {}
+                HostEvent::PointerShape(_)
+                | HostEvent::Sixel { .. }
+                | HostEvent::Notification { .. } => {}
             }
         }
 
-        workspace.drain_attention(active_visible, was_same_active, tx.frame_buf_mut());
-        *prev_active_key = Some(active_visible);
+        self.notifications
     }
 }
 
@@ -269,22 +255,15 @@ impl Session {
             })
             .flatten();
 
-        let attention =
-            attention::tab_attention(self.workspace.tabs(), self.workspace.active_tab_idx());
-        self.tab_bar.note_attention(&attention);
+        let badges = attention::tab_badges(self.workspace.tabs(), self.workspace.active_tab_idx());
+        self.tab_bar.note_badges(&badges);
 
         let tabs_meta: Vec<(u32, &str, Option<char>)> = self
             .workspace
             .tabs()
             .iter()
             .enumerate()
-            .map(|(i, t)| {
-                (
-                    t.id,
-                    t.title.as_str(),
-                    attention.get(i).copied().flatten().map(Attention::glyph),
-                )
-            })
+            .map(|(i, t)| (t.id, t.title.as_str(), badges.get(i).copied().flatten()))
             .collect();
         let overlay = rename.or_else(|| search_prompt.as_deref().map(ChromeOverlay::Search));
         self.tab_bar.draw_if_needed(
@@ -354,7 +333,9 @@ impl Session {
         let events = FrameEvents::drain(self.workspace.active_tab_mut(), screen_rect);
         events.emit_sixels(&mut tx);
         tx.finish_frame(cursor_pos, cursor_style);
-        events.flush(&mut self.workspace, &mut self.prev_active_key, &mut tx);
+        let active_notes = events.flush_active(&self.workspace, &mut tx);
+        self.attention
+            .flush(&mut self.workspace, active_notes, tx.frame_buf_mut());
         let _ = tx.commit(cursor_pos, cursor_style)?;
 
         self.needs_render = false;

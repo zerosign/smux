@@ -146,6 +146,19 @@ impl Pane {
             .or_else(|| self.program_status.display_name().map(str::to_owned))
     }
 
+    /// Pane attribution label: non-empty OSC 0/2 title, else child process name,
+    /// else `fallback`.
+    #[must_use]
+    pub fn label(&self, fallback: &str) -> String {
+        let title = self.grid.host().title();
+        if !title.is_empty() {
+            return title.to_string();
+        }
+        self.pty
+            .process_name()
+            .unwrap_or_else(|| fallback.to_string())
+    }
+
     #[inline]
     #[must_use]
     pub const fn viewport(&self) -> &Viewport {

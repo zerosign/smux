@@ -2,7 +2,6 @@ use crate::layout::bsp::{GridSize, Rect};
 use crate::term::cell::{TerminalCell, text_cells};
 use crate::ui::compositor::{Compositor, RowCursor, Widget};
 use crate::layout::geom::{ColSpan, Edge, RowFlow, ScreenLayout, cells};
-use crate::mux::osc_7501::Attention;
 use crate::ui::theme::Theme;
 
 /// Who owns the chrome row's text this frame.
@@ -131,7 +130,7 @@ pub struct TabBar {
     bounds: Rect,
     dirty: bool,
     had_overlay: bool,
-    prev_attention: Vec<Option<Attention>>,
+    prev_badges: Vec<Option<char>>,
 }
 
 impl TabBar {
@@ -144,7 +143,7 @@ impl TabBar {
             bounds: Rect::new(0, 0, 0, 1),
             dirty: true,
             had_overlay: false,
-            prev_attention: Vec::new(),
+            prev_badges: Vec::new(),
         }
     }
 
@@ -161,12 +160,10 @@ impl TabBar {
         self.dirty
     }
 
-    /// Attention-diff latch (docs/62 §2.2): any badge change dirties the bar.
-    /// The bar is ONE consumer of `attention::tab_attention`; IPC reads the
-    /// same source directly, so badges and JSON can never disagree.
-    pub fn note_attention(&mut self, attention: &[Option<Attention>]) {
-        if attention != self.prev_attention.as_slice() {
-            self.prev_attention = attention.to_vec();
+    /// Badge-diff latch: any badge change dirties the bar.
+    pub fn note_badges(&mut self, badges: &[Option<char>]) {
+        if badges != self.prev_badges.as_slice() {
+            self.prev_badges = badges.to_vec();
             self.dirty = true;
         }
     }
@@ -428,14 +425,14 @@ fn test_attention_latch_and_dirty_economics() {
     let mut bar = TabBar::new(TabBarPosition::Bottom);
     assert!(bar.dirty, "fresh bar must draw");
     bar.dirty = false;
-    bar.prev_attention = vec![None];
+    bar.prev_badges = vec![None];
 
     // Same badges, no overlay: the gate must skip entirely.
-    bar.note_attention(&[None]);
-    assert!(!bar.dirty, "identical attention must not re-dirty");
+    bar.note_badges(&[None]);
+    assert!(!bar.dirty, "identical badges must not re-dirty");
 
     // Badge appears -> dirty via the latch.
-    bar.note_attention(&[Some(Attention::Bell)]);
+    bar.note_badges(&[Some('●')]);
     assert!(bar.dirty, "badge change must dirty the bar");
     bar.dirty = false;
 

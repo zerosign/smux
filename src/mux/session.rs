@@ -131,10 +131,7 @@ pub struct Session {
     pub perf: PerformanceConfig,
     /// Active visual theme palette across all smux UI elements.
     pub theme: Theme,
-    /// (`tab_idx`, `pane_id`) visible at the end of the previous rendered frame;
-    /// lets the attention drain distinguish "bell while watched" from
-    /// "bell arrived before focus arrived" (docs/62 §2.1).
-    pub(super) prev_active_key: Option<(usize, u32)>,
+    pub(crate) attention: crate::mux::attention::Attention,
     /// Timestamp of the last stdin input, used for hybrid idle `epoll_wait` timeout.
     pub last_input_at: Option<std::time::Instant>,
     pub cell_px: CellPx,
@@ -196,7 +193,7 @@ impl Session {
             scheduler: FrameScheduler::default(),
             perf: PerformanceConfig::default(),
             theme: Theme::default(),
-            prev_active_key: None,
+            attention: crate::mux::attention::Attention::new(),
             last_input_at: None,
             cell_px: CellPx::DEFAULT,
             keys: KeyEngine::default(),

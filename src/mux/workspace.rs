@@ -209,19 +209,8 @@ impl Workspace {
         }
     }
 
-    pub fn drain_attention(
-        &mut self,
-        active_visible: (usize, u32),
-        was_same_active: bool,
-        buf: &mut crate::ui::sink::FrameBuffer,
-    ) {
-        crate::mux::attention::drain(
-            self.tabs.as_mut_slice(),
-            &mut self.stashed,
-            active_visible,
-            was_same_active,
-            buf,
-        );
+    pub(crate) fn tabs_and_stashed_mut(&mut self) -> (&mut [Tab], &mut HashMap<u32, StashedPane>) {
+        (self.tabs.as_mut_slice(), &mut self.stashed)
     }
 
     pub fn insert_pane_in_active_tab(&mut self, pane: Pane, rect: Rect) -> bool {
