@@ -10,7 +10,7 @@ use crate::input::paste::{PASTE_END, PASTE_START};
 use crate::layout::bsp::{CellPx, GridSize, Rect, ResizeDirection, SplitAxis};
 use crate::layout::geom::ScreenLayout;
 use crate::mux::pane::Drain;
-use crate::mux::tree_event::TreeEvent;
+use crate::mux::event::TreeEvent;
 pub use crate::mux::workspace::{Pane, StashedPane, Tab, Workspace};
 use crate::term::cell::TerminalCell;
 use crate::ui::compositor::{Compositor, Viewport};

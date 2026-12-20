@@ -101,8 +101,8 @@ impl SixelState {
     /// exactly `note_screen_clear` — drop tracking AND raise the
     /// full-invalidation latch. A focus change is pixel-irrelevant.
     #[inline]
-    pub fn note_tree_event(&mut self, ev: crate::mux::tree_event::TreeEvent) {
-        use crate::mux::tree_event::TreeEvent;
+    pub fn note_tree_event(&mut self, ev: crate::mux::event::TreeEvent) {
+        use crate::mux::event::TreeEvent;
         match ev {
             TreeEvent::Detached { .. } | TreeEvent::Resized { .. } => self.note_screen_clear(),
             TreeEvent::Focused { .. } => {}

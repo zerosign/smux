@@ -198,7 +198,7 @@ impl HostBridge {
     /// Exhaustive inside each owner, so a third pixel source must state what
     /// detach/resize/focus mean for it.
     #[inline]
-    pub fn note_tree_event(&mut self, ev: crate::mux::tree_event::TreeEvent) {
+    pub fn note_tree_event(&mut self, ev: crate::mux::event::TreeEvent) {
         self.sixel.note_tree_event(ev);
         self.graphics.note_tree_event(ev);
     }
