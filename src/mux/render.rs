@@ -145,77 +145,87 @@ fn compose_pane(pane: &mut Pane, screen_rect: Rect, compositor: &mut Compositor,
     highlight_selection(pane, clipped, compositor, theme);
 }
 
-fn drain_sixels<T: FrameTx>(
-    active_tab: &mut Tab,
-    screen_rect: Rect,
-    tx: &mut T,
-) -> Vec<HostEvent> {
-    let mut pending = Vec::new();
-    let active_id = active_tab.active_pane_id();
-    for (pane_id, pane) in active_tab.visible_panes_mut() {
-        let pane_rect = pane.bound();
-        let live_view = !pane.is_scrolled_back();
-        let write_sixel = |tx: &mut T, pos, data: Vec<u8>| {
-            if live_view {
-                tx.write_sixel(pane_rect.clamp_local(pos, screen_rect), &data);
-            }
-        };
-        if pane_id == active_id {
-            for event in pane.grid.host_mut().drain_events() {
-                match event {
-                    HostEvent::Sixel { pos, data } => write_sixel(tx, pos, data),
-                    other => pending.push(other),
-                }
-            }
-        } else if live_view {
-            for (pos, data) in pane.grid.host_mut().drain_sixel_events() {
-                write_sixel(tx, pos, data);
-            }
-        }
-    }
-    pending
+struct FrameEvents {
+    sixels: Vec<(Pos, Vec<u8>)>,
+    active: Vec<HostEvent>,
 }
 
-fn flush_events(
-    workspace: &mut Workspace,
-    prev_active_key: &mut Option<(usize, u32)>,
-    tx: &mut impl FrameTx,
-    pending: Vec<HostEvent>,
-) {
-    let active_visible = (
-        workspace.active_tab_idx(),
-        workspace.active_tab().active_pane_id(),
-    );
-    // On the first frame there is no prior focus, so treat it as watched since spawn.
-    let was_same_active = prev_active_key.is_none_or(|key| key == active_visible);
-
-    let active_tab = workspace.active_tab();
-    let active_label = active_tab
-        .pane(active_visible.1)
-        .map(|pane| attention::attention_label(active_tab.id, pane));
-
-    let mirrors = active_tab
-        .pane(active_visible.1)
-        .map_or_else(HostMirrors::default, |p| p.grid.host().mirrors());
-    tx.sync_mirrors(mirrors);
-
-    for event in pending {
-        match event {
-            HostEvent::Notification { title, msg } => {
-                if let Some(label) = active_label.as_deref() {
-                    tx.write_raw(&attention::attention_seq(label, &title, &msg));
+impl FrameEvents {
+    fn drain(active_tab: &mut Tab, screen_rect: Rect) -> Self {
+        let mut sixels = Vec::new();
+        let mut active = Vec::new();
+        let active_id = active_tab.active_pane_id();
+        for (pane_id, pane) in active_tab.visible_panes_mut() {
+            let pane_rect = pane.bound();
+            let live_view = !pane.is_scrolled_back();
+            let mut push_sixel = |pos, data| {
+                if live_view {
+                    sixels.push((pane_rect.clamp_local(pos, screen_rect), data));
+                }
+            };
+            if pane_id == active_id {
+                for event in pane.grid.host_mut().drain_events() {
+                    match event {
+                        HostEvent::Sixel { pos, data } => push_sixel(pos, data),
+                        other => active.push(other),
+                    }
+                }
+            } else if live_view {
+                for (pos, data) in pane.grid.host_mut().drain_sixel_events() {
+                    push_sixel(pos, data);
                 }
             }
-            HostEvent::ApcForward(apc) => tx.write_apc(&apc),
-            HostEvent::ClipboardWrite { target, data } => {
-                tx.write_raw(&format!("\x1b]52;{target};{data}\x1b\\"));
-            }
-            HostEvent::PointerShape(_) | HostEvent::Sixel { .. } => {}
+        }
+        Self { sixels, active }
+    }
+
+    fn emit_sixels(&self, tx: &mut impl FrameTx) {
+        for (pos, data) in &self.sixels {
+            tx.write_sixel(*pos, data);
         }
     }
 
-    workspace.drain_attention(active_visible, was_same_active, tx.frame_buf_mut());
-    *prev_active_key = Some(active_visible);
+    fn flush(
+        self,
+        workspace: &mut Workspace,
+        prev_active_key: &mut Option<(usize, u32)>,
+        tx: &mut impl FrameTx,
+    ) {
+        let active_visible = (
+            workspace.active_tab_idx(),
+            workspace.active_tab().active_pane_id(),
+        );
+        // On the first frame there is no prior focus, so treat it as watched since spawn.
+        let was_same_active = prev_active_key.is_none_or(|key| key == active_visible);
+
+        let active_tab = workspace.active_tab();
+        let active_label = active_tab
+            .pane(active_visible.1)
+            .map(|pane| attention::attention_label(active_tab.id, pane));
+
+        let mirrors = active_tab
+            .pane(active_visible.1)
+            .map_or_else(HostMirrors::default, |p| p.grid.host().mirrors());
+        tx.sync_mirrors(mirrors);
+
+        for event in self.active {
+            match event {
+                HostEvent::Notification { title, msg } => {
+                    if let Some(label) = active_label.as_deref() {
+                        tx.write_raw(&attention::attention_seq(label, &title, &msg));
+                    }
+                }
+                HostEvent::ApcForward(apc) => tx.write_apc(&apc),
+                HostEvent::ClipboardWrite { target, data } => {
+                    tx.write_raw(&format!("\x1b]52;{target};{data}\x1b\\"));
+                }
+                HostEvent::PointerShape(_) | HostEvent::Sixel { .. } => {}
+            }
+        }
+
+        workspace.drain_attention(active_visible, was_same_active, tx.frame_buf_mut());
+        *prev_active_key = Some(active_visible);
+    }
 }
 
 impl Session {
@@ -312,14 +322,10 @@ impl Session {
         let mut tx = self.compositor.begin_render_tx(&mut self.display);
         tx.diff(extras_ref.as_ref());
 
-        let pending = drain_sixels(self.workspace.active_tab_mut(), screen_rect, &mut tx);
+        let events = FrameEvents::drain(self.workspace.active_tab_mut(), screen_rect);
+        events.emit_sixels(&mut tx);
         tx.finish_frame(cursor_pos, cursor_style);
-        flush_events(
-            &mut self.workspace,
-            &mut self.prev_active_key,
-            &mut tx,
-            pending,
-        );
+        events.flush(&mut self.workspace, &mut self.prev_active_key, &mut tx);
         let _ = tx.commit(cursor_pos, cursor_style)?;
 
         self.needs_render = false;
