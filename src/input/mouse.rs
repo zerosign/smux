@@ -43,9 +43,18 @@ pub struct MouseEvent {
     pub shift: bool,
 }
 
+impl MouseEvent {
+    /// Returns 0-based `(col, row)` screen coordinates clamped at zero.
+    #[inline]
+    #[must_use]
+    pub const fn zero_based(self) -> (u16, u16) {
+        (self.col.saturating_sub(1), self.row.saturating_sub(1))
+    }
+}
+
 #[cfg(feature = "mouse")]
 #[must_use]
-pub fn parse_sgr_mouse(buf: &[u8]) -> Option<(MouseEvent, usize)> {
+pub fn parse_sgr(buf: &[u8]) -> Option<(MouseEvent, usize)> {
     if buf.len() < 6 || !buf.starts_with(b"\x1b[<") {
         return None;
     }
@@ -144,7 +153,7 @@ pub fn virtualize_mouse_for_pane(event: &MouseEvent, pane_rect: Rect) -> Option<
 #[cfg(not(feature = "mouse"))]
 #[inline]
 #[must_use]
-pub const fn parse_sgr_mouse(_: &[u8]) -> Option<(MouseEvent, usize)> {
+pub const fn parse_sgr(_: &[u8]) -> Option<(MouseEvent, usize)> {
     None
 }
 
@@ -178,7 +187,7 @@ mod tests {
         #[case] expected_shift: bool,
         #[case(opt)] expected_virt: Option<&str>,
     ) {
-        let (evt, consumed) = parse_sgr_mouse(input).unwrap();
+        let (evt, consumed) = parse_sgr(input).unwrap();
         assert_eq!(consumed, input.len());
         assert_eq!(evt.col, 20);
         assert_eq!(evt.row, 10);

@@ -11,16 +11,13 @@ use crate::term::ring::Buffer;
 use crate::ui::compositor::Viewport;
 use crate::vte::{PaneGrid, VteDispatcher};
 
+#[derive(Default)]
 pub struct PaneSignal {
     pub(crate) token: Option<RegistrationToken>,
     pub(crate) pidfd_token: Option<RegistrationToken>,
 }
 
 impl PaneSignal {
-    // TODO: we need to implement register for the signal also 
-    // pub fn register; 
-    
-    // unregister signals handler for pane 
     pub fn unregister<'a, S>(&self, handle: &mut LoopHandle<'a, S>) {
         if let Some(token) = self.token {
             let () = handle.remove(token);
@@ -32,24 +29,15 @@ impl PaneSignal {
     }
 }
 
-impl Default for PaneSignal {
-    fn default() -> PaneSignal {
-        Self {
-            token: None,
-            pidfd_token: None,
-        }
-    }
-}
-
 pub struct Pane {
-    pub id: u32,
-    pub pty: crate::mux::pty::PtySession,
+    pub(crate) id: u32,
+    pub(crate) pty: crate::mux::pty::PtySession,
     pub(crate) signals: PaneSignal,
     buffer: Buffer,
     viewport: Viewport,
     program_status: ProgramStatus,
     copy_mode: Option<CopyModeState>,
-    pub grid: PaneGrid,
+    pub(crate) grid: PaneGrid,
     parser: crate::parser::SmuxParser,
     cell_px: CellPx,
 }

@@ -571,7 +571,7 @@ impl Session {
         self.screen_cols = new_cols;
         self.screen_rows = new_rows;
         self.compositor = Compositor::new(new_cols as usize, new_rows as usize);
-        self.display.cursor.invalidate();
+        self.display.invalidate_cursor();
 
         let new_bounds = self.workspace_rect();
         self.workspace.resize_all(new_bounds);
@@ -699,10 +699,10 @@ impl Session {
         pty_master: OwnedFd,
     ) -> io::Result<u32> {
         let new_pane_id = self.workspace.alloc_pane_id();
-        let r2 = self.workspace.split_pane_tree(new_pane_id, axis)?;
+        let r2 = self.workspace.split(new_pane_id, axis)?;
         let new_pane = self.create_pane(new_pane_id, child_pid, pty_master, r2)?;
 
-        self.workspace.insert_split_pane(new_pane);
+        self.workspace.insert_split(new_pane);
         // Both the split target and the new pane got new cell rects.
         self.apply_layout_effect(LayoutEffect::TabGeometry(self.workspace.active_tab_idx()));
 

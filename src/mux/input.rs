@@ -3,7 +3,7 @@ use std::io;
 use crate::input::bindings::{Action, InputEvent};
 use crate::input::copy_mode::CopyInput;
 use crate::input::mouse::{
-    MouseButton, MouseEvent, MouseEventKind, parse_sgr_mouse, virtualize_mouse_for_pane,
+    MouseButton, MouseEvent, MouseEventKind, parse_sgr, virtualize_mouse_for_pane,
 };
 use crate::layout::bsp::{ResizeDirection, SplitAxis};
 use crate::mux::session::{InteractionMode, Session, SplitDragState};
@@ -130,7 +130,7 @@ impl Session {
         let (col, row) = (event.col, event.row);
         match event.kind {
             MouseEventKind::Press(MouseButton::Left) => {
-                if let Some(target) = tree.handle_mouse_click(col, row) {
+                if let Some(target) = tree.click(col, row) {
                     self.select_switcher_target(target);
                 } else if !tree.is_inside_box(col, row) {
                     self.close_switcher();
@@ -152,7 +152,7 @@ impl Session {
     fn handle_tab_bar_mouse(&mut self, event: &MouseEvent) {
         match event.kind {
             MouseEventKind::Press(MouseButton::Left) => {
-                let col_0 = event.col.saturating_sub(1);
+                let (col_0, _) = event.zero_based();
                 if let Some(action) = self.tab_bar.handle_click(col_0) {
                     match action {
                         TabBarAction::SelectTab(idx) => self.switch_tab(idx),
@@ -181,7 +181,7 @@ impl Session {
         let InteractionMode::DraggingSplit(drag) = self.interaction else {
             return false;
         };
-        let (col_0, row_0) = (event.col.saturating_sub(1), event.row.saturating_sub(1));
+        let (col_0, row_0) = event.zero_based();
         match event.kind {
             MouseEventKind::Drag(MouseButton::Left) => {
                 if let Some(ratio) = drag.axis.drag_ratio(drag.bounds, col_0, row_0) {
@@ -226,8 +226,7 @@ impl Session {
         if let MouseEventKind::Press(MouseButton::Left) = event.kind {
             let active_tab = self.workspace.active_tab();
             if active_tab.pane_count() > 1 && !active_tab.is_zoomed() {
-                let col_0 = col.saturating_sub(1);
-                let row_0 = row.saturating_sub(1);
+                let (col_0, row_0) = event.zero_based();
                 if let Some((node_id, axis, bounds)) = active_tab.find_divider_at(col_0, row_0) {
                     self.interaction = InteractionMode::DraggingSplit(SplitDragState {
                         split_node_id: node_id,
@@ -511,7 +510,7 @@ impl Session {
         };
 
         if self.features.mouse() && bytes.starts_with(b"\x1b[<") {
-            if let Some((mouse_evt, _)) = parse_sgr_mouse(bytes) {
+            if let Some((mouse_evt, _)) = parse_sgr(bytes) {
                 self.handle_mouse(&mouse_evt);
             }
             return Ok(());

@@ -414,7 +414,7 @@ impl PaneSwitcher {
             .contains(col_1based.saturating_sub(1), row_1based.saturating_sub(1))
     }
 
-    pub fn handle_mouse_click(
+    pub fn click(
         &mut self,
         col_1based: u16,
         row_1based: u16,
@@ -604,7 +604,7 @@ impl PaneSwitcher {
     }
 
     #[inline]
-    pub fn handle_mouse_click(&mut self, _: u16, _: u16) -> Option<PaneSwitcherTarget> {
+    pub fn click(&mut self, _: u16, _: u16) -> Option<PaneSwitcherTarget> {
         None
     }
 
@@ -737,11 +737,11 @@ mod tests {
         assert_eq!(content_h, 2);
         // Last entry row sits at bounds.bottom() - 1 (was the border row).
         let last_row = s.bounds.bottom() - 1;
-        let target = s.handle_mouse_click(s.bounds.x + 1, last_row + 1);
+        let target = s.click(s.bounds.x + 1, last_row + 1);
         assert_eq!(target, Some(entries[1].target()));
         assert_eq!(s.selected_idx, 1);
         // Header row (old top border) selects nothing.
-        assert_eq!(s.handle_mouse_click(s.bounds.x + 1, s.bounds.y + 1), None);
+        assert_eq!(s.click(s.bounds.x + 1, s.bounds.y + 1), None);
     }
 
     #[test]

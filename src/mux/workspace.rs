@@ -261,12 +261,12 @@ impl Workspace {
     ///
     /// # Errors
     /// Returns an `io::Error` if BSP splitting fails.
-    pub fn split_pane_tree(&mut self, new_pane_id: u32, axis: SplitAxis) -> io::Result<Rect> {
-        self.active_tab_mut().split_pane_tree(new_pane_id, axis)
+    pub fn split(&mut self, new_pane_id: u32, axis: SplitAxis) -> io::Result<Rect> {
+        self.active_tab_mut().split(new_pane_id, axis)
     }
 
-    pub fn insert_split_pane(&mut self, pane: Pane) {
-        self.active_tab_mut().insert_split_pane(pane);
+    pub fn insert_split(&mut self, pane: Pane) {
+        self.active_tab_mut().insert_split(pane);
     }
 
     pub fn remove_pane_in_tab(&mut self, tab_idx: usize, pane_id: u32) -> (Option<Pane>, u32, bool) {

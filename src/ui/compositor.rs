@@ -110,8 +110,8 @@ impl crate::vte::VteViewport for Viewport {
 pub struct Compositor {
     front: Vec<TerminalCell>,
     back: Vec<TerminalCell>,
-    pub cols: usize,
-    pub rows: usize,
+    cols: usize,
+    rows: usize,
     damage: DamageTracker,
     live_pixels: Vec<Rect>,
 }

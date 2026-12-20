@@ -2,7 +2,8 @@ use crate::term::cell::TerminalCell;
 
 use super::ReplySink;
 use super::host::HostBridge;
-use super::screen::{CursorState, ScreenBuffer, ScreenMode};
+use super::cursor::CursorState;
+use super::screen::{ScreenBuffer, ScreenMode};
 
 pub(super) mod mode_bits {
     pub(crate) const MOUSE_REPORTING: u32 = 1 << 0;

@@ -1,10 +1,225 @@
+use crate::layout::bsp::GridPos;
 use crate::layout::geom::param;
 use crate::parser::{CsiParams, TerminalHandler};
 use crate::term::cursor::CursorShape;
+use crate::term::ring::Buffer;
 
 use super::modes::TerminalModes;
 use super::sgr::SgrHandler;
-use super::{VteDispatcher, VteViewport};
+use super::{PaneGrid, VteDispatcher, VteViewport};
+
+impl PaneGrid {
+    #[inline]
+    pub(super) fn move_to(&mut self, row_1based: usize, col_1based: usize) {
+        let row = self
+            .screen
+            .resolve_row(row_1based, self.modes.origin_mode());
+        let col = self.screen.resolve_col(col_1based);
+        self.cursor.set_pos(GridPos::new(col, row));
+    }
+
+    #[inline]
+    pub(super) fn move_to_col(&mut self, col_1based: usize) {
+        self.cursor.set_col(self.screen.resolve_col(col_1based));
+    }
+
+    #[inline]
+    pub(super) fn move_to_row(&mut self, row_1based: usize) {
+        self.cursor
+            .set_row(self.screen.resolve_row(row_1based, self.modes.origin_mode()));
+    }
+
+    #[inline]
+    pub(super) fn cursor_up(&mut self, n: usize) {
+        self.cursor.up(n);
+    }
+
+    #[inline]
+    pub(super) fn cursor_down(&mut self, n: usize) {
+        self.cursor.down(n, self.screen.last_row());
+    }
+
+    #[inline]
+    pub(super) fn cursor_forward(&mut self, n: usize) {
+        self.cursor.forward(n, self.screen.last_col());
+    }
+
+    #[inline]
+    pub(super) fn cursor_back(&mut self, n: usize) {
+        self.cursor.back(n, self.screen.last_col());
+    }
+
+    #[inline]
+    pub(super) fn next_line(&mut self, n: usize) {
+        self.cursor.carriage_return();
+        self.cursor.down(n, self.screen.last_row());
+    }
+
+    #[inline]
+    pub(super) fn prev_line(&mut self, n: usize) {
+        self.cursor.carriage_return();
+        self.cursor.up(n);
+    }
+
+    #[inline]
+    pub(super) fn tab_forward(&mut self, n: usize) {
+        self.cursor.tab_forward(n, self.screen.last_col());
+    }
+
+    #[inline]
+    pub(super) fn tab_back(&mut self, n: usize) {
+        self.cursor.tab_back(n);
+    }
+
+    #[inline]
+    pub(super) fn save_cursor(&mut self) {
+        self.cursor.save();
+    }
+
+    #[inline]
+    pub(super) fn restore_cursor(&mut self) {
+        self.cursor.restore(self.screen.size());
+    }
+
+    #[inline]
+    pub(super) fn set_cursor_style(&mut self, shape: CursorShape, blink: bool) {
+        self.cursor.set_style(shape, blink);
+    }
+
+    #[inline]
+    pub(super) fn set_scroll_region(&mut self, top_1based: usize, bot_1based: usize) {
+        self.screen.set_scroll_region(top_1based, bot_1based);
+        self.cursor.reset_pos();
+    }
+
+    #[inline]
+    pub(super) fn scroll_up(
+        &mut self,
+        n: usize,
+        scrollback: &mut Buffer,
+        viewport: &mut impl VteViewport,
+    ) {
+        let (top, bot) = self.screen.scroll_region();
+        self.scroll_up_region(top, bot, n.max(1), scrollback, viewport);
+    }
+
+    #[inline]
+    pub(super) fn scroll_down(&mut self, n: usize, viewport: &mut impl VteViewport) {
+        let (top, bot) = self.screen.scroll_region();
+        self.scroll_down_region(top, bot, n.max(1), viewport);
+    }
+
+    #[inline]
+    pub(super) fn insert_lines(&mut self, n: usize, viewport: &mut impl VteViewport) {
+        let cur = self.cursor.row();
+        let (top, bot) = self.screen.scroll_region();
+        if cur >= top && cur <= bot {
+            self.scroll_down_region(cur, bot, n.max(1), viewport);
+        }
+    }
+
+    #[inline]
+    pub(super) fn delete_lines(&mut self, n: usize, viewport: &mut impl VteViewport) {
+        let cur = self.cursor.row();
+        let (top, bot) = self.screen.scroll_region();
+        if cur >= top && cur <= bot {
+            self.delete_line_region(cur, bot, n.max(1), viewport);
+        }
+    }
+
+    #[inline]
+    pub(super) fn reverse_index(&mut self, viewport: &mut impl VteViewport) {
+        let (top, bot) = self.screen.scroll_region();
+        if self.cursor.row() == top {
+            self.scroll_down_region(top, bot, 1, viewport);
+        } else if self.cursor.row() > 0 {
+            self.cursor.up(1);
+        }
+    }
+
+    pub(super) fn erase_display(
+        &mut self,
+        mode: u16,
+        scrollback: &mut Buffer,
+        viewport: &mut impl VteViewport,
+    ) {
+        let w = self.screen.width();
+        let h = self.screen.height();
+        let cur_row = self.cursor.row();
+        let cur_col = self.cursor.col();
+        match mode {
+            0 => {
+                self.erase_row_cols(cur_row, cur_col..w, viewport);
+                for r in (cur_row + 1)..h {
+                    self.erase_row_cols(r, 0..w, viewport);
+                }
+            }
+            1 => {
+                for r in 0..cur_row {
+                    self.erase_row_cols(r, 0..w, viewport);
+                }
+                self.erase_row_cols(cur_row, 0..(cur_col + 1), viewport);
+            }
+            2 => {
+                let empty = self.erase_cell();
+                self.screen.clear(empty);
+                self.extras.clear_screen_cells();
+                viewport.mark_all(h);
+            }
+            3 => scrollback.clear(),
+            _ => {}
+        }
+    }
+
+    pub(super) fn erase_line(&mut self, mode: u16, viewport: &mut impl VteViewport) {
+        let w = self.screen.width();
+        let cur_row = self.cursor.row();
+        let cur_col = self.screen.clamp_col(self.cursor.col());
+        match mode {
+            0 => self.erase_row_cols(cur_row, cur_col..w, viewport),
+            1 => self.erase_row_cols(cur_row, 0..(cur_col + 1), viewport),
+            2 => self.erase_row_cols(cur_row, 0..w, viewport),
+            _ => {}
+        }
+    }
+
+    #[inline]
+    pub(super) fn erase_chars(&mut self, n: usize, viewport: &mut impl VteViewport) {
+        let cur = self.cursor.col();
+        let end = (cur + n.max(1)).min(self.screen.width());
+        self.erase_row_cols(self.cursor.row(), cur..end, viewport);
+    }
+
+    pub(super) fn delete_chars(&mut self, n: usize, viewport: &mut impl VteViewport) {
+        let row = self.cursor.row();
+        let empty = self.erase_cell();
+        if let Some(cur) = self.screen.delete_chars(row, self.cursor.col(), n, empty) {
+            self.host.note_span_write(row, cur, self.screen.width());
+            viewport.mark_row(row);
+        }
+    }
+
+    pub(super) fn insert_chars(&mut self, n: usize, viewport: &mut impl VteViewport) {
+        let row = self.cursor.row();
+        let empty = self.erase_cell();
+        if let Some(cur) = self.screen.insert_chars(row, self.cursor.col(), n, empty) {
+            self.host.note_span_write(row, cur, self.screen.width());
+            viewport.mark_row(row);
+        }
+    }
+
+    #[inline]
+    pub(super) fn set_charset(&mut self, slot: u8, byte: u8) {
+        self.charset.set_slot_from_byte(slot, byte);
+        self.update_fast_ascii_flag();
+    }
+
+    #[inline]
+    #[must_use]
+    pub(super) fn clamp_rep_count(&self, count: usize) -> usize {
+        count.min(self.screen.width() * self.screen.height())
+    }
+}
 
 impl<V: VteViewport> VteDispatcher<'_, V> {
     fn cursor_motion(&mut self, params: &CsiParams, action: u8) -> bool {

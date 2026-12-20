@@ -5,10 +5,11 @@ use crate::layout::bsp::{BspArena, CellPx, Rect, ResizeDirection, SplitAxis, Spl
 use crate::mux::pane::Pane;
 
 pub struct StashedPane {
-    pub pane: Pane,
-    pub origin_tab_id: u32,
-    pub origin_axis: Option<SplitAxis>,
-    pub stashed_at: std::time::Instant,
+    pub(crate) pane: Pane,
+    #[cfg_attr(not(feature = "ipc"), allow(dead_code))]
+    pub(crate) origin_tab_id: u32,
+    pub(crate) origin_axis: Option<SplitAxis>,
+    pub(crate) stashed_at: std::time::Instant,
 }
 
 pub enum FocusMatch {
@@ -18,8 +19,8 @@ pub enum FocusMatch {
 }
 
 pub struct Tab {
-    pub id: u32,
-    pub title: String,
+    pub(crate) id: u32,
+    pub(crate) title: String,
     panes: HashMap<u32, Pane>,
     active_pane_id: u32,
     bsp_arena: BspArena,
@@ -140,9 +141,7 @@ impl Tab {
 
     #[must_use]
     pub fn find_divider_at(&self, col: u16, row: u16) -> Option<(usize, SplitAxis, Rect)> {
-        let (node_id, axis) = self.bsp_arena.find_divider_at(col, row)?;
-        let bounds = self.bsp_arena.nodes[node_id].bound();
-        Some((node_id, axis, bounds))
+        self.bsp_arena.find_divider_at(col, row)
     }
 
     pub fn apply_layout_and_notify_children(&mut self) {
@@ -180,7 +179,7 @@ impl Tab {
     ///
     /// # Errors
     /// Returns an `io::Error` if BSP splitting fails.
-    pub fn split_pane_tree(&mut self, new_pane_id: u32, axis: SplitAxis) -> io::Result<Rect> {
+    pub fn split(&mut self, new_pane_id: u32, axis: SplitAxis) -> io::Result<Rect> {
         let (_r1, r2) = self
             .bsp_arena
             .split(self.active_pane_id, new_pane_id, axis, SplitRatio::HALF)
@@ -188,7 +187,7 @@ impl Tab {
         Ok(r2)
     }
 
-    pub fn insert_split_pane(&mut self, pane: Pane) {
+    pub fn insert_split(&mut self, pane: Pane) {
         let new_pane_id = pane.id;
         self.panes.insert(new_pane_id, pane);
         self.active_pane_id = new_pane_id;

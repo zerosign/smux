@@ -5,7 +5,7 @@ use crate::mux::osc_7501::{ProgramStatus, parse_osc_7501};
 
 use super::ReplySink;
 use super::extras::CellExtras;
-use super::screen::CursorState;
+use super::cursor::CursorState;
 
 /// Borrowed snapshot of sticky out-of-grid per-pane host mirrors (`OSC 9;4`, `OSC 22`, etc.).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

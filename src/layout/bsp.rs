@@ -541,8 +541,8 @@ impl<T: std::fmt::Debug + std::fmt::Display> std::error::Error for BspError<T> {
 
 #[derive(Debug, Clone)]
 pub struct BspArena<T = u32> {
-    pub root: NodeId,
-    pub nodes: Vec<BspNode<T>>,
+    root: NodeId,
+    nodes: Vec<BspNode<T>>,
     free_list: Vec<NodeId>,
 }
 
@@ -819,8 +819,9 @@ impl<T: Copy + Eq> BspArena<T> {
         }
     }
 
+    /// Returns the divider node id, split axis, and bounding rect when `(col, row)` hits a divider.
     #[must_use]
-    pub fn find_divider_at(&self, col: u16, row: u16) -> Option<(NodeId, SplitAxis)> {
+    pub fn find_divider_at(&self, col: u16, row: u16) -> Option<(NodeId, SplitAxis, Rect)> {
         if self.root == NULL_NODE {
             return None;
         }
@@ -832,7 +833,7 @@ impl<T: Copy + Eq> BspArena<T> {
         node_idx: NodeId,
         col: u16,
         row: u16,
-    ) -> Option<(NodeId, SplitAxis)> {
+    ) -> Option<(NodeId, SplitAxis, Rect)> {
         if node_idx >= self.nodes.len() {
             return None;
         }
@@ -859,7 +860,7 @@ impl<T: Copy + Eq> BspArena<T> {
                 }
 
                 if divider_rect(split_axis, left_rect, *rect).contains(col, row) {
-                    return Some((node_idx, split_axis));
+                    return Some((node_idx, split_axis, *rect));
                 }
                 None
             }
@@ -1110,7 +1111,7 @@ mod tests {
         // Divider is at col 60, rows 0..40
         assert_eq!(
             arena.find_divider_at(60, 10),
-            Some((arena.root, SplitAxis::Vertical))
+            Some((arena.root, SplitAxis::Vertical, Rect::new(0, 0, 120, 40)))
         );
         assert_eq!(arena.find_divider_at(59, 10), None);
         assert_eq!(arena.find_divider_at(61, 10), None);

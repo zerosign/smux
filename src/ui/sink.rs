@@ -437,10 +437,10 @@ impl<T> DiffState<T> {
 
 /// Outer terminal output sink and last-emitted wire state.
 pub struct Display<S: FrameSink = HostStdout> {
-    pub stdout: S,
-    pub buf: FrameBuffer,
-    pub cursor: PhysicalCursor,
-    pub pen: Pen,
+    pub(super) stdout: S,
+    pub(super) buf: FrameBuffer,
+    pub(super) cursor: PhysicalCursor,
+    pub(super) pen: Pen,
     osc9: DiffState<Option<(u8, u8)>>,
     pointer: DiffState<Option<Box<str>>>,
 }
@@ -468,6 +468,11 @@ impl<S: FrameSink> Display<S> {
 
     pub fn begin_frame(&mut self) -> FrameScope<'_> {
         FrameScope::begin(&mut self.buf, &mut self.cursor, &mut self.pen)
+    }
+
+    /// Marks the tracked physical cursor as unknown (after a resize or external draw).
+    pub fn invalidate_cursor(&mut self) {
+        self.cursor.invalidate();
     }
 
     /// Clears the outer terminal screen and resets the tracked physical cursor.
