@@ -144,7 +144,7 @@ impl Tab {
         self.bsp_arena.find_divider_at(col, row)
     }
 
-    pub fn apply_layout_and_notify_children(&mut self) {
+    pub fn sync_pane_bounds(&mut self) {
         for (pane_id, rect) in self.bsp_arena.collect_leaf_rects() {
             if let Some(pane) = self.panes.get_mut(&pane_id) {
                 pane.resize(rect);
@@ -168,7 +168,7 @@ impl Tab {
         self.panes.insert(pane_id, pane);
         self.active_pane_id = pane_id;
         if self.panes.len() > 1 {
-            self.apply_layout_and_notify_children();
+            self.sync_pane_bounds();
             true
         } else {
             false
@@ -192,7 +192,7 @@ impl Tab {
         self.panes.insert(new_pane_id, pane);
         self.active_pane_id = new_pane_id;
         self.zoomed_pane = None;
-        self.apply_layout_and_notify_children();
+        self.sync_pane_bounds();
     }
 
     pub fn remove_pane(&mut self, pane_id: u32) -> (Option<Pane>, u32, bool) {
@@ -204,7 +204,7 @@ impl Tab {
             .or_else(|| self.panes.keys().next().copied())
             .unwrap_or(0);
         let next_active = self.active_pane_id;
-        self.apply_layout_and_notify_children();
+        self.sync_pane_bounds();
         let tab_empty = self.panes.is_empty();
         (removed, next_active, tab_empty)
     }
@@ -219,7 +219,7 @@ impl Tab {
             .remove(pane_id)
             .or_else(|| self.panes.keys().next().copied())
             .unwrap_or(0);
-        self.apply_layout_and_notify_children();
+        self.sync_pane_bounds();
         Some((pane, origin_axis))
     }
 
@@ -234,7 +234,7 @@ impl Tab {
         {
             self.active_pane_id = pane_id;
             self.panes.insert(pane_id, pane);
-            self.apply_layout_and_notify_children();
+            self.sync_pane_bounds();
             None
         } else {
             Some(pane)
@@ -246,7 +246,7 @@ impl Tab {
             return false;
         }
         if self.bsp_arena.resize_leaf(self.active_pane_id, dir, delta) {
-            self.apply_layout_and_notify_children();
+            self.sync_pane_bounds();
             true
         } else {
             false
@@ -260,19 +260,19 @@ impl Tab {
                 pane.resize(bounds);
             }
         } else {
-            self.apply_layout_and_notify_children();
+            self.sync_pane_bounds();
         }
     }
 
     pub fn resize_split(&mut self, node_id: usize, ratio: SplitRatio) {
         self.bsp_arena.resize_split(node_id, ratio);
-        self.apply_layout_and_notify_children();
+        self.sync_pane_bounds();
     }
 
     /// Clears zoom if active and restores all panes to their BSP layout.
     pub fn unzoom(&mut self) -> bool {
         if self.zoomed_pane.take().is_some() {
-            self.apply_layout_and_notify_children();
+            self.sync_pane_bounds();
             true
         } else {
             false
@@ -376,7 +376,7 @@ impl Tab {
             .toggle_split_axis(self.active_pane_id)
             .map_err(|e| e.to_string())?;
         self.zoomed_pane = None;
-        self.apply_layout_and_notify_children();
+        self.sync_pane_bounds();
         Ok(new_axis)
     }
 
@@ -392,7 +392,7 @@ impl Tab {
             .swap_sibling(self.active_pane_id)
             .map_err(|e| e.to_string())?;
         self.zoomed_pane = None;
-        self.apply_layout_and_notify_children();
+        self.sync_pane_bounds();
         Ok(self.active_pane_id)
     }
 
@@ -418,9 +418,9 @@ impl Tab {
         any_pending
     }
 
-    pub fn apply_theme(&mut self, scheme: crate::vte::ColorScheme) {
+    pub fn set_color_scheme(&mut self, scheme: crate::vte::ColorScheme) {
         for pane in self.panes.values_mut() {
-            pane.apply_color_scheme(scheme);
+            pane.set_color_scheme(scheme);
         }
     }
 }

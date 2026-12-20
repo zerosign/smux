@@ -80,7 +80,7 @@ impl<R: ReplySink> DcsApcHandler<'_, R> {
                 // arm envelopes; delete/erase ops close them. The bytes above
                 // still reach the host verbatim either way.
                 match action {
-                    b'p' | b'f' | b't' => self.host.arm_graphics(
+                    b'p' | b'f' | b't' => self.host.track_graphics(
                         &payload[1..],
                         self.cursor_pos,
                         self.screen,
@@ -127,7 +127,7 @@ impl<R: ReplySink> DcsApcHandler<'_, R> {
             // Track host-side coverage so the next render force-reemits over
             // it; foot then deletes the graphics the app meant to erase.
             self.host
-                .arm_sixel(payload, self.cursor_pos, self.screen, self.cell_px);
+                .track_sixel(payload, self.cursor_pos, self.screen, self.cell_px);
             self.host.push_event(HostEvent::Sixel {
                 pos: self.cursor_pos,
                 data: seq,

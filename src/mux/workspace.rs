@@ -221,8 +221,8 @@ impl Workspace {
         any_pending
     }
 
-    pub fn apply_theme(&mut self, scheme: crate::vte::ColorScheme) {
-        self.for_each_pane_mut(|_, pane| pane.apply_color_scheme(scheme));
+    pub fn set_color_scheme(&mut self, scheme: crate::vte::ColorScheme) {
+        self.for_each_pane_mut(|_, pane| pane.set_color_scheme(scheme));
     }
 
     pub fn resize_split(&mut self, node_id: usize, ratio: SplitRatio) {

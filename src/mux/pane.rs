@@ -93,7 +93,7 @@ impl Pane {
         self.grid.notify_focus(focused);
     }
 
-    pub fn apply_color_scheme(&mut self, scheme: crate::vte::ColorScheme) {
+    pub fn set_color_scheme(&mut self, scheme: crate::vte::ColorScheme) {
         self.grid.set_color_scheme(scheme);
     }
 

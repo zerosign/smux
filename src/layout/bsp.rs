@@ -1060,12 +1060,12 @@ impl<T: Copy + Eq> BspArena<T> {
     pub fn collect_leaf_rects(&self) -> Vec<(T, Rect)> {
         let mut results = Vec::new();
         if self.root != NULL_NODE {
-            self.collect_leaf_rects_helper(self.root, &mut results);
+            self.push_leaf_rects(self.root, &mut results);
         }
         results
     }
 
-    fn collect_leaf_rects_helper(&self, curr: NodeId, results: &mut Vec<(T, Rect)>) {
+    fn push_leaf_rects(&self, curr: NodeId, results: &mut Vec<(T, Rect)>) {
         if curr >= self.nodes.len() {
             return;
         }
@@ -1075,8 +1075,8 @@ impl<T: Copy + Eq> BspArena<T> {
                 results.push((*id, *rect));
             }
             BspNode::Split { left, right, .. } => {
-                self.collect_leaf_rects_helper(*left, results);
-                self.collect_leaf_rects_helper(*right, results);
+                self.push_leaf_rects(*left, results);
+                self.push_leaf_rects(*right, results);
             }
         }
     }

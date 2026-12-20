@@ -87,15 +87,15 @@ impl SixelState {
     /// Content shifted (scroll region ops): coordinates go stale; rows are
     /// re-emitted wholesale by the scroll's damage anyway.
     #[inline]
-    pub fn disarm(&mut self) {
+    pub fn untrack(&mut self) {
         self.overlay = None;
         self.touched_rows.clear();
     }
 
     /// A new image was forwarded, emitted at `pos`: size it from the stream,
-    /// convert to covered cells, and re-arm (the single entry point).
+    /// convert to covered cells, and track the covered region.
     #[inline]
-    pub fn arm_from_payload(
+    pub fn track_payload(
         &mut self,
         payload: &[u8],
         pos: GridPos,
@@ -114,8 +114,8 @@ impl crate::vte::host::PixelSource for SixelState {
     }
 
     #[inline]
-    fn disarm(&mut self) {
-        SixelState::disarm(self);
+    fn untrack(&mut self) {
+        SixelState::untrack(self);
     }
 
     #[inline]
@@ -388,10 +388,10 @@ mod tests {
     }
 
     #[test]
-    fn arm_from_payload_produces_covered_cells() {
+    fn track_payload_produces_covered_cells() {
         // 40x64px at (9,2) with 8x16 cells => 5x4 covered cells.
         let mut s = SixelState::default();
-        s.arm_from_payload(
+        s.track_payload(
             b"\"1;1;40;64#0~",
             GridPos::new(9, 2),
             GridSize::new(40, 10),
@@ -410,9 +410,9 @@ mod tests {
         let mut s = SixelState::default();
         assert_eq!(s.overlay(), None);
 
-        // Arm near the right/bottom edge: clamped to cells remaining.
+        // Near right/bottom edge: clamped to cells remaining.
         // 32x32px = 4x2 cells; at (16,8) of a 20x10 screen both fit exactly.
-        s.arm_from_payload(b"\"1;1;32;32", GridPos::new(16, 8), screen, cell);
+        s.track_payload(b"\"1;1;32;32", GridPos::new(16, 8), screen, cell);
         assert_eq!(s.overlay().map(|r| (r.width, r.height)), Some((4, 2)));
 
         // Clear drops both emitted flag and overlay.
@@ -420,15 +420,15 @@ mod tests {
         assert_eq!(s.overlay(), None);
         assert!(!s.emitted);
 
-        // Re-arm by a new image, then scroll: overlay drops while emitted remains.
-        s.arm_from_payload(b"\"1;1;16;16", GridPos::new(0, 0), screen, cell);
-        s.disarm();
+        // Track a new image, then scroll: overlay drops while emitted remains.
+        s.track_payload(b"\"1;1;16;16", GridPos::new(0, 0), screen, cell);
+        s.untrack();
         assert_eq!(s.overlay(), None);
         assert!(s.is_unbounded());
 
         // Cursor already off-screen: no overlay (nothing to force).
         s.clear();
-        s.arm_from_payload(b"\"1;1;16;16", GridPos::new(25, 1), screen, cell);
+        s.track_payload(b"\"1;1;16;16", GridPos::new(25, 1), screen, cell);
         assert_eq!(s.overlay(), None);
     }
 }
@@ -454,7 +454,7 @@ mod noop {
         }
 
         #[inline]
-        pub(crate) fn arm_from_payload(&mut self, _: &[u8], _: GridPos, _: GridSize, _: CellPx) {}
+        pub(crate) fn track_payload(&mut self, _: &[u8], _: GridPos, _: GridSize, _: CellPx) {}
     }
 
     impl PixelSource for SixelState {
@@ -462,7 +462,7 @@ mod noop {
         fn clear(&mut self) {}
 
         #[inline]
-        fn disarm(&mut self) {}
+        fn untrack(&mut self) {}
 
         #[inline]
         fn note_span_write(&mut self, _: usize, _: usize, _: usize) {}

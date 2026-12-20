@@ -409,7 +409,7 @@ impl PaneSwitcher {
     }
 
     #[must_use]
-    pub fn is_inside_box(&self, col_1based: u16, row_1based: u16) -> bool {
+    pub fn contains(&self, col_1based: u16, row_1based: u16) -> bool {
         self.bounds
             .contains(col_1based.saturating_sub(1), row_1based.saturating_sub(1))
     }
@@ -610,7 +610,7 @@ impl PaneSwitcher {
 
     #[inline]
     #[must_use]
-    pub const fn is_inside_box(&self, _: u16, _: u16) -> bool {
+    pub const fn contains(&self, _: u16, _: u16) -> bool {
         false
     }
 

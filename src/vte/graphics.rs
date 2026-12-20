@@ -221,7 +221,7 @@ impl crate::vte::host::PixelSource for GraphicsState {
     }
 
     #[inline]
-    fn disarm(&mut self) {
+    fn untrack(&mut self) {
         GraphicsState::clear(self);
     }
 
@@ -274,7 +274,7 @@ mod noop {
         fn clear(&mut self) {}
 
         #[inline]
-        fn disarm(&mut self) {}
+        fn untrack(&mut self) {}
 
         #[inline]
         fn note_span_write(&mut self, _: usize, _: usize, _: usize) {}

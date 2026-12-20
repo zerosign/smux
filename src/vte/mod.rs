@@ -479,7 +479,7 @@ impl PaneGrid {
         // Scrolling re-emits every region row with shifted content, which
         // overwrites any host graphics there; the overlay rect's coordinates
         // are stale afterwards, so drop it rather than mis-force (docs/63).
-        self.host.disarm_pixels();
+        self.host.untrack_pixels();
         if self.screen.has_wide_chars() {
             for r in top..=bottom {
                 self.screen.mark_row_wide(r);

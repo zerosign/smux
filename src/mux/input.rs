@@ -132,7 +132,7 @@ impl Session {
             MouseEventKind::Press(MouseButton::Left) => {
                 if let Some(target) = tree.click(col, row) {
                     self.select_switcher_target(target);
-                } else if !tree.is_inside_box(col, row) {
+                } else if !tree.contains(col, row) {
                     self.close_switcher();
                 }
             }

@@ -72,7 +72,7 @@ pub struct HostBridge {
 /// Shared lifecycle for pane-local forwarded host pixel owners (Sixel, Kitty).
 pub(crate) trait PixelSource {
     fn clear(&mut self);
-    fn disarm(&mut self);
+    fn untrack(&mut self);
     fn note_span_write(&mut self, row: usize, start_col: usize, end_col: usize);
     fn take_layer(&mut self) -> (OverlayLayer, bool);
 }
@@ -181,24 +181,22 @@ impl HostBridge {
         self.for_each_pixel_source(|src| src.clear());
     }
 
-    /// DCS capture arm: measures the payload and re-arms the lifecycle with
-    /// the cell rect it covers (see `vte::sixel`).
+    /// Measures a Sixel payload and records the covered screen cells (`vte::sixel`).
     #[inline]
-    pub(super) fn arm_sixel(
+    pub(super) fn track_sixel(
         &mut self,
         payload: &[u8],
         pos: crate::layout::bsp::GridPos,
         screen: crate::layout::bsp::GridSize,
         cell_px: crate::layout::bsp::CellPx,
     ) {
-        self.sixel.arm_from_payload(payload, pos, screen, cell_px);
+        self.sixel.track_payload(payload, pos, screen, cell_px);
     }
 
-    /// APC capture arm: parses the KV header (never the payload) and
-    /// upserts the placement envelope (see `vte::graphics`).
+    /// Parses an APC KV header (never the payload) and records the placement envelope (`vte::graphics`).
     #[cfg_attr(not(feature = "kitty-graphics"), allow(dead_code))]
     #[inline]
-    pub(super) fn arm_graphics(
+    pub(super) fn track_graphics(
         &mut self,
         header: &[u8],
         pos: crate::layout::bsp::GridPos,
@@ -278,8 +276,8 @@ impl HostBridge {
     /// Scroll-region content shift: pane-local coordinates go stale, and the
     /// scroll's wholesale row damage overwrites host pixels.
     #[inline]
-    pub(super) fn disarm_pixels(&mut self) {
-        self.for_each_pixel_source(|src| src.disarm());
+    pub(super) fn untrack_pixels(&mut self) {
+        self.for_each_pixel_source(|src| src.untrack());
     }
 
     /// Drains per-frame pane-local pixel overlay state (rects + touched rows)

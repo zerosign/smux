@@ -1993,8 +1993,8 @@ mod attention_tests {
     }
 
     /// Feed a sixel image to `pane_id` and render so the compositor's
-    /// live-pixel rect list includes it (overlay armed, `has_live_pixels` set).
-    fn arm_sixel(session: &mut Session, pane_id: u32, stdout_r: &OwnedFd) {
+    /// live-pixel rect list includes it (`has_live_pixels` set).
+    fn place_sixel(session: &mut Session, pane_id: u32, stdout_r: &OwnedFd) {
         feed(
             pane_id,
             session,
@@ -2021,7 +2021,7 @@ mod attention_tests {
         let p2 = session_80x24.split_nb_pane(412, SplitAxis::Vertical);
         let session = &mut session_80x24.session;
         let stdout_r = &session_80x24.stdout_r;
-        arm_sixel(session, p1, stdout_r);
+        place_sixel(session, p1, stdout_r);
 
         // A focus change keeps both panes visible and live pixels intact.
         session.update_pane_focus(p1, p2);
@@ -2052,7 +2052,7 @@ mod attention_tests {
         );
 
         // Re-arm and close pane: next render drops the detached pane's pixel rect.
-        arm_sixel(session, p1, stdout_r);
+        place_sixel(session, p1, stdout_r);
         session.remove_pane(p1);
         let _ = render_and_drain(session, stdout_r);
         assert!(
@@ -2070,7 +2070,7 @@ mod attention_tests {
     ) {
         let p1 = session_80x24.add_nb_pane(412);
         let p2 = session_80x24.split_nb_pane(413, SplitAxis::Horizontal);
-        arm_sixel(&mut session_80x24.session, p1, &session_80x24.stdout_r);
+        place_sixel(&mut session_80x24.session, p1, &session_80x24.stdout_r);
 
         if stash {
             assert_eq!(session_80x24.session.stash_pane().unwrap(), p2);

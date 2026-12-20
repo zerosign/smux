@@ -243,7 +243,7 @@ impl Session {
             crate::vte::ColorScheme::Dark
         };
         self.theme = theme;
-        self.workspace.apply_theme(scheme);
+        self.workspace.set_color_scheme(scheme);
         self.tab_bar.set_position(tab_bar_pos);
         self.perf = perf;
         self.scheduler.apply_config(perf);
@@ -454,7 +454,7 @@ impl Session {
             crate::vte::ColorScheme::Dark
         };
         self.theme = theme;
-        self.workspace.apply_theme(scheme);
+        self.workspace.set_color_scheme(scheme);
         self.invalidate_all();
         self.needs_render = true;
         Ok(self.theme.name)
