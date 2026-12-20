@@ -46,6 +46,27 @@ fn highlight_pane_selection(
     }
 }
 
+fn reemit_overlay_strips<'a>(
+    compositor: &mut Compositor,
+    clipped: Rect,
+    max_rows: usize,
+    touched: &crate::term::damage::DamageTracker,
+    rects: impl IntoIterator<Item = &'a Rect> + Copy,
+) {
+    for r in touched {
+        if r >= max_rows {
+            continue;
+        }
+        for &ov in rects {
+            if r >= ov.y as usize && cells(r) < ov.bottom() {
+                let strip =
+                    Rect::new(clipped.x + ov.x, clipped.y + cells(r), ov.width, 1).clip(clipped);
+                compositor.force_reemit(strip);
+            }
+        }
+    }
+}
+
 impl Session {
     fn render_tab_bar(&mut self) {
         let active_tab = self.workspace.active_tab();
@@ -53,10 +74,12 @@ impl Session {
             InteractionMode::RenamingTab(s) => Some(ChromeOverlay::Rename(s.as_str())),
             _ => None,
         };
-        let search_prompt = active_tab
-            .active_pane()
-            .and_then(|p| p.copy_mode())
-            .and_then(|cm| cm.search_input().map(|s| format!("/{s}")));
+        let search_prompt = rename.is_none().then(|| {
+            active_tab
+                .active_pane()
+                .and_then(|p| p.copy_mode())
+                .and_then(|cm| cm.search_input().map(|s| format!("/{s}")))
+        }).flatten();
 
         let attention =
             attention::tab_attention(self.workspace.tabs(), self.workspace.active_tab_idx());
@@ -75,7 +98,7 @@ impl Session {
                 )
             })
             .collect();
-        let overlay = rename.or(search_prompt.as_deref().map(ChromeOverlay::Search));
+        let overlay = rename.or_else(|| search_prompt.as_deref().map(ChromeOverlay::Search));
         self.tab_bar.draw_if_needed(
             &BarPass {
                 tabs: &tabs_meta,
@@ -91,13 +114,9 @@ impl Session {
     fn compose_panes(&mut self, screen_rect: Rect) {
         let active_tab = self.workspace.active_tab_mut();
         let is_single_pane = active_tab.pane_count() == 1 || active_tab.is_zoomed();
-        let zoomed_id = active_tab.zoomed_pane();
         let active_pane_id = active_tab.active_pane_id();
 
-        for (&pane_id, pane) in active_tab.panes_mut() {
-            if zoomed_id.is_some_and(|z| z != pane_id) {
-                continue;
-            }
+        for (_, pane) in active_tab.visible_panes_mut() {
             let clipped = pane.bound().clip(screen_rect);
             if clipped.width == 0 || clipped.height == 0 {
                 pane.clear_damage();
@@ -123,34 +142,18 @@ impl Session {
                     }
                 }
                 if let Some(ov) = overlay {
-                    for r in &touched {
-                        if r < max_rows && r >= ov.y as usize && (cells(r)) < ov.bottom() {
-                            let strip =
-                                Rect::new(clipped.x + ov.x, clipped.y + cells(r), ov.width, 1)
-                                    .clip(clipped);
-                            self.compositor.force_reemit(strip);
-                        }
-                    }
+                    reemit_overlay_strips(&mut self.compositor, clipped, max_rows, &touched, &[ov]);
                 }
                 if !pane.grid.host().graphics_is_empty() {
                     let gtouched = pane.grid.host_mut().take_graphics_touched_rows();
                     let rects = pane.grid.host().graphics_rects();
-                    for r in &gtouched {
-                        if r < max_rows {
-                            for ov in &rects {
-                                if r >= ov.y as usize && (cells(r)) < ov.bottom() {
-                                    let strip = Rect::new(
-                                        clipped.x + ov.x,
-                                        clipped.y + cells(r),
-                                        ov.width,
-                                        1,
-                                    )
-                                    .clip(clipped);
-                                    self.compositor.force_reemit(strip);
-                                }
-                            }
-                        }
-                    }
+                    reemit_overlay_strips(
+                        &mut self.compositor,
+                        clipped,
+                        max_rows,
+                        &gtouched,
+                        &rects,
+                    );
                 }
             }
             pane.clear_damage();
@@ -206,8 +209,9 @@ impl Session {
 
         // 3. Differential scan and escape sequence emission
         let active_tab = self.workspace.active_tab();
-        let zoomed_id = active_tab.zoomed_pane();
-        let has_extras = active_tab.panes().values().any(|p| p.grid.has_extras());
+        let has_extras = active_tab
+            .visible_panes()
+            .any(|(_, p)| !p.is_scrolled_back() && p.grid.has_extras());
 
         let mut screen_ul: HashMap<(usize, usize), u32> = HashMap::new();
         let mut screen_links: HashMap<(usize, usize), &str> = HashMap::new();
@@ -216,25 +220,21 @@ impl Session {
             .map_or(&[], |p| p.grid.grapheme_pool());
 
         if has_extras {
-            for (&pane_id, pane) in active_tab.panes() {
-                if zoomed_id.is_some_and(|z| z != pane_id) || pane.is_scrolled_back() {
-                    continue;
-                }
+            for (_, pane) in active_tab
+                .visible_panes()
+                .filter(|(_, p)| !p.is_scrolled_back())
+            {
                 let rect = pane.bound();
                 pane.grid
                     .collect_visible_extras(rect, &mut screen_ul, &mut screen_links);
             }
         }
 
-        let extras_ref = if has_extras {
-            Some(RenderExtras {
-                ul_colors: &screen_ul,
-                links: &screen_links,
-                graphemes: active_graphemes,
-            })
-        } else {
-            None
-        };
+        let extras_ref = has_extras.then_some(RenderExtras {
+            ul_colors: &screen_ul,
+            links: &screen_links,
+            graphemes: active_graphemes,
+        });
 
         let (cursor_pos, cursor_style) = self.cursor_state(screen_rect);
 
@@ -245,11 +245,7 @@ impl Session {
 
             let active_tab = self.workspace.active_tab_mut();
             let active_id = active_tab.active_pane_id();
-            let zoomed_id = active_tab.zoomed_pane();
-            for (&pane_id, pane) in active_tab.panes_mut() {
-                if zoomed_id.is_some_and(|z| z != pane_id) {
-                    continue;
-                }
+            for (pane_id, pane) in active_tab.visible_panes_mut() {
                 let pane_rect = pane.bound();
                 let live_view = !pane.is_scrolled_back();
                 if pane_id == active_id {
@@ -342,10 +338,7 @@ impl Session {
         );
         // On the very first rendered frame there is no previous focus: the
         // pane has been watched since spawn, so its bells forward normally.
-        let was_same_active = match *prev_active_key {
-            None => true,
-            Some(key) => key == active_visible,
-        };
+        let was_same_active = prev_active_key.is_none_or(|key| key == active_visible);
 
         let active_tab = workspace.active_tab();
         let active_label = active_tab

@@ -115,6 +115,24 @@ impl Tab {
     }
 
     #[inline]
+    pub fn visible_panes(&self) -> impl Iterator<Item = (u32, &Pane)> {
+        let zoomed_id = self.zoomed_pane;
+        self.panes
+            .iter()
+            .filter(move |&(&id, _)| zoomed_id.is_none_or(|z| z == id))
+            .map(|(&id, pane)| (id, pane))
+    }
+
+    #[inline]
+    pub fn visible_panes_mut(&mut self) -> impl Iterator<Item = (u32, &mut Pane)> {
+        let zoomed_id = self.zoomed_pane;
+        self.panes
+            .iter_mut()
+            .filter(move |&(&id, _)| zoomed_id.is_none_or(|z| z == id))
+            .map(|(&id, pane)| (id, pane))
+    }
+
+    #[inline]
     #[must_use]
     pub fn into_panes(self) -> HashMap<u32, Pane> {
         self.panes
