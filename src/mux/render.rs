@@ -7,11 +7,54 @@ use crate::mux::attention;
 use crate::mux::osc_7501::Attention;
 use crate::mux::pane::Pane;
 use crate::mux::session::{InteractionMode, Session};
+use crate::mux::tab::Tab;
 use crate::term::cursor::{CursorShape, CursorStyle};
 use crate::ui::compositor::{Compositor, FrameTx, Widget};
 use crate::ui::simd::RenderExtras;
 use crate::ui::tabbar::{BarPass, ChromeOverlay};
 use crate::vte::{HostEvent, HostMirrors};
+
+struct FrameExtras<'a> {
+    ul_colors: HashMap<(usize, usize), u32>,
+    links: HashMap<(usize, usize), &'a str>,
+    graphemes: &'a [String],
+}
+
+impl<'a> FrameExtras<'a> {
+    fn collect(active_tab: &'a Tab) -> Option<Self> {
+        if !active_tab
+            .visible_panes()
+            .any(|(_, p)| !p.is_scrolled_back() && p.grid.has_extras())
+        {
+            return None;
+        }
+        let mut ul_colors = HashMap::new();
+        let mut links = HashMap::new();
+        for (_, pane) in active_tab
+            .visible_panes()
+            .filter(|(_, p)| !p.is_scrolled_back())
+        {
+            pane.grid
+                .collect_visible_extras(pane.bound(), &mut ul_colors, &mut links);
+        }
+        let graphemes = active_tab
+            .active_pane()
+            .map_or(&[][..], |p| p.grid.grapheme_pool());
+        Some(Self {
+            ul_colors,
+            links,
+            graphemes,
+        })
+    }
+
+    fn as_render_extras(&self) -> RenderExtras<'_> {
+        RenderExtras {
+            ul_colors: &self.ul_colors,
+            links: &self.links,
+            graphemes: self.graphemes,
+        }
+    }
+}
 
 fn highlight_pane_selection(
     pane: &Pane,
@@ -181,6 +224,53 @@ impl Session {
         }
     }
 
+    /// Invalidates the Sixel backing buffer when any pane cleared/exited its Sixel screen
+    /// so blank cells erase leftover outer-terminal pixels.
+    fn invalidate_cleared_sixels(&mut self) {
+        let any_cleared = self
+            .workspace
+            .active_tab_mut()
+            .panes_mut()
+            .fold(false, |acc, (_, pane)| {
+                acc | pane.grid.host_mut().take_sixel_cleared()
+            });
+        if any_cleared {
+            self.compositor.invalidate_sixel();
+        }
+    }
+
+    fn emit_pane_sixels_and_collect_events<T: FrameTx>(
+        active_tab: &mut Tab,
+        screen_rect: Rect,
+        tx: &mut T,
+    ) -> Vec<HostEvent> {
+        let mut pending_host_events = Vec::new();
+        let active_id = active_tab.active_pane_id();
+        for (pane_id, pane) in active_tab.visible_panes_mut() {
+            let pane_rect = pane.bound();
+            let live_view = !pane.is_scrolled_back();
+            let write_sixel = |tx: &mut T, pos, data: Vec<u8>| {
+                if live_view {
+                    let sixel_pos = pane_rect.clamp_local(pos, screen_rect);
+                    tx.write_sixel(sixel_pos, &data);
+                }
+            };
+            if pane_id == active_id {
+                for event in pane.grid.host_mut().drain_events() {
+                    match event {
+                        HostEvent::Sixel { pos, data } => write_sixel(tx, pos, data),
+                        other => pending_host_events.push(other),
+                    }
+                }
+            } else if live_view {
+                for (pos, data) in pane.grid.host_mut().drain_sixel_events() {
+                    write_sixel(tx, pos, data);
+                }
+            }
+        }
+        pending_host_events
+    }
+
     /// Composites damaged panes, overlays, and host graphics, then flushes the differential frame to stdout.
     ///
     /// # Errors
@@ -193,89 +283,29 @@ impl Session {
         self.render_tab_bar();
         let screen_rect = self.workspace_rect();
         self.compose_panes(screen_rect);
-
-        // If a pane that previously emitted Sixel cleared/exited its screen, invalidate
-        // the Sixel backing buffer so blank cells erase leftover outer-terminal pixels.
-        let any_sixel_cleared = self
-            .workspace
-            .active_tab_mut()
-            .panes_mut()
-            .fold(false, |acc, (_, pane)| {
-                acc | pane.grid.host_mut().take_sixel_cleared()
-            });
-        if any_sixel_cleared {
-            self.compositor.invalidate_sixel();
-        }
-
-        // 3. Differential scan and escape sequence emission
-        let active_tab = self.workspace.active_tab();
-        let has_extras = active_tab
-            .visible_panes()
-            .any(|(_, p)| !p.is_scrolled_back() && p.grid.has_extras());
-
-        let mut screen_ul: HashMap<(usize, usize), u32> = HashMap::new();
-        let mut screen_links: HashMap<(usize, usize), &str> = HashMap::new();
-        let active_graphemes: &[String] = active_tab
-            .active_pane()
-            .map_or(&[], |p| p.grid.grapheme_pool());
-
-        if has_extras {
-            for (_, pane) in active_tab
-                .visible_panes()
-                .filter(|(_, p)| !p.is_scrolled_back())
-            {
-                let rect = pane.bound();
-                pane.grid
-                    .collect_visible_extras(rect, &mut screen_ul, &mut screen_links);
-            }
-        }
-
-        let extras_ref = has_extras.then_some(RenderExtras {
-            ul_colors: &screen_ul,
-            links: &screen_links,
-            graphemes: active_graphemes,
-        });
+        self.invalidate_cleared_sixels();
 
         let (cursor_pos, cursor_style) = self.cursor_state(screen_rect);
+        let extras = FrameExtras::collect(self.workspace.active_tab());
+        let extras_ref = extras.as_ref().map(FrameExtras::as_render_extras);
 
-        let mut pending_host_events = Vec::new();
-        {
-            let mut tx = self.compositor.begin_render_tx(&mut self.display);
-            tx.diff(extras_ref.as_ref());
+        let mut tx = self.compositor.begin_render_tx(&mut self.display);
+        tx.diff(extras_ref.as_ref());
 
-            let active_tab = self.workspace.active_tab_mut();
-            let active_id = active_tab.active_pane_id();
-            for (pane_id, pane) in active_tab.visible_panes_mut() {
-                let pane_rect = pane.bound();
-                let live_view = !pane.is_scrolled_back();
-                if pane_id == active_id {
-                    for event in pane.grid.host_mut().drain_events() {
-                        match event {
-                            HostEvent::Sixel { pos, data } if live_view => {
-                                let sixel_pos = pane_rect.clamp_local(pos, screen_rect);
-                                tx.write_sixel(sixel_pos, &data);
-                            }
-                            HostEvent::Sixel { .. } => {}
-                            other => pending_host_events.push(other),
-                        }
-                    }
-                } else if live_view {
-                    for (pos, data) in pane.grid.host_mut().drain_sixel_events() {
-                        let sixel_pos = pane_rect.clamp_local(pos, screen_rect);
-                        tx.write_sixel(sixel_pos, &data);
-                    }
-                }
-            }
+        let pending_host_events = Self::emit_pane_sixels_and_collect_events(
+            self.workspace.active_tab_mut(),
+            screen_rect,
+            &mut tx,
+        );
 
-            tx.finish_frame(cursor_pos, cursor_style);
-            Self::flush_events_to(
-                &mut self.workspace,
-                &mut self.prev_active_key,
-                &mut tx,
-                pending_host_events,
-            );
-            let _ = tx.commit(cursor_pos, cursor_style)?;
-        }
+        tx.finish_frame(cursor_pos, cursor_style);
+        Self::flush_events_to(
+            &mut self.workspace,
+            &mut self.prev_active_key,
+            &mut tx,
+            pending_host_events,
+        );
+        let _ = tx.commit(cursor_pos, cursor_style)?;
 
         self.needs_render = false;
         Ok(())
