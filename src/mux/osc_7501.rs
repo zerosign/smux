@@ -1,3 +1,4 @@
+#[cfg(feature = "osc-7501")]
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,10 +42,39 @@ pub struct ProgramRecord {
     pub msg: Option<String>,
 }
 
+#[cfg(feature = "osc-7501")]
 #[derive(Debug, Clone)]
 pub struct ProgramStatus {
     primary: Option<ProgramRecord>,
     tasks: HashMap<String, ProgramRecord>,
+}
+
+#[cfg(not(feature = "osc-7501"))]
+#[derive(Debug, Clone, Default)]
+pub struct ProgramStatus;
+
+#[cfg(not(feature = "osc-7501"))]
+impl ProgramStatus {
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+
+    #[inline]
+    pub fn apply(&mut self, _: Osc7501Command) {}
+
+    #[inline]
+    #[must_use]
+    pub const fn most_urgent_state(&self) -> Option<ProgramState> {
+        None
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn display_name(&self) -> Option<&str> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,6 +131,7 @@ impl Urgency {
     }
 }
 
+#[cfg(feature = "osc-7501")]
 impl ProgramStatus {
     #[must_use]
     pub fn new() -> Self {
@@ -219,12 +250,14 @@ impl ProgramStatus {
     }
 }
 
+#[cfg(feature = "osc-7501")]
 impl Default for ProgramStatus {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(feature = "osc-7501")]
 fn parse_program_state(
     state: &str,
     kind_str: Option<&str>,
@@ -253,6 +286,7 @@ fn parse_program_state(
     }
 }
 
+#[cfg(feature = "osc-7501")]
 pub fn parse_osc_7501(payload: &[u8]) -> Option<Osc7501Command> {
     if payload.is_empty() || payload.len() > 4096 {
         return None;
@@ -349,6 +383,7 @@ pub fn parse_osc_7501(payload: &[u8]) -> Option<Osc7501Command> {
     }))
 }
 
+#[cfg(feature = "osc-7501")]
 fn decode_base64_safe(encoded: &str, max_decoded_len: usize) -> Option<String> {
     let bytes = decode_base64_bytes(encoded.as_bytes())?;
     if bytes.len() > max_decoded_len {
@@ -364,6 +399,7 @@ fn decode_base64_safe(encoded: &str, max_decoded_len: usize) -> Option<String> {
     Some(s)
 }
 
+#[cfg(feature = "osc-7501")]
 fn decode_base64_bytes(input: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity((input.len() * 3) / 4);
     let mut buf = 0u32;
@@ -397,6 +433,7 @@ fn decode_base64_bytes(input: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+#[cfg(feature = "osc-7501")]
 fn validate_id(id: &str) -> bool {
     let segments: Vec<&str> = id.split('/').collect();
     if segments.is_empty() || segments.len() > 8 {
@@ -416,7 +453,14 @@ fn validate_id(id: &str) -> bool {
     true
 }
 
-#[cfg(test)]
+#[cfg(not(feature = "osc-7501"))]
+#[inline]
+#[must_use]
+pub const fn parse_osc_7501(_: &[u8]) -> Option<Osc7501Command> {
+    None
+}
+
+#[cfg(all(test, feature = "osc-7501"))]
 mod tests {
     use super::*;
 

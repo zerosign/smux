@@ -1,6 +1,12 @@
-use crate::layout::bsp::{GridSize, Rect};
+use crate::layout::bsp::Rect;
+#[cfg(feature = "choose-tree")]
+use crate::layout::bsp::GridSize;
+#[cfg(feature = "choose-tree")]
 use crate::term::cell::TerminalCell;
-use crate::ui::compositor::{Compositor, RowCursor, Widget};
+use crate::ui::compositor::{Compositor, Widget};
+#[cfg(feature = "choose-tree")]
+use crate::ui::compositor::RowCursor;
+#[cfg(feature = "choose-tree")]
 use crate::layout::geom::{CellSize, ColSpan, Insets, cells};
 use crate::ui::theme::Theme;
 
@@ -98,6 +104,7 @@ impl PaneSwitcherEntry {
 /// The ONE display form of an entry row (docs/65 Rule 6: State/Layout/View).
 /// LAYOUT measures it, VIEW paints it — they can no longer disagree, which
 /// is exactly what the old magic-numbered `display_len` allowed.
+#[cfg(feature = "choose-tree")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EntryLine<'a> {
     pub prefix: &'static str,
@@ -107,12 +114,18 @@ pub struct EntryLine<'a> {
     pub badge: &'static str,
 }
 
+#[cfg(feature = "choose-tree")]
 pub const PREFIX_SELECTED: &str = "▶ ";
+#[cfg(feature = "choose-tree")]
 pub const PREFIX_PLAIN: &str = "  ";
+#[cfg(feature = "choose-tree")]
 pub const SEP: &str = " ";
+#[cfg(feature = "choose-tree")]
 pub const BADGE_ACTIVE: &str = " ● active";
+#[cfg(feature = "choose-tree")]
 pub const BADGE_STASHED: &str = " ⚑ stashed";
 
+#[cfg(feature = "choose-tree")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EntryBadge {
     Active,
@@ -120,6 +133,7 @@ enum EntryBadge {
     None,
 }
 
+#[cfg(feature = "choose-tree")]
 impl EntryBadge {
     const fn text(self) -> &'static str {
         match self {
@@ -138,6 +152,7 @@ impl EntryBadge {
     }
 }
 
+#[cfg(feature = "choose-tree")]
 #[derive(Debug, Clone, Copy)]
 struct StyledSpan<'a> {
     text: &'a str,
@@ -145,6 +160,7 @@ struct StyledSpan<'a> {
     bold: bool,
 }
 
+#[cfg(feature = "choose-tree")]
 impl StyledSpan<'_> {
     #[inline]
     fn paint(self, cursor: &mut RowCursor<'_>, bg: u32) {
@@ -152,11 +168,13 @@ impl StyledSpan<'_> {
     }
 }
 
+#[cfg(feature = "choose-tree")]
 struct EntryRowView<'a> {
     bg: u32,
     spans: [StyledSpan<'a>; 5],
 }
 
+#[cfg(feature = "choose-tree")]
 impl<'a> EntryRowView<'a> {
     fn from_entry(entry: &'a PaneSwitcherEntry, is_selected: bool, theme: &Theme) -> Self {
         let white = crate::term::pen::color::rgb(255, 255, 255);
@@ -204,6 +222,7 @@ impl<'a> EntryRowView<'a> {
     }
 }
 
+#[cfg(feature = "choose-tree")]
 impl EntryLine<'_> {
     /// Width in cells of the painted row (chars == cells under the
     /// narrow-presentation rule `RowCursor` itself assumes).
@@ -218,6 +237,7 @@ impl EntryLine<'_> {
     }
 }
 
+#[cfg(feature = "choose-tree")]
 impl PaneSwitcherEntry {
     const fn badge(&self) -> EntryBadge {
         if self.is_active {
@@ -252,6 +272,7 @@ impl PaneSwitcherEntry {
     }
 }
 
+#[cfg(feature = "choose-tree")]
 #[derive(Debug, Clone)]
 pub struct PaneSwitcher {
     selected_idx: usize,
@@ -275,7 +296,14 @@ pub enum SwitcherInput {
     Swallow,
 }
 
+#[cfg(feature = "choose-tree")]
 impl PaneSwitcher {
+    #[inline]
+    #[must_use]
+    pub const fn is_enabled() -> bool {
+        true
+    }
+
     /// Complete input routing for the choose-tree modal.
     pub fn handle_input(&mut self, bytes: &[u8]) -> SwitcherInput {
         match bytes {
@@ -316,6 +344,7 @@ impl PaneSwitcher {
     }
 }
 
+#[cfg(feature = "choose-tree")]
 impl PaneSwitcher {
     #[must_use]
     pub fn new(entries: Vec<PaneSwitcherEntry>, initial_selected: usize) -> Self {
@@ -412,6 +441,7 @@ impl PaneSwitcher {
     }
 }
 
+#[cfg(feature = "choose-tree")]
 impl PaneSwitcher {
     fn layout_box(&mut self, screen: GridSize, header_len: usize) -> usize {
         // LAYOUT (docs/65): measure via the VIEW's content format, size via
@@ -461,6 +491,7 @@ impl PaneSwitcher {
     }
 }
 
+#[cfg(feature = "choose-tree")]
 impl Widget for PaneSwitcher {
     #[inline]
     fn bound(&self) -> Rect {
@@ -549,7 +580,70 @@ impl Widget for PaneSwitcher {
     }
 }
 
-#[cfg(test)]
+#[cfg(not(feature = "choose-tree"))]
+#[derive(Debug, Clone, Default)]
+pub struct PaneSwitcher;
+
+#[cfg(not(feature = "choose-tree"))]
+impl PaneSwitcher {
+    #[inline]
+    #[must_use]
+    pub const fn is_enabled() -> bool {
+        false
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn new(_entries: Vec<PaneSwitcherEntry>, _initial_selected: usize) -> Self {
+        Self
+    }
+
+    #[inline]
+    pub fn handle_input(&mut self, _: &[u8]) -> SwitcherInput {
+        SwitcherInput::Close
+    }
+
+    #[inline]
+    pub fn handle_mouse_click(&mut self, _: u16, _: u16) -> Option<PaneSwitcherTarget> {
+        None
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_inside_box(&self, _: u16, _: u16) -> bool {
+        false
+    }
+
+    #[inline]
+    pub fn move_up(&mut self) {}
+
+    #[inline]
+    pub fn move_down(&mut self) {}
+
+    #[inline]
+    #[must_use]
+    pub const fn is_dirty(&self) -> bool {
+        false
+    }
+}
+
+#[cfg(not(feature = "choose-tree"))]
+impl Widget for PaneSwitcher {
+    #[inline]
+    fn bound(&self) -> Rect {
+        Rect::new(0, 0, 0, 0)
+    }
+
+    #[inline]
+    fn layout(&mut self, _: crate::layout::bsp::GridSize) -> crate::layout::geom::Insets {
+        crate::layout::geom::Insets::ZERO
+    }
+
+    #[inline]
+    fn draw(&mut self, _: &mut Compositor, _: &Theme) {}
+}
+
+#[cfg(all(test, feature = "choose-tree"))]
 mod tests {
     use super::*;
 

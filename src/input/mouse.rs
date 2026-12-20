@@ -43,6 +43,7 @@ pub struct MouseEvent {
     pub shift: bool,
 }
 
+#[cfg(feature = "mouse")]
 #[must_use]
 pub fn parse_sgr_mouse(buf: &[u8]) -> Option<(MouseEvent, usize)> {
     if buf.len() < 6 || !buf.starts_with(b"\x1b[<") {
@@ -109,6 +110,7 @@ pub fn parse_sgr_mouse(buf: &[u8]) -> Option<(MouseEvent, usize)> {
     ))
 }
 
+#[cfg(feature = "mouse")]
 fn parse_next_u16(buf: &[u8], cursor: &mut usize) -> Option<u16> {
     let mut val: u16 = 0;
     let start = *cursor;
@@ -139,7 +141,14 @@ pub fn virtualize_mouse_for_pane(event: &MouseEvent, pane_rect: Rect) -> Option<
     ))
 }
 
-#[cfg(test)]
+#[cfg(not(feature = "mouse"))]
+#[inline]
+#[must_use]
+pub const fn parse_sgr_mouse(_: &[u8]) -> Option<(MouseEvent, usize)> {
+    None
+}
+
+#[cfg(all(test, feature = "mouse"))]
 mod tests {
     use super::*;
 

@@ -51,6 +51,7 @@ pub(super) struct DcsApcHandler<'a, R: ReplySink> {
     pub(super) host: &'a mut HostBridge,
     pub(super) reply: R,
     pub(super) cursor_pos: GridPos,
+    #[cfg_attr(not(feature = "kitty-graphics"), allow(dead_code))]
     pub(super) kitty_graphics: bool,
     pub(super) cell_px: CellPx,
     pub(super) screen: GridSize,
@@ -58,6 +59,7 @@ pub(super) struct DcsApcHandler<'a, R: ReplySink> {
 
 impl<R: ReplySink> DcsApcHandler<'_, R> {
     pub(super) fn dispatch_apc(&mut self, payload: &[u8]) {
+        #[cfg(feature = "kitty-graphics")]
         if payload.first() == Some(&b'G') {
             if !self.kitty_graphics {
                 return;
@@ -98,6 +100,8 @@ impl<R: ReplySink> DcsApcHandler<'_, R> {
                 payload.len()
             );
         }
+        #[cfg(not(feature = "kitty-graphics"))]
+        let _ = payload;
     }
 
     pub(super) fn dispatch_dcs(
@@ -108,7 +112,7 @@ impl<R: ReplySink> DcsApcHandler<'_, R> {
         payload: &[u8],
     ) {
         // Sixel Graphics: DCS P1 ; P2 ; P3 q <sixel_data> ST
-        if intermediates.is_empty() && action == b'q' {
+        if cfg!(feature = "sixel") && intermediates.is_empty() && action == b'q' {
             let mut seq = Vec::with_capacity(payload.len() + 24);
             seq.extend_from_slice(b"\x1bP");
             for (idx, &value) in params.used().iter().enumerate() {

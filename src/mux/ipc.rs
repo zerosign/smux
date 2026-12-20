@@ -1,3 +1,5 @@
+#[cfg(feature = "ipc")]
+mod imp {
 use crate::layout::bsp::SplitAxis;
 use crate::mux::session::Session;
 use crate::mux::tab::TabPanes;
@@ -39,7 +41,7 @@ pub fn get_socket_path() -> PathBuf {
 ///
 /// # Errors
 /// Returns an `io::Error` if binding the socket path or setting `O_NONBLOCK` fails.
-pub fn create_ipc_listener() -> std::io::Result<(UnixListener, PathBuf)> {
+pub fn create_ipc_listener() -> std::io::Result<(Option<UnixListener>, PathBuf)> {
     let sock_path = if let Ok(sock) = std::env::var("SMUX_SOCK") {
         PathBuf::from(sock)
     } else {
@@ -51,7 +53,7 @@ pub fn create_ipc_listener() -> std::io::Result<(UnixListener, PathBuf)> {
     let _ = std::fs::remove_file(&sock_path);
     let listener = UnixListener::bind(&sock_path)?;
     listener.set_nonblocking(true)?;
-    Ok((listener, sock_path))
+    Ok((Some(listener), sock_path))
 }
 
 /// Parse failure at the socket boundary. The messages are the wire contract
@@ -468,7 +470,7 @@ impl Session {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "ipc"))]
 mod tests {
     use super::*;
     use crate::layout::bsp::SplitAxis;
@@ -515,3 +517,32 @@ mod tests {
         );
     }
 }
+}
+
+#[cfg(feature = "ipc")]
+pub use imp::{create_ipc_listener, run_client_command};
+
+#[cfg(not(feature = "ipc"))]
+mod noop {
+    use crate::mux::session::Session;
+    use std::os::unix::net::UnixListener;
+    use std::path::PathBuf;
+
+    pub fn create_ipc_listener() -> std::io::Result<(Option<UnixListener>, PathBuf)> {
+        Ok((None, PathBuf::new()))
+    }
+
+    pub fn run_client_command(_: &[String]) -> std::io::Result<()> {
+        Err(std::io::Error::other("ipc feature disabled at compile time"))
+    }
+
+    impl Session {
+        #[inline]
+        pub fn dispatch_command(&mut self, _: &str) -> String {
+            r#"{"status":"error","message":"ipc disabled"}"#.to_string()
+        }
+    }
+}
+
+#[cfg(not(feature = "ipc"))]
+pub use noop::{create_ipc_listener, run_client_command};

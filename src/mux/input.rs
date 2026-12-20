@@ -44,6 +44,9 @@ pub fn rewrite_decckm_keys(bytes: &[u8], cursor_key_mode: bool) -> std::borrow::
 
 impl Session {
     pub fn open_switcher(&mut self) {
+        if !PaneSwitcher::is_enabled() {
+            return;
+        }
         let mut entries = Vec::new();
         let mut selected_idx = 0;
 

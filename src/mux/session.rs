@@ -133,6 +133,7 @@ pub struct Session {
     pub theme: Theme,
     pub(crate) attention: crate::mux::attention::Attention,
     pub(crate) features: crate::config::FeaturePolicy,
+    spawn_shells: bool,
     /// Timestamp of the last stdin input, used for hybrid idle `epoll_wait` timeout.
     pub last_input_at: Option<std::time::Instant>,
     pub cell_px: CellPx,
@@ -177,6 +178,7 @@ impl Session {
         sock_path: String,
     ) -> Self {
         let compositor = Compositor::new(cols as usize, rows as usize);
+        let spawn_shells = !sock_path.is_empty();
         Self {
             workspace: Workspace::new(),
             screen_cols: cols,
@@ -199,10 +201,15 @@ impl Session {
             theme: Theme::default(),
             attention: crate::mux::attention::Attention::new(),
             features: crate::config::FeaturePolicy::default(),
+            spawn_shells,
             last_input_at: None,
             cell_px: CellPx::DEFAULT,
             keys: KeyEngine::default(),
         }
+    }
+
+    pub fn enable_shell_spawn(&mut self) {
+        self.spawn_shells = true;
     }
 
     pub fn set_cell_px(&mut self, cell_px: CellPx) {
@@ -307,7 +314,7 @@ impl Session {
 
         let workspace = self.workspace_rect();
 
-        if !self.host.sock_path.is_empty() {
+        if self.spawn_shells {
             let pane_id = self.workspace.alloc_pane_id();
             let (child_pid, master) =
                 self.spawn_shell(pane_id, new_tab_id, workspace.grid_size())?;

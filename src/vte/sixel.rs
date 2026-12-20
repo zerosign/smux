@@ -19,6 +19,8 @@
 //! machinery) stays in the compositor: it models "what the outer screen may
 //! still hold", this struct models "what this pane caused and covers".
 
+#[cfg(feature = "sixel")]
+mod imp {
 use crate::layout::bsp::{CellPx, GridPos, GridSize, Rect};
 use crate::term::damage::DamageTracker;
 use crate::layout::geom::{PxExtent, count};
@@ -430,3 +432,50 @@ mod tests {
         assert_eq!(s.overlay(), None);
     }
 }
+}
+
+#[cfg(feature = "sixel")]
+pub use imp::SixelState;
+
+#[cfg(not(feature = "sixel"))]
+mod noop {
+    use crate::layout::bsp::{CellPx, GridPos, GridSize, Rect};
+    use crate::vte::host::{OverlayLayer, PixelSource};
+
+    /// Zero-sized no-op Sixel owner when compiled without `sixel`.
+    #[derive(Default)]
+    pub struct SixelState;
+
+    impl SixelState {
+        #[inline]
+        pub fn clear(&mut self) {}
+
+        #[inline]
+        #[must_use]
+        pub const fn overlay(&self) -> Option<Rect> {
+            None
+        }
+
+        #[inline]
+        pub(crate) fn arm_from_payload(&mut self, _: &[u8], _: GridPos, _: GridSize, _: CellPx) {}
+    }
+
+    impl PixelSource for SixelState {
+        #[inline]
+        fn clear(&mut self) {}
+
+        #[inline]
+        fn disarm(&mut self) {}
+
+        #[inline]
+        fn note_span_write(&mut self, _: usize, _: usize, _: usize) {}
+
+        #[inline]
+        fn take_layer(&mut self) -> (OverlayLayer, bool) {
+            (OverlayLayer::default(), false)
+        }
+    }
+}
+
+#[cfg(not(feature = "sixel"))]
+pub use noop::SixelState;

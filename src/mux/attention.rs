@@ -9,6 +9,8 @@
 //!   plus attributed `OSC 777` notifications across active, hidden, and stashed
 //!   panes.
 
+#[cfg(feature = "attention")]
+mod imp {
 use crate::config::BellMode;
 use crate::mux::osc_7501::Urgency;
 use crate::mux::pane::Pane;
@@ -162,7 +164,7 @@ pub fn seq(label: &str, title: &str, msg: &str) -> String {
     format!("\x1b]777;notify;{safe_title};{safe_msg}\x07")
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "attention"))]
 mod tests {
     use super::*;
 
@@ -201,3 +203,60 @@ mod tests {
         assert_eq!(msg, "hi");
     }
 }
+}
+
+#[cfg(feature = "attention")]
+pub use imp::{Attention, seq};
+
+#[cfg(not(feature = "attention"))]
+mod noop {
+    use crate::config::BellMode;
+    use crate::mux::osc_7501::Urgency;
+    use crate::mux::pane::Pane;
+    use crate::mux::workspace::{PaneVisit, Workspace};
+    use crate::ui::sink::FrameBuffer;
+
+    /// Zero-sized no-op `Attention` owner when compiled without `attention`.
+    #[derive(Debug, Default)]
+    pub struct Attention;
+
+    impl Attention {
+        #[inline]
+        #[must_use]
+        pub const fn new() -> Self {
+            Self
+        }
+
+        #[inline]
+        pub fn set_policy(&mut self, _: BellMode, _: bool, _: bool) {}
+
+        #[inline]
+        #[must_use]
+        pub fn pane(&self, _: &Pane) -> Option<Urgency> {
+            None
+        }
+
+        #[inline]
+        #[must_use]
+        pub fn tabs(&self, _: &Workspace) -> Vec<Option<Urgency>> {
+            Vec::new()
+        }
+
+        #[inline]
+        #[must_use]
+        pub fn tab_badges(&self, _: &Workspace) -> Vec<Option<char>> {
+            Vec::new()
+        }
+
+        #[inline]
+        pub fn flush(&mut self, workspace: &mut Workspace, _: &mut FrameBuffer) {
+            workspace.for_each_pane_mut(|_, pane| {
+                pane.grid.host_mut().take_bell_latch();
+                let _ = pane.grid.host_mut().drain_events();
+            });
+        }
+    }
+}
+
+#[cfg(not(feature = "attention"))]
+pub use noop::Attention;

@@ -15,6 +15,7 @@ pub enum PaneSlot {
 }
 
 pub(crate) trait PaneVisit {
+    #[cfg_attr(not(feature = "attention"), allow(dead_code))]
     fn active_key(&self) -> (usize, u32);
     fn is_active_tab(&self, tab_id: u32) -> bool;
     /// Stashed background panes in deterministic ascending ID order.

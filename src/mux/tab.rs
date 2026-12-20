@@ -429,6 +429,7 @@ impl Tab {
 /// Non-empty ordered list of tabs with active-tab selection and monotonic ID allocation.
 pub(crate) trait TabPanes {
     /// Iterates panes in this tab, skipping the active watched pane when `active_tab` is true.
+    #[cfg_attr(not(feature = "attention"), allow(dead_code))]
     fn inactive_panes(&self, active_tab: bool) -> impl Iterator<Item = &Pane>;
     /// Panes in deterministic ascending ID order.
     fn ordered_panes(&self) -> Vec<&Pane>;

@@ -23,8 +23,12 @@
 //! stale-artifact bug). `z` is recorded for future overlay-aware erasure;
 //! today the union semantics make exact z unnecessary for forcing safety.
 
-use crate::layout::bsp::{CellPx, GridPos, GridSize, Rect};
+use crate::layout::bsp::Rect;
+#[cfg(feature = "kitty-graphics")]
+use crate::layout::bsp::{CellPx, GridPos, GridSize};
+#[cfg(feature = "kitty-graphics")]
 use crate::term::damage::DamageTracker;
+#[cfg(feature = "kitty-graphics")]
 use crate::layout::geom::{PxExtent, nonneg_u8, nonneg_u32, param_count};
 
 /// Max simultaneously-tracked image placements per pane. Kitty clients
@@ -32,6 +36,10 @@ use crate::layout::geom::{PxExtent, nonneg_u8, nonneg_u32, param_count};
 /// overflow evicts the least-recently-updated slot (its pixels then behave
 /// like pre-fix: stale until the next full invalidation).
 pub const MAX_IMAGES: usize = 16;
+
+#[cfg(feature = "kitty-graphics")]
+mod imp {
+    use super::*;
 
 #[derive(Clone, Copy, Default)]
 struct Slot {
@@ -176,6 +184,16 @@ impl GraphicsState {
         self.remove_all();
     }
 
+    #[cfg(test)]
+    pub(super) fn has_slots(&self) -> usize {
+        self.count as usize
+    }
+
+    #[cfg(test)]
+    pub(super) fn contains_id(&self, id: u32) -> bool {
+        self.slots.iter().any(|s| s.id == id)
+    }
+
     #[inline]
     pub fn take_touched_rows(&mut self) -> DamageTracker {
         std::mem::take(&mut self.touched_rows)
@@ -220,6 +238,56 @@ impl crate::vte::host::PixelSource for GraphicsState {
         )
     }
 }
+}
+
+#[cfg(feature = "kitty-graphics")]
+pub use imp::GraphicsState;
+
+#[cfg(not(feature = "kitty-graphics"))]
+mod noop {
+    use crate::layout::bsp::{CellPx, GridPos, GridSize};
+    use crate::vte::host::{OverlayLayer, PixelSource};
+
+    /// Zero-sized no-op Kitty graphics ledger when compiled without `kitty-graphics`.
+    #[derive(Default)]
+    pub struct GraphicsState;
+
+    impl GraphicsState {
+        #[inline]
+        #[must_use]
+        pub const fn is_empty(&self) -> bool {
+            true
+        }
+
+        #[inline]
+        pub fn note_place(&mut self, _: &[u8], _: GridPos, _: GridSize, _: CellPx) {}
+
+        #[inline]
+        pub fn note_delete(&mut self, _: Option<u32>) {}
+
+        #[inline]
+        pub fn note_delete_all(&mut self) {}
+    }
+
+    impl PixelSource for GraphicsState {
+        #[inline]
+        fn clear(&mut self) {}
+
+        #[inline]
+        fn disarm(&mut self) {}
+
+        #[inline]
+        fn note_span_write(&mut self, _: usize, _: usize, _: usize) {}
+
+        #[inline]
+        fn take_layer(&mut self) -> (OverlayLayer, bool) {
+            (OverlayLayer::default(), false)
+        }
+    }
+}
+
+#[cfg(not(feature = "kitty-graphics"))]
+pub use noop::GraphicsState;
 
 /// Inline copy buffer for the render pass (avoids borrowing the ledger while
 /// the compositor mutates).
@@ -230,6 +298,7 @@ pub struct RectList {
 }
 
 impl RectList {
+    #[cfg_attr(not(any(feature = "sixel", feature = "kitty-graphics")), allow(dead_code))]
     pub(crate) fn push(&mut self, r: Rect) {
         if (self.len as usize) < self.items.len() {
             self.items[self.len as usize] = r;
@@ -265,6 +334,7 @@ impl<'a> IntoIterator for &'a RectList {
 }
 
 /// Parsed subset of a Kitty Graphics KV header (`a=p,i=3,x=0,y=12,w=80,h=48,z=1,q=2`).
+#[cfg(feature = "kitty-graphics")]
 pub struct KvHeader {
     pub action: Option<u8>,
     pub id: Option<u32>,
@@ -279,6 +349,7 @@ pub struct KvHeader {
     pub z: i16,
 }
 
+#[cfg(feature = "kitty-graphics")]
 impl KvHeader {
     /// O(header) scan — stops at the `;` that begins payload data.
     #[must_use]
@@ -342,7 +413,7 @@ impl KvHeader {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "kitty-graphics"))]
 mod tests {
     use super::*;
     use crate::layout::bsp::{CellPx, GridSize};
@@ -399,11 +470,11 @@ mod tests {
 
         g.note_place(b"a=p,i=1,c=4,r=1", GridPos::new(0, 2), screen(), cell());
         g.note_place(b"a=p,i=2,c=4,r=1", GridPos::new(10, 2), screen(), cell());
-        assert_eq!(g.count, 2);
+        assert_eq!(g.has_slots(), 2);
 
         // Frame update (a=f) replaces the same id, not a new slot.
         g.note_place(b"a=f,i=1,w=80,h=16", GridPos::new(0, 2), screen(), cell());
-        assert_eq!(g.count, 2);
+        assert_eq!(g.has_slots(), 2);
 
         // Span writes gate by overlap with any live rect.
         g.note_span_write(2, 0, 3); // inside i=1
@@ -415,7 +486,7 @@ mod tests {
 
         // Targeted delete.
         g.note_delete(Some(2));
-        assert_eq!(g.count, 1);
+        assert_eq!(g.has_slots(), 1);
         // Ambiguous delete (no id) clears the ledger.
         g.note_delete(None);
         assert!(g.is_empty());
@@ -433,11 +504,11 @@ mod tests {
                 cell(),
             );
         }
-        assert_eq!(g.count as usize, MAX_IMAGES);
+        assert_eq!(g.has_slots(), MAX_IMAGES);
         // Oldest evicted: id 1 gone, newest present.
         let rects = g.snapshot_rects();
-        assert!(g.slots.iter().any(|s| s.id == (max_images + 4)));
-        assert!(!g.slots.iter().any(|s| s.id == 1));
+        assert!(g.contains_id(max_images + 4));
+        assert!(!g.contains_id(1));
         assert_eq!(rects.iter().count(), MAX_IMAGES);
 
         g.clear();
@@ -449,6 +520,6 @@ mod tests {
         let mut g = GraphicsState::default();
         g.note_place(b"a=p,c=1,r=1", GridPos::new(0, 0), screen(), cell());
         g.note_place(b"a=p,c=1,r=1", GridPos::new(1, 0), screen(), cell());
-        assert_eq!(g.count, 2);
+        assert_eq!(g.has_slots(), 2);
     }
 }

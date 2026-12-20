@@ -77,6 +77,7 @@ pub(crate) trait PixelSource {
     fn take_layer(&mut self) -> (OverlayLayer, bool);
 }
 
+#[cfg_attr(not(any(feature = "sixel", feature = "kitty-graphics")), allow(dead_code))]
 #[inline]
 #[must_use]
 pub(crate) fn rect_overlaps_span(
@@ -99,6 +100,7 @@ pub struct OverlayLayer {
 }
 
 impl OverlayLayer {
+    #[cfg_attr(not(any(feature = "sixel", feature = "kitty-graphics")), allow(dead_code))]
     #[inline]
     #[must_use]
     pub(crate) const fn new(
@@ -177,6 +179,7 @@ impl HostBridge {
 
     /// APC capture arm: parses the KV header (never the payload) and
     /// upserts the placement envelope (see `vte::graphics`).
+    #[cfg_attr(not(feature = "kitty-graphics"), allow(dead_code))]
     #[inline]
     pub(super) fn arm_graphics(
         &mut self,
@@ -188,11 +191,13 @@ impl HostBridge {
         self.graphics.note_place(header, pos, screen, cell_px);
     }
 
+    #[cfg_attr(not(feature = "kitty-graphics"), allow(dead_code))]
     #[inline]
     pub(super) fn graphics_delete(&mut self, id: Option<u32>) {
         self.graphics.note_delete(id);
     }
 
+    #[cfg_attr(not(feature = "kitty-graphics"), allow(dead_code))]
     #[inline]
     pub(super) fn graphics_delete_all(&mut self) {
         self.graphics.note_delete_all();

@@ -3,6 +3,25 @@ name = "smux"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+default = [
+    "attention",
+    "osc-7501",
+    "sixel",
+    "kitty-graphics",
+    "ipc",
+    "choose-tree",
+    "mouse",
+]
+attention = []
+osc-7501 = []
+sixel = []
+kitty-graphics = []
+pixels = ["sixel", "kitty-graphics"]
+ipc = []
+choose-tree = []
+mouse = []
+
 [dependencies]
 bytemuck = { version = "1.25.2", features = ["derive"] }
 calloop = { version = "0.14.5", features = ["signals"] }

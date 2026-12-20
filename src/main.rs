@@ -168,7 +168,7 @@ fn run_event_loop(event_loop: &mut EventLoop<Session>, session: &mut Session) ->
 fn register_aux_sources(
     loop_handle: &calloop::LoopHandle<'static, Session>,
     session: &Session,
-    ipc_listener: std::os::unix::net::UnixListener,
+    ipc_listener: Option<std::os::unix::net::UnixListener>,
 ) -> io::Result<()> {
     // Paste-output flusher: a timerfd ticked at 25 ms, armed only while a pane
     // has pending paste output (non-blocking PTY writes that hit EAGAIN).
@@ -186,28 +186,30 @@ fn register_aux_sources(
         })
         .map_err(|e| io::Error::other(e.to_string()))?;
 
-    // Register Unix Domain Socket Listener with calloop
-    let ipc_raw_fd = ipc_listener.as_raw_fd();
-    let ipc_source = Generic::new(
-        unsafe { BorrowedFd::borrow_raw(ipc_raw_fd) },
-        Interest::READ,
-        Mode::Level,
-    );
+    // Register Unix Domain Socket Listener with calloop when IPC is enabled.
+    if let Some(ipc_listener) = ipc_listener {
+        let ipc_raw_fd = ipc_listener.as_raw_fd();
+        let ipc_source = Generic::new(
+            unsafe { BorrowedFd::borrow_raw(ipc_raw_fd) },
+            Interest::READ,
+            Mode::Level,
+        );
 
-    loop_handle
-        .insert_source(ipc_source, move |_readiness, _fd, session| {
-            while let Ok((mut stream, _)) = ipc_listener.accept() {
-                let mut reader = BufReader::new(&stream);
-                let mut line = String::new();
-                if reader.read_line(&mut line).is_ok() {
-                    let response = session.dispatch_command(line.trim());
-                    let _ = stream.write_all(response.as_bytes());
-                    let _ = stream.write_all(b"\n");
+        loop_handle
+            .insert_source(ipc_source, move |_readiness, _fd, session| {
+                while let Ok((mut stream, _)) = ipc_listener.accept() {
+                    let mut reader = BufReader::new(&stream);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).is_ok() {
+                        let response = session.dispatch_command(line.trim());
+                        let _ = stream.write_all(response.as_bytes());
+                        let _ = stream.write_all(b"\n");
+                    }
                 }
-            }
-            Ok(PostAction::Continue)
-        })
-        .map_err(|e| io::Error::other(e.to_string()))?;
+                Ok(PostAction::Continue)
+            })
+            .map_err(|e| io::Error::other(e.to_string()))?;
+    }
 
     // Register SignalFd for SIGWINCH (window resize), SIGCHLD (child exit), SIGINT, SIGTERM
     let signals = Signals::new(&[
@@ -308,6 +310,7 @@ fn main() -> io::Result<()> {
         sock_path.to_string_lossy().to_string(),
     );
     session.set_cell_px(cell_px);
+    session.enable_shell_spawn();
 
     log::info!(
         "smux launched: size={}x{}, sock={}",
