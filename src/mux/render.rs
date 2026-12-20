@@ -23,9 +23,11 @@ fn highlight_pane_selection(
     let Some(sel) = pane.selection() else {
         return;
     };
+
     let x0 = clipped.x as usize;
     let w = clipped.width as usize;
     let inner_h = clipped.height as usize;
+
     for r in 0..inner_h {
         let line = pane.abs_line(r);
         let Some((c_start, c_end)) = sel.col_range(line, w) else {
