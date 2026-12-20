@@ -38,12 +38,34 @@ impl GridSize {
 
     #[inline]
     #[must_use]
+    pub const fn max_col(self) -> usize {
+        self.width.saturating_sub(1)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn max_row(self) -> usize {
+        self.height.saturating_sub(1)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn clamp_col(self, col: usize) -> usize {
+        let max_col = self.max_col();
+        if col < max_col { col } else { max_col }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn clamp_row(self, row: usize) -> usize {
+        let max_row = self.max_row();
+        if row < max_row { row } else { max_row }
+    }
+
+    #[inline]
+    #[must_use]
     pub const fn clamp_pos(self, pos: GridPos) -> GridPos {
-        let max_col = self.width.saturating_sub(1);
-        let max_row = self.height.saturating_sub(1);
-        let col = if pos.col < max_col { pos.col } else { max_col };
-        let row = if pos.row < max_row { pos.row } else { max_row };
-        GridPos::new(col, row)
+        GridPos::new(self.clamp_col(pos.col), self.clamp_row(pos.row))
     }
 }
 

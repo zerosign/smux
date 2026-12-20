@@ -1,5 +1,5 @@
 use crate::layout::bsp::GridPos;
-use crate::layout::geom::param;
+use crate::layout::geom::{ColSpan, param};
 use crate::parser::{CsiParams, TerminalHandler};
 use crate::term::cursor::CursorShape;
 use crate::term::ring::Buffer;
@@ -149,16 +149,16 @@ impl PaneGrid {
         let cur_col = self.cursor.col();
         match mode {
             0 => {
-                self.erase_row_cols(cur_row, cur_col..w, viewport);
+                self.erase_row_span(cur_row, ColSpan::new(cur_col, w), viewport);
                 for r in (cur_row + 1)..h {
-                    self.erase_row_cols(r, 0..w, viewport);
+                    self.erase_row_span(r, ColSpan::across(w), viewport);
                 }
             }
             1 => {
                 for r in 0..cur_row {
-                    self.erase_row_cols(r, 0..w, viewport);
+                    self.erase_row_span(r, ColSpan::across(w), viewport);
                 }
-                self.erase_row_cols(cur_row, 0..(cur_col + 1), viewport);
+                self.erase_row_span(cur_row, ColSpan::new(0, cur_col + 1), viewport);
             }
             2 => {
                 let empty = self.erase_cell();
@@ -176,9 +176,9 @@ impl PaneGrid {
         let cur_row = self.cursor.row();
         let cur_col = self.screen.clamp_col(self.cursor.col());
         match mode {
-            0 => self.erase_row_cols(cur_row, cur_col..w, viewport),
-            1 => self.erase_row_cols(cur_row, 0..(cur_col + 1), viewport),
-            2 => self.erase_row_cols(cur_row, 0..w, viewport),
+            0 => self.erase_row_span(cur_row, ColSpan::new(cur_col, w), viewport),
+            1 => self.erase_row_span(cur_row, ColSpan::new(0, cur_col + 1), viewport),
+            2 => self.erase_row_span(cur_row, ColSpan::across(w), viewport),
             _ => {}
         }
     }
@@ -186,15 +186,16 @@ impl PaneGrid {
     #[inline]
     pub(super) fn erase_chars(&mut self, n: usize, viewport: &mut impl VteViewport) {
         let cur = self.cursor.col();
-        let end = (cur + n.max(1)).min(self.screen.width());
-        self.erase_row_cols(self.cursor.row(), cur..end, viewport);
+        let span = ColSpan::new(cur, cur + n.max(1)).clamp_to(self.screen.width());
+        self.erase_row_span(self.cursor.row(), span, viewport);
     }
 
     pub(super) fn delete_chars(&mut self, n: usize, viewport: &mut impl VteViewport) {
         let row = self.cursor.row();
         let empty = self.erase_cell();
         if let Some(cur) = self.screen.delete_chars(row, self.cursor.col(), n, empty) {
-            self.host.note_span_write(row, cur, self.screen.width());
+            self.host
+                .note_span(row, ColSpan::new(cur, self.screen.width()));
             viewport.mark_row(row);
         }
     }
@@ -203,7 +204,8 @@ impl PaneGrid {
         let row = self.cursor.row();
         let empty = self.erase_cell();
         if let Some(cur) = self.screen.insert_chars(row, self.cursor.col(), n, empty) {
-            self.host.note_span_write(row, cur, self.screen.width());
+            self.host
+                .note_span(row, ColSpan::new(cur, self.screen.width()));
             viewport.mark_row(row);
         }
     }

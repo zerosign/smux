@@ -168,6 +168,12 @@ impl ColSpan {
         self.end <= self.start
     }
 
+    #[inline]
+    #[must_use]
+    pub const fn range(self) -> std::ops::Range<usize> {
+        self.start..self.end
+    }
+
     /// Clamp into `[0, len)` with inversion repair (start <= end).
     /// Total and panic-free: every call site may pass computed bounds.
     #[inline]

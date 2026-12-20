@@ -1,5 +1,6 @@
 use crate::layout::bsp::{GridPos, GridSize};
-use crate::term::cell::{TerminalCell, pair_closed_cols};
+use crate::layout::geom::ColSpan;
+use crate::term::cell::{TerminalCell, pair_closed_cols, pair_start_at};
 use crate::term::ring::Buffer;
 
 use super::cursor::CursorState;
@@ -31,15 +32,159 @@ pub fn vs16_promotes(base: &TerminalCell) -> bool {
         && (base.codepoint > 32 || base.is_grapheme_cluster())
 }
 
-/// Builds the right-half continuation cell of a 2-column wide pair (see
-/// `TerminalCell::spacer_for` — the shared invariant lives in `cell.rs`).
-#[inline]
-pub(super) fn wide_spacer_for(primary: &TerminalCell) -> TerminalCell {
-    TerminalCell::spacer_for(primary)
-}
-
 /// VTE-facing name for the one width oracle in `cell.rs`.
 pub use crate::term::cell::char_cells as fast_char_width;
+
+/// Blanks a width-2 primary cell left without room for its continuation spacer
+/// at the trailing edge of a row (`ICH` or `resize` horizontal shrink).
+#[inline]
+fn clip_trailing_wide(row: &mut [TerminalCell]) {
+    if let Some(last) = row.last_mut()
+        && last.width == 2
+    {
+        *last = TerminalCell::default();
+    }
+}
+
+/// Row-scoped mutable view over a contiguous slice of `width` [`TerminalCell`]s.
+/// Owns all Wide-Pair Invariants on a row so flat 2D indexing cannot drift into
+/// neighboring rows or duplicate `(row, col)` vs flat-`idx` pair helpers.
+struct RowMut<'a> {
+    cells: &'a mut [TerminalCell],
+    wide: bool,
+}
+
+impl RowMut<'_> {
+    #[inline]
+    fn break_pair(&mut self, col: usize) -> bool {
+        let Some(&cell) = self.cells.get(col) else {
+            return false;
+        };
+        if cell.is_wide_spacer() {
+            self.cells[col] = TerminalCell::default();
+            if col > 0 {
+                self.cells[col - 1] = TerminalCell::default();
+                return true;
+            }
+            return false;
+        }
+        if cell.width == 2 && col + 1 < self.cells.len() {
+            self.cells[col + 1] = TerminalCell::default();
+            return true;
+        }
+        false
+    }
+
+    #[inline]
+    fn place_wide_pair(&mut self, col: usize, mut primary: TerminalCell) -> bool {
+        if col + 1 >= self.cells.len() {
+            return false;
+        }
+        if self.wide {
+            self.break_pair(col);
+            self.break_pair(col + 1);
+        }
+        primary.width = 2;
+        let spacer = TerminalCell::spacer_for(&primary);
+        self.cells[col] = primary;
+        self.cells[col + 1] = spacer;
+        self.wide = true;
+        true
+    }
+
+    #[inline]
+    fn write_cell(&mut self, col: usize, mut cell: TerminalCell, char_w: usize) -> bool {
+        if char_w == 2 {
+            if self.place_wide_pair(col, cell) {
+                return true;
+            }
+            // Degenerate 1-column row: plain overwrite fallback.
+            if self.wide {
+                self.break_pair(col);
+            }
+            cell.width = 1;
+            self.cells[col] = cell;
+            return false;
+        }
+        if self.wide {
+            self.break_pair(col);
+        }
+        cell.width = 1;
+        self.cells[col] = cell;
+        true
+    }
+
+    fn write_ascii(&mut self, col: usize, chunk: &[u8], template: TerminalCell) {
+        let end = col + chunk.len();
+        let has_wide = self.wide && {
+            (col > 0 && self.cells[col].is_wide_spacer())
+                || (end < self.cells.len() && self.cells[end - 1].width == 2)
+                || self.cells[col..end]
+                    .iter()
+                    .any(|c| c.flags != 0 || c.width > 1)
+        };
+
+        if has_wide {
+            for (offset, &b) in chunk.iter().enumerate() {
+                let c = col + offset;
+                self.break_pair(c);
+                let mut cell = template;
+                cell.codepoint = u32::from(b);
+                self.cells[c] = cell;
+            }
+        } else {
+            let mut cell = template;
+            for (dst_cell, &b) in self.cells[col..end].iter_mut().zip(chunk) {
+                cell.codepoint = u32::from(b);
+                *dst_cell = cell;
+            }
+        }
+    }
+
+    fn erase_span(&mut self, span: ColSpan, empty: TerminalCell) -> Option<ColSpan> {
+        let (start, end) = pair_closed_cols(self.cells, span.start, span.end);
+        let repaired = ColSpan::new(start, end).clamp_to(self.cells.len());
+        if repaired.is_empty() {
+            return None;
+        }
+        self.cells[repaired.range()].fill(empty);
+        Some(repaired)
+    }
+
+    fn delete_chars(&mut self, start_col: usize, n: usize, empty: TerminalCell) -> Option<usize> {
+        let w = self.cells.len();
+        let cur = pair_start_at(self.cells, start_col);
+        if cur >= w {
+            return None;
+        }
+        let mut shift = n.min(w - cur);
+        if cur + shift < w && self.cells[cur + shift].is_wide_spacer() {
+            shift += 1;
+        }
+        let count = w - cur - shift;
+        if count > 0 {
+            self.cells.copy_within(cur + shift..w, cur);
+        }
+        self.cells[cur + count..w].fill(empty);
+        Some(cur)
+    }
+
+    fn insert_chars(&mut self, start_col: usize, n: usize, empty: TerminalCell) -> Option<usize> {
+        let w = self.cells.len();
+        let cur = pair_start_at(self.cells, start_col);
+        if cur >= w {
+            return None;
+        }
+        let shift = n.min(w - cur);
+        let count = w - cur - shift;
+        if count > 0 {
+            self.cells.copy_within(cur..cur + count, cur + shift);
+            clip_trailing_wide(self.cells);
+        }
+        self.cells[cur..cur + shift].fill(empty);
+        Some(cur)
+    }
+}
 
 /// Non-empty row slice ready to accept printable cells at `(row, col)` with `avail > 0`.
 #[derive(Clone, Copy)]
@@ -60,8 +205,7 @@ impl ReadyLine {
 /// `viewport`) must be committed.
 pub(super) struct WrittenSpan {
     row: usize,
-    start_col: usize,
-    end_col: usize,
+    cols: ColSpan,
     anchor_col: usize,
     last_ch: Option<char>,
 }
@@ -73,18 +217,8 @@ impl WrittenSpan {
     }
 
     #[inline]
-    pub(super) const fn range(&self) -> std::ops::Range<usize> {
-        self.start_col..self.end_col
-    }
-
-    #[inline]
-    pub(super) const fn start_col(&self) -> usize {
-        self.start_col
-    }
-
-    #[inline]
-    pub(super) const fn end_col(&self) -> usize {
-        self.end_col
+    pub(super) const fn cols(&self) -> ColSpan {
+        self.cols
     }
 
     #[inline]
@@ -105,6 +239,21 @@ pub struct SavedPrimaryGrid {
     cursor: GridPos,
 }
 
+impl SavedPrimaryGrid {
+    fn resize(&mut self, new_size: GridSize, scrollback: &mut Buffer) -> usize {
+        let (cells, scroll_off) = ScreenBuffer::resize_cells(
+            &self.cells,
+            self.size,
+            &mut self.cursor,
+            new_size,
+            Some(scrollback),
+        );
+        self.cells = cells;
+        self.size = new_size;
+        scroll_off
+    }
+}
+
 /// Visible cell matrix, scroll region bounds, row indirection, and wide-char row tracking.
 pub struct ScreenBuffer {
     cells: Vec<TerminalCell>,
@@ -121,15 +270,21 @@ impl ScreenBuffer {
     #[must_use]
     pub fn new(size: GridSize) -> Self {
         Self {
-            cells: vec![TerminalCell::default(); size.width * size.height],
+            cells: vec![TerminalCell::default(); size.area()],
             width: size.width,
             height: size.height,
             row_map: (0..size.height).collect(),
             scroll_top: 0,
-            scroll_bottom: size.height.saturating_sub(1),
+            scroll_bottom: size.max_row(),
             has_wide_chars: false,
             wide_row_mask: [0; 4],
         }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn size(&self) -> GridSize {
+        GridSize::new(self.width, self.height)
     }
 
     #[inline]
@@ -147,13 +302,13 @@ impl ScreenBuffer {
     #[inline]
     #[must_use]
     pub const fn last_col(&self) -> usize {
-        self.width.saturating_sub(1)
+        self.size().max_col()
     }
 
     #[inline]
     #[must_use]
     pub const fn last_row(&self) -> usize {
-        self.height.saturating_sub(1)
+        self.size().max_row()
     }
 
     #[inline]
@@ -194,14 +349,14 @@ impl ScreenBuffer {
 
     #[inline]
     #[must_use]
-    pub fn clamp_col(&self, col: usize) -> usize {
-        col.min(self.last_col())
+    pub const fn clamp_col(&self, col: usize) -> usize {
+        self.size().clamp_col(col)
     }
 
     #[inline]
     #[must_use]
-    pub fn clamp_row(&self, row: usize) -> usize {
-        row.min(self.last_row())
+    pub const fn clamp_row(&self, row: usize) -> usize {
+        self.size().clamp_row(row)
     }
 
     /// Resolves a 1-based cursor row parameter against active DEC origin mode.
@@ -212,27 +367,25 @@ impl ScreenBuffer {
         if origin_mode {
             (self.scroll_top + zero_based).min(self.scroll_bottom)
         } else {
-            zero_based.min(self.last_row())
+            self.clamp_row(zero_based)
         }
     }
 
     /// Resolves a 1-based cursor column parameter within visible columns.
     #[inline]
     #[must_use]
-    pub fn resolve_col(&self, col_1based: usize) -> usize {
-        col_1based.saturating_sub(1).min(self.last_col())
+    pub const fn resolve_col(&self, col_1based: usize) -> usize {
+        self.clamp_col(col_1based.saturating_sub(1))
     }
 
     /// Updates DECSTBM scroll bounds from 1-based parameters (`0` bottom resets to last row).
     pub fn set_scroll_region(&mut self, top_1based: usize, bot_1based: usize) {
-        let last = self.last_row();
-        let top = top_1based.saturating_sub(1).min(last);
+        let top = self.clamp_row(top_1based.saturating_sub(1));
         let bot = if bot_1based == 0 {
-            last
+            self.last_row()
         } else {
-            bot_1based.saturating_sub(1)
-        }
-        .min(last);
+            self.clamp_row(bot_1based.saturating_sub(1))
+        };
         if top < bot {
             self.scroll_top = top;
             self.scroll_bottom = bot;
@@ -282,9 +435,10 @@ impl ScreenBuffer {
             let dst_start = r * self.width;
             self.cells[dst_start..dst_start + copy_w]
                 .copy_from_slice(&primary.cells[src_start..src_start + copy_w]);
+            clip_trailing_wide(&mut self.cells[dst_start..dst_start + copy_w]);
         }
         self.reset_row_map();
-        self.clear_all_wide();
+        self.rebuild_wide_mask();
         self.size().clamp_pos(primary.cursor)
     }
 
@@ -295,6 +449,25 @@ impl ScreenBuffer {
         c: char,
     ) -> bool {
         extras.try_append_grapheme(&mut self.cells, self.width, c)
+    }
+
+    #[inline]
+    fn with_row_mut<T>(&mut self, row: usize, f: impl FnOnce(&mut RowMut<'_>) -> T) -> Option<T> {
+        if row >= self.height {
+            return None;
+        }
+        let wide = self.is_row_wide(row);
+        let start = self.row_start(row);
+        let end = start + self.width;
+        let mut view = RowMut {
+            cells: &mut self.cells[start..end],
+            wide,
+        };
+        let out = f(&mut view);
+        if view.wide {
+            self.mark_row_wide(row);
+        }
+        Some(out)
     }
 
     /// Proves `(row, col)` is strictly inside visible bounds with `avail > 0` columns remaining.
@@ -322,38 +495,13 @@ impl ScreenBuffer {
         let to_write = text.len().min(line.avail);
         debug_assert!(to_write > 0);
         let chunk = &text[..to_write];
-        let start_idx = self.row_start(line.row) + line.col;
-        let end_idx = start_idx + to_write;
-        let has_wide = self.is_row_wide(line.row) && {
-            (start_idx > 0 && self.cells[start_idx].is_wide_spacer())
-                || (end_idx < self.cells.len() && self.cells[end_idx - 1].width == 2)
-                || self.cells[start_idx..end_idx]
-                    .iter()
-                    .any(|c| c.flags != 0 || c.width > 1)
-        };
-
-        if has_wide {
-            for (offset, &b) in chunk.iter().enumerate() {
-                let cell_idx = start_idx + offset;
-                self.break_pair_at(cell_idx);
-                let mut cell = template;
-                cell.codepoint = u32::from(b);
-                self.cells[cell_idx] = cell;
-            }
-        } else {
-            let mut cell = template;
-            for (dst_cell, &b) in self.cells[start_idx..end_idx].iter_mut().zip(chunk) {
-                cell.codepoint = u32::from(b);
-                *dst_cell = cell;
-            }
-        }
+        let _ = self.with_row_mut(line.row, |row| row.write_ascii(line.col, chunk, template));
 
         let end_col = line.col + to_write;
         (
             WrittenSpan {
                 row: line.row,
-                start_col: line.col,
-                end_col,
+                cols: ColSpan::new(line.col, end_col),
                 anchor_col: end_col - 1,
                 last_ch: Some(chunk[to_write - 1] as char),
             },
@@ -366,29 +514,14 @@ impl ScreenBuffer {
     pub(super) fn write_cell(
         &mut self,
         line: ReadyLine,
-        mut cell: TerminalCell,
+        cell: TerminalCell,
         char_w: usize,
     ) -> WrittenSpan {
-        let idx = self.row_start(line.row) + line.col;
         let last_ch = char::from_u32(cell.codepoint);
-        if char_w == 2 {
-            if self.place_wide_pair(idx, cell) {
-                self.mark_row_wide(line.row);
-            } else {
-                // Degenerate 1-column row: plain overwrite fallback.
-                self.break_pair_at(idx);
-                cell.width = 1;
-                self.cells[idx] = cell;
-            }
-        } else {
-            // Wipe the whole old pair when a wide primary or spacer sits here.
-            self.break_pair_at(idx);
-            self.cells[idx] = cell;
-        }
+        let _ = self.with_row_mut(line.row, |row| row.write_cell(line.col, cell, char_w));
         WrittenSpan {
             row: line.row,
-            start_col: line.col,
-            end_col: line.col + char_w,
+            cols: ColSpan::new(line.col, line.col + char_w),
             anchor_col: line.col,
             last_ch,
         }
@@ -401,60 +534,43 @@ impl ScreenBuffer {
         chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
         template: TerminalCell,
     ) -> (Option<WrittenSpan>, Option<char>) {
-        let mut row_wide = self.is_row_wide(line.row);
         let end_col = line.col + line.avail;
         let mut col = line.col;
         let mut last_ch = None;
         let mut anchor_col = line.col;
         let mut fallback = None;
 
-        while col < end_col {
-            let Some(&c) = chars.peek() else {
-                break;
-            };
-            if c == VS16 || is_grapheme_extender(c) {
-                fallback = chars.next();
-                break;
-            }
-            let w = fast_char_width(c);
-            if w == 0 {
-                fallback = chars.next();
-                break;
-            }
-            if w == 2 && col + 1 >= end_col {
-                break;
-            }
-            chars.next();
-            let mut cell = template;
-            cell.codepoint = c as u32;
-            let placed = if w == 2 {
-                cell.width = 2;
-                let ok = self.place_wide_pair_at(line.row, col, cell);
-                if ok {
-                    self.mark_row_wide(line.row);
-                    row_wide = true;
+        let _ = self.with_row_mut(line.row, |row| {
+            while col < end_col {
+                let Some(&c) = chars.peek() else {
+                    break;
+                };
+                if c == VS16 || is_grapheme_extender(c) {
+                    fallback = chars.next();
+                    break;
                 }
-                ok
-            } else {
-                cell.width = 1;
-                if row_wide {
-                    self.break_pair_at_col(line.row, col);
+                let w = fast_char_width(c);
+                if w == 0 {
+                    fallback = chars.next();
+                    break;
                 }
-                let idx = self.row_start(line.row) + col;
-                self.cells[idx] = cell;
-                true
-            };
-            if placed {
-                last_ch = Some(c);
-                anchor_col = col;
-                col += w;
+                if w == 2 && col + 1 >= end_col {
+                    break;
+                }
+                chars.next();
+                let mut cell = template;
+                cell.codepoint = c as u32;
+                if row.write_cell(col, cell, w) {
+                    last_ch = Some(c);
+                    anchor_col = col;
+                    col += w;
+                }
             }
-        }
+        });
 
         let span = (col > line.col).then_some(WrittenSpan {
             row: line.row,
-            start_col: line.col,
-            end_col: col,
+            cols: ColSpan::new(line.col, col),
             anchor_col,
             last_ch,
         });
@@ -464,34 +580,41 @@ impl ScreenBuffer {
     /// Clears a single trailing cell left behind when a wide character wraps past the right margin.
     #[inline]
     pub(super) fn clear_cell_if_in_bounds(&mut self, row: usize, col: usize) -> bool {
-        if row >= self.height || col >= self.width {
-            return false;
-        }
-        let idx = self.row_start(row) + col;
-        if let Some(cell) = self.cells.get_mut(idx) {
-            *cell = TerminalCell::default();
-            true
-        } else {
-            false
-        }
+        self.with_row_mut(row, |r| {
+            if let Some(cell) = r.cells.get_mut(col) {
+                *cell = TerminalCell::default();
+                true
+            } else {
+                false
+            }
+        })
+        .unwrap_or(false)
     }
 
     /// Widens the base cell at `(row, base_col)` into a 2-column VS16 pair if eligible.
     #[inline]
     pub(super) fn promote_vs16(&mut self, row: usize, base_col: usize) -> bool {
-        if row >= self.height {
-            return false;
-        }
-        let idx = self.row_start(row) + base_col;
-        if let Some(base) = self.cells.get(idx).copied()
-            && vs16_promotes(&base)
-            && self.place_wide_pair(idx, base)
-        {
-            self.mark_row_wide(row);
-            true
-        } else {
-            false
-        }
+        self.with_row_mut(row, |r| {
+            if let Some(base) = r.cells.get(base_col).copied()
+                && vs16_promotes(&base)
+            {
+                r.place_wide_pair(base_col, base)
+            } else {
+                false
+            }
+        })
+        .unwrap_or(false)
+    }
+
+    #[inline]
+    pub(super) fn erase_row_span(
+        &mut self,
+        row: usize,
+        span: ColSpan,
+        empty: TerminalCell,
+    ) -> Option<ColSpan> {
+        self.with_row_mut(row, |r| r.erase_span(span, empty))
+            .flatten()
     }
 
     /// Deletes `n` pair-aligned characters starting at `start_col` (`DCH`), returning
@@ -503,23 +626,8 @@ impl ScreenBuffer {
         n: usize,
         empty: TerminalCell,
     ) -> Option<usize> {
-        let cur = self.snap_col_to_pair_start(row, start_col);
-        if row >= self.height || cur >= self.width {
-            return None;
-        }
-        let row_start = self.row_start(row);
-        let mut shift = n.min(self.width - cur);
-        if cur + shift < self.width && self.is_spacer_at(row, cur + shift) {
-            shift += 1;
-        }
-        let src = row_start + cur + shift;
-        let dst = row_start + cur;
-        let count = self.width - cur - shift;
-        if count > 0 {
-            self.cells.copy_within(src..src + count, dst);
-        }
-        self.cells[dst + count..row_start + self.width].fill(empty);
-        Some(cur)
+        self.with_row_mut(row, |r| r.delete_chars(start_col, n, empty))
+            .flatten()
     }
 
     /// Inserts `n` pair-aligned blank characters starting at `start_col` (`ICH`),
@@ -531,21 +639,8 @@ impl ScreenBuffer {
         n: usize,
         empty: TerminalCell,
     ) -> Option<usize> {
-        let cur = self.snap_col_to_pair_start(row, start_col);
-        if row >= self.height || cur >= self.width {
-            return None;
-        }
-        let row_start = self.row_start(row);
-        let shift = n.min(self.width - cur);
-        let count = self.width - cur - shift;
-        let src = row_start + cur;
-        let dst = row_start + cur + shift;
-        if count > 0 {
-            self.cells.copy_within(src..src + count, dst);
-            self.truncate_row_edge(row);
-        }
-        self.cells[src..src + shift].fill(empty);
-        Some(cur)
+        self.with_row_mut(row, |r| r.insert_chars(start_col, n, empty))
+            .flatten()
     }
 
     #[inline]
@@ -614,107 +709,13 @@ impl ScreenBuffer {
         }
     }
 
-    /// Wide-Pair Invariant: clears the whole pair overlapping `(row, col)` without division.
-    #[inline]
-    pub(super) fn break_pair_at_col(&mut self, row: usize, col: usize) -> bool {
-        let idx = self.row_start(row) + col;
-        let Some(cell) = self.cells.get(idx) else {
-            return false;
-        };
-        if cell.is_wide_spacer() {
-            self.cells[idx] = TerminalCell::default();
-            if col > 0 {
-                self.cells[idx - 1] = TerminalCell::default();
-                return true;
+    fn rebuild_wide_mask(&mut self) {
+        self.clear_all_wide();
+        for r in 0..self.height {
+            if self.row_cells(r).iter().any(|c| c.width == 2) {
+                self.mark_row_wide(r);
             }
-            return false;
         }
-        if cell.width == 2 && col + 1 < self.width {
-            self.cells[idx + 1] = TerminalCell::default();
-            return true;
-        }
-        false
-    }
-
-    /// Wide-Pair Invariant: writes `primary` (width 2) at `(row, col)` plus spacer at `col + 1`.
-    #[inline]
-    pub(super) fn place_wide_pair_at(
-        &mut self,
-        row: usize,
-        col: usize,
-        mut primary: TerminalCell,
-    ) -> bool {
-        if row >= self.height || col + 1 >= self.width {
-            return false;
-        }
-        if self.is_row_wide(row) {
-            self.break_pair_at_col(row, col);
-            self.break_pair_at_col(row, col + 1);
-        }
-        let idx = self.row_start(row) + col;
-        primary.width = 2;
-        let spacer = wide_spacer_for(&primary);
-        self.cells[idx] = primary;
-        self.cells[idx + 1] = spacer;
-        true
-    }
-
-    /// Wide-Pair Invariant: clears the whole pair overlapping `idx` (primary and
-    /// its continuation). Returns true when a cell besides `idx` was also wiped
-    /// (so the caller extends damage/erasures accordingly).
-    #[inline]
-    pub(super) fn break_pair_at(&mut self, idx: usize) -> bool {
-        let Some(cell) = self.cells.get(idx) else {
-            return false;
-        };
-        if cell.is_wide_spacer() {
-            self.cells[idx] = TerminalCell::default();
-            if !idx.is_multiple_of(self.width) {
-                self.cells[idx - 1] = TerminalCell::default();
-                return true;
-            }
-            return false;
-        }
-        if cell.width == 2 && idx % self.width + 1 < self.width {
-            self.cells[idx + 1] = TerminalCell::default();
-            return true;
-        }
-        false
-    }
-
-    /// Wide-Pair Invariant: writes `primary` (forced to `width = 2`) at `idx`
-    /// plus a continuation spacer at `idx + 1`, breaking any pair half-covered
-    /// by the write. Returns false when the pair would be clipped by the row's
-    /// right edge (nothing written then; caller keeps single-width fallback).
-    #[inline]
-    pub(super) fn place_wide_pair(&mut self, idx: usize, mut primary: TerminalCell) -> bool {
-        if idx >= self.cells.len() || idx % self.width + 1 >= self.width {
-            return false;
-        }
-        self.break_pair_at(idx);
-        self.break_pair_at(idx + 1);
-        primary.width = 2;
-        let spacer = wide_spacer_for(&primary);
-        self.cells[idx] = primary;
-        self.cells[idx + 1] = spacer;
-        true
-    }
-
-    /// Expands `cols` on both sides so the range never starts on a wide
-    /// spacer nor ends on a wide primary (erase operations must wipe whole pairs).
-    pub(super) fn pair_closed_range(
-        &self,
-        row: usize,
-        cols: std::ops::Range<usize>,
-    ) -> std::ops::Range<usize> {
-        let cells = self.row_cells(row);
-        let (start, end) = pair_closed_cols(cells, cols.start, cols.end.min(cells.len()));
-        start..end
-    }
-
-    #[inline]
-    pub(super) fn is_spacer_at(&self, row: usize, col: usize) -> bool {
-        col < self.width && self.cells[self.row_start(row) + col].is_wide_spacer()
     }
 
     /// Cell by PHYSICAL row (bypasses `row_map`); anchors that survive scroll
@@ -722,31 +723,6 @@ impl ScreenBuffer {
     #[inline]
     pub(super) fn cell_phys(&self, phys_r: usize, col: usize) -> Option<TerminalCell> {
         self.cells.get(phys_r * self.width + col).copied()
-    }
-
-    /// If `col` is a wide spacer, snap left to the owning primary; ICH/DCH
-    /// boundaries start pair-atomically (docs/60: WPI by construction).
-    #[inline]
-    pub(super) fn snap_col_to_pair_start(&self, row: usize, col: usize) -> usize {
-        if col > 0 && self.is_spacer_at(row, col) {
-            col - 1
-        } else {
-            col
-        }
-    }
-
-    /// Blank a wide primary left clipped at the row's last column (no spacer
-    /// space). Same rule as `resize_matrix`'s sliced-edge clip, applied to the
-    /// trailing edge of a rightward cell shift (ICH).
-    #[inline]
-    pub(super) fn truncate_row_edge(&mut self, row: usize) {
-        if self.width == 0 {
-            return;
-        }
-        let idx = self.row_start(row) + self.width - 1;
-        if self.cells[idx].width == 2 {
-            self.cells[idx] = TerminalCell::default();
-        }
     }
 
     pub fn normalize_rows(&mut self) {
@@ -763,68 +739,68 @@ impl ScreenBuffer {
         self.reset_row_map();
     }
 
+    fn flush_overflow_rows(
+        cells: &[TerminalCell],
+        old_size: GridSize,
+        cursor_row: usize,
+        new_height: usize,
+        scrollback: &mut Buffer,
+    ) -> usize {
+        if new_height >= old_size.height {
+            return 0;
+        }
+        let last_non_empty = (0..old_size.height)
+            .rev()
+            .find(|&r| {
+                cells[r * old_size.width..(r + 1) * old_size.width]
+                    .iter()
+                    .any(|c| c.codepoint != 0)
+            })
+            .unwrap_or(0);
+        let active_bottom = cursor_row.max(last_non_empty).min(old_size.max_row());
+        let off = (active_bottom + 1)
+            .saturating_sub(new_height)
+            .min(old_size.height - new_height);
+        for r in 0..off {
+            scrollback.append_line(&cells[r * old_size.width..(r + 1) * old_size.width]);
+        }
+        off
+    }
+
     /// Resizes a normalized cell matrix, flushing top overflow rows to `scrollback`
     /// (when provided) and blanking any 2-column wide character sliced at the right edge.
-    pub(super) fn resize_matrix(
-        cells: &mut Vec<TerminalCell>,
-        size: &mut GridSize,
+    fn resize_cells(
+        cells: &[TerminalCell],
+        old_size: GridSize,
         cursor: &mut GridPos,
         new_size: GridSize,
         scrollback: Option<&mut Buffer>,
-    ) -> usize {
-        let old_w = size.width;
-        let old_h = size.height;
-        let copy_w = old_w.min(new_size.width);
-
-        let scroll_off = if let Some(sb) = scrollback
-            && new_size.height < old_h
-        {
-            let last_non_empty = (0..old_h)
-                .rev()
-                .find(|&r| {
-                    cells[r * old_w..(r + 1) * old_w]
-                        .iter()
-                        .any(|c| c.codepoint != 0)
-                })
-                .unwrap_or(0);
-            let active_bottom = cursor.row.max(last_non_empty).min(old_h.saturating_sub(1));
-            let off = (active_bottom + 1)
-                .saturating_sub(new_size.height)
-                .min(old_h - new_size.height);
-            for r in 0..off {
-                sb.append_line(&cells[r * old_w..(r + 1) * old_w]);
-            }
-            off
-        } else {
-            0
-        };
+    ) -> (Vec<TerminalCell>, usize) {
+        let copy_w = old_size.width.min(new_size.width);
+        let scroll_off = scrollback.map_or(0, |sb| {
+            Self::flush_overflow_rows(cells, old_size, cursor.row, new_size.height, sb)
+        });
 
         let mut new_cells = vec![TerminalCell::default(); new_size.area()];
-        let copy_h = old_h.saturating_sub(scroll_off).min(new_size.height);
+        let copy_h = old_size
+            .height
+            .saturating_sub(scroll_off)
+            .min(new_size.height);
         for r in 0..copy_h {
-            let src_start = (r + scroll_off) * old_w;
+            let src_start = (r + scroll_off) * old_size.width;
             let dst_start = r * new_size.width;
             new_cells[dst_start..dst_start + copy_w]
                 .copy_from_slice(&cells[src_start..src_start + copy_w]);
-            if new_size.width < old_w && copy_w > 0 && new_cells[dst_start + copy_w - 1].width == 2
-            {
-                new_cells[dst_start + copy_w - 1] = TerminalCell::default();
+            if new_size.width < old_size.width {
+                clip_trailing_wide(&mut new_cells[dst_start..dst_start + copy_w]);
             }
         }
 
-        *cells = new_cells;
-        *size = new_size;
         *cursor = new_size.clamp_pos(GridPos::new(
             cursor.col,
             cursor.row.saturating_sub(scroll_off),
         ));
-        scroll_off
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn size(&self) -> GridSize {
-        GridSize::new(self.width, self.height)
+        (new_cells, scroll_off)
     }
 
     pub fn resize(
@@ -833,22 +809,21 @@ impl ScreenBuffer {
         cursor: &mut CursorState,
         scrollback: Option<&mut Buffer>,
     ) -> usize {
+        if self.size() == new_size {
+            self.reset_scroll_region();
+            return 0;
+        }
         self.normalize_rows();
-        let mut size = self.size();
         let mut pos = cursor.pos();
-        let scroll_off =
-            Self::resize_matrix(&mut self.cells, &mut size, &mut pos, new_size, scrollback);
+        let (new_cells, scroll_off) =
+            Self::resize_cells(&self.cells, self.size(), &mut pos, new_size, scrollback);
         cursor.set_pos(pos);
-        self.width = size.width;
-        self.height = size.height;
+        self.cells = new_cells;
+        self.width = new_size.width;
+        self.height = new_size.height;
         self.reset_scroll_region();
         self.reset_row_map();
-        self.clear_all_wide();
-        for r in 0..self.height {
-            if self.row_cells(r).iter().any(|c| c.width == 2) {
-                self.mark_row_wide(r);
-            }
-        }
+        self.rebuild_wide_mask();
         scroll_off
     }
 }
@@ -870,16 +845,19 @@ impl ScreenMode {
         matches!(self, Self::Alternate(_))
     }
 
-    /// Cursor pointer to mutable `pos` isn't needed externally; alt screen resize passes a snapshot cursor.
-    pub fn resize_saved(&mut self, new_size: GridSize, scrollback: &mut Buffer) {
-        if let Self::Alternate(primary) = self {
-            ScreenBuffer::resize_matrix(
-                &mut primary.cells,
-                &mut primary.size,
-                &mut primary.cursor,
-                new_size,
-                Some(scrollback),
-            );
+    pub(super) fn resize(
+        &mut self,
+        screen: &mut ScreenBuffer,
+        cursor: &mut CursorState,
+        new_size: GridSize,
+        scrollback: &mut Buffer,
+    ) -> usize {
+        match self {
+            Self::Primary => screen.resize(new_size, cursor, Some(scrollback)),
+            Self::Alternate(primary) => {
+                screen.resize(new_size, cursor, None);
+                primary.resize(new_size, scrollback)
+            }
         }
     }
 }

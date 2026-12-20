@@ -14,6 +14,7 @@ mod text;
 mod tests;
 
 use crate::layout::bsp::{CellPx, GridPos, GridSize};
+use crate::layout::geom::ColSpan;
 use crate::mux::osc_7501::ProgramStatus;
 use crate::parser::TerminalHandler;
 use crate::term::cell::TerminalCell;
@@ -380,15 +381,10 @@ impl PaneGrid {
         if new_size.is_empty() {
             return;
         }
-        if self.alt.is_alternate() {
-            self.screen.resize(new_size, &mut self.cursor, None);
-            self.alt.resize_saved(new_size, scrollback);
-        } else {
-            let scroll_off = self
-                .screen
-                .resize(new_size, &mut self.cursor, Some(scrollback));
-            self.extras.shift_rows_up(scroll_off);
-        }
+        let scroll_off =
+            self.alt
+                .resize(&mut self.screen, &mut self.cursor, new_size, scrollback);
+        self.extras.shift_rows_up(scroll_off);
 
         if self.modes.in_band_resize() && self.pty_master_fd >= 0 {
             let seq = format!("\x1b[48;{};{};0;0t", new_size.height, new_size.width);
@@ -459,32 +455,19 @@ impl PaneGrid {
     }
 
     #[inline]
-    pub fn erase_row_cols(
-        &mut self,
-        row: usize,
-        cols: std::ops::Range<usize>,
-        viewport: &mut impl VteViewport,
-    ) {
-        if row >= self.screen.height() || cols.start >= cols.end {
-            return;
-        }
-        // Wide-Pair Invariant: erasures never split a pair (docs/60 Phase D).
-        let cols = self.screen.pair_closed_range(row, cols);
-        let end = cols.end.min(self.screen.width());
-        let start = cols.start.min(end);
-        if start >= end {
-            return;
-        }
+    pub fn erase_row_span(&mut self, row: usize, span: ColSpan, viewport: &mut impl VteViewport) {
         let empty = self.erase_cell();
-        self.screen.row_cells_mut(row)[start..end].fill(empty);
+        let Some(repaired) = self.screen.erase_row_span(row, span, empty) else {
+            return;
+        };
         let phys_r = self.screen.phys_row(row);
-        if start == 0 && end == self.screen.width() {
+        if repaired.len() == self.screen.width() {
             self.clear_row_extras(phys_r);
             self.screen.clear_row_wide(row);
         } else {
-            self.clear_row_extras_range(phys_r, start..end);
+            self.clear_row_extras_range(phys_r, repaired.range());
         }
-        self.host.note_span_write(row, start, end);
+        self.host.note_span(row, repaired);
         viewport.mark_row(row);
     }
 

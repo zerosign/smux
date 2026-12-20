@@ -235,8 +235,8 @@ impl HostBridge {
 
     /// Cell span writes gate forcing for BOTH pixel sources.
     #[inline]
-    pub(super) fn note_span_write(&mut self, row: usize, start_col: usize, end_col: usize) {
-        self.for_each_pixel_source(|src| src.note_span_write(row, start_col, end_col));
+    pub(super) fn note_span(&mut self, row: usize, span: crate::layout::geom::ColSpan) {
+        self.for_each_pixel_source(|src| src.note_span_write(row, span.start, span.end));
     }
 
     #[inline]

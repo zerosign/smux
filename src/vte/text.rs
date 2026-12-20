@@ -1,4 +1,4 @@
-use crate::layout::geom::param_count;
+use crate::layout::geom::{ColSpan, param_count};
 use crate::parser::{CsiParams, TerminalHandler};
 use crate::term::ring::Buffer;
 
@@ -42,17 +42,17 @@ impl PaneGrid {
     #[inline]
     fn commit(&mut self, span: WrittenSpan, viewport: &mut impl VteViewport) {
         let row = span.row();
+        let cols = span.cols();
         let phys_r = self.screen.phys_row(row);
         if self.needs_cell_extras(phys_r) {
-            self.sync_row_extras_range(phys_r, span.range());
+            self.sync_row_extras_range(phys_r, cols.range());
         }
-        self.cursor.set_col(span.end_col());
+        self.cursor.set_col(cols.end);
         self.last_graphic_char = span.last_ch();
         if self.modes.grapheme_clustering() {
             self.extras.note_grapheme_anchor(phys_r, span.anchor_col());
         }
-        self.host
-            .note_span_write(row, span.start_col(), span.end_col());
+        self.host.note_span(row, cols);
         viewport.mark_row(row);
         viewport.sync_cursor(self.cursor.pos());
     }
@@ -65,27 +65,26 @@ impl PaneGrid {
         scrollback: &mut Buffer,
         viewport: &mut impl VteViewport,
     ) -> Option<ReadyLine> {
-        let width = self.screen.width();
-        let height = self.screen.height();
-        if width == 0 || height == 0 {
+        let size = self.screen.size();
+        if size.is_empty() {
             return None;
         }
 
-        self.cursor.clamp_row(height);
-        let need = req_width.min(width);
+        self.cursor.clamp_row(size.height);
+        let need = req_width.min(size.width);
         let col = self.cursor.col();
-        if col >= width || (need == 2 && col + 1 >= width) {
-            if need == 2 && col + 1 == width {
+        if col >= size.width || (need == 2 && col + 1 >= size.width) {
+            if need == 2 && col + 1 == size.width {
                 let row = self.cursor.row();
                 if self.screen.clear_cell_if_in_bounds(row, col) {
-                    self.host.note_span_write(row, col, col + 2);
+                    self.host.note_span(row, ColSpan::new(col, col + 2));
                     viewport.mark_row(row);
                 }
             }
             if self.modes.auto_wrap() {
                 self.index_down(true, scrollback, viewport);
             } else {
-                self.cursor.set_col(width - need);
+                self.cursor.set_col(size.width - need);
             }
         }
         self.screen
