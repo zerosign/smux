@@ -132,6 +132,7 @@ pub struct Session {
     /// Active visual theme palette across all smux UI elements.
     pub theme: Theme,
     pub(crate) attention: crate::mux::attention::Attention,
+    pub(crate) features: crate::config::FeaturePolicy,
     /// Timestamp of the last stdin input, used for hybrid idle `epoll_wait` timeout.
     pub last_input_at: Option<std::time::Instant>,
     pub cell_px: CellPx,
@@ -144,6 +145,9 @@ impl Session {
     /// the KEYPATH bytes otherwise; confirmed paste units are delivered to
     /// the active pane in stream order along the way.
     pub fn ingest_stdin(&mut self, chunk: &[u8]) -> Option<Vec<u8>> {
+        if !self.features.bracketed_paste() {
+            return None;
+        }
         let framed = self.paste.ingest(chunk)?;
         if framed.spans.is_empty() {
             return Some(framed.bytes);
@@ -181,7 +185,7 @@ impl Session {
             compositor,
             display: Display::new(stdout_fd),
             loop_handle,
-            tab_bar: TabBar::new(TabBarPosition::from_env_or_config()),
+            tab_bar: TabBar::new(TabBarPosition::Bottom),
             host: HostInfo::detect(sock_path),
             should_exit: false,
             clipboard: crate::input::clipboard::Clipboard::default(),
@@ -194,6 +198,7 @@ impl Session {
             perf: PerformanceConfig::default(),
             theme: Theme::default(),
             attention: crate::mux::attention::Attention::new(),
+            features: crate::config::FeaturePolicy::default(),
             last_input_at: None,
             cell_px: CellPx::DEFAULT,
             keys: KeyEngine::default(),
@@ -205,10 +210,28 @@ impl Session {
         self.workspace.set_cell_px(cell_px);
     }
 
-    pub fn apply_key_config(&mut self, keys: KeyEngine) {
-        self.perf = keys.performance.clamped();
-        self.scheduler.apply_config(self.perf);
+    /// Applies consolidated startup/runtime configuration (theme, tab bar, perf,
+    /// keybindings, and runtime feature policies).
+    pub fn apply_config(&mut self, cfg: crate::config::Config) {
+        let (theme, tab_bar_pos, perf, keys, features) = cfg.take_parts();
+        let scheme = if theme.name == "light" {
+            crate::vte::host::ColorScheme::Light
+        } else {
+            crate::vte::host::ColorScheme::Dark
+        };
+        self.theme = theme;
+        self.workspace.apply_theme(scheme);
+        self.tab_bar.set_position(tab_bar_pos);
+        self.perf = perf;
+        self.scheduler.apply_config(perf);
         self.keys = keys;
+        self.features = features;
+        self.attention.set_policy(
+            features.bell(),
+            features.notifications(),
+            features.osc_7501(),
+        );
+        self.invalidate_all();
     }
 
     #[inline]
@@ -820,7 +843,7 @@ impl Session {
         else {
             return;
         };
-        if bracketed {
+        if self.features.bracketed_paste() && bracketed {
             let mut frame = Vec::with_capacity(content.len() + 12);
             frame.extend_from_slice(PASTE_START);
             frame.extend_from_slice(content);

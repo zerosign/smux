@@ -2086,4 +2086,39 @@ mod attention_tests {
             "surviving pane's overlay must be dropped when the tree resizes it"
         );
     }
+
+    #[rstest]
+    fn runtime_feature_policy_controls_bell_and_notifications(mut session_80x24: TestSession) {
+        let p1 = session_80x24.add_nb_pane(420);
+        let p2 = session_80x24.split_nb_pane(421, SplitAxis::Horizontal);
+        let cfg = crate::config::Config::from_toml(
+            Some(
+                "[features]\nbell = \"badge-only\"\nnotifications = false\n",
+            ),
+            None,
+        );
+        let session = &mut session_80x24.session;
+        let stdout_r = &session_80x24.stdout_r;
+        session.apply_config(cfg);
+
+        // Prime first watched frame on p2.
+        let _ = render_and_drain(session, stdout_r);
+
+        // Active bell on p2 is suppressed by `badge-only`, while notification is dropped.
+        feed(p2, session, b"\x07\x1b]9;suppressed\x07");
+        let out = render_and_drain(session, stdout_r);
+        assert!(!out.contains(&0x07), "badge-only must not forward raw BEL");
+        assert!(
+            !String::from_utf8_lossy(&out).contains("]777;notify;"),
+            "notifications=false must suppress OSC 777"
+        );
+
+        // Background bell on p1 still surfaces as a tab badge under `badge-only`.
+        feed(p1, session, b"\x07");
+        let tabs_json = session.dispatch_command("list-tabs");
+        assert!(
+            tabs_json.contains(r#""attention":"bell""#),
+            "badge-only must still surface inactive bell attention, got {tabs_json}"
+        );
+    }
 }

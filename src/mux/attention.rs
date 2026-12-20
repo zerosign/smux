@@ -9,6 +9,7 @@
 //!   plus attributed `OSC 777` notifications across active, hidden, and stashed
 //!   panes.
 
+use crate::config::BellMode;
 use crate::mux::osc_7501::Urgency;
 use crate::mux::pane::Pane;
 use crate::mux::tab::TabPanes;
@@ -16,12 +17,21 @@ use crate::mux::workspace::{PaneSlot, PaneVisit, Workspace};
 use crate::ui::sink::FrameBuffer;
 use crate::vte::host::HostEvent;
 
-/// Session-level attention coordinator holding cross-frame watch history.
-#[derive(Debug, Default)]
+/// Session-level attention coordinator holding cross-frame watch history and policy.
+#[derive(Debug)]
 pub struct Attention {
     /// (`tab_idx`, `pane_id`) visible at the end of the previous rendered frame;
     /// lets `flush` distinguish "bell while watched" from "bell arrived before focus".
     prev_active_key: Option<(usize, u32)>,
+    bell: BellMode,
+    notifications: bool,
+    osc_7501: bool,
+}
+
+impl Default for Attention {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Attention {
@@ -30,21 +40,33 @@ impl Attention {
     pub const fn new() -> Self {
         Self {
             prev_active_key: None,
+            bell: BellMode::Watch,
+            notifications: true,
+            osc_7501: true,
         }
+    }
+
+    #[inline]
+    pub fn set_policy(&mut self, bell: BellMode, notifications: bool, osc_7501: bool) {
+        self.bell = bell;
+        self.notifications = notifications;
+        self.osc_7501 = osc_7501;
     }
 
     /// Highest urgency for one pane: a latched bell outranks program state.
     #[must_use]
     pub fn pane(&self, pane: &Pane) -> Option<Urgency> {
-        pane.grid
-            .host()
-            .bell_latched()
-            .then_some(Urgency::Bell)
-            .max(
+        let bell = (self.bell != BellMode::Off && pane.grid.host().bell_latched())
+            .then_some(Urgency::Bell);
+        let state = self
+            .osc_7501
+            .then(|| {
                 pane.program_status()
                     .most_urgent_state()
-                    .and_then(Urgency::from_state),
-            )
+                    .and_then(Urgency::from_state)
+            })
+            .flatten();
+        bell.max(state)
     }
 
     fn tab_signal_iter<'a>(
@@ -81,11 +103,12 @@ impl Attention {
         // On the first frame there is no prior focus, so treat it as watched since spawn.
         let was_same_active = self.prev_active_key.is_none_or(|key| key == active);
 
+        let emit = self.notifications;
         workspace.for_each_pane_mut(|slot, pane| {
             let pane_label = match slot {
                 PaneSlot::Active { tab_id } => {
                     if pane.grid.host().bell_latched() {
-                        if was_same_active {
+                        if self.bell == BellMode::Watch && was_same_active {
                             fb.write_str("\x07");
                         }
                         pane.grid.host_mut().take_bell_latch();
@@ -98,16 +121,18 @@ impl Attention {
                     format!("stashed #{} · {}", pane.id, pane.label("pane"))
                 }
             };
-            emit_notifications(&pane_label, pane, fb);
+            emit_notifications(&pane_label, pane, fb, emit);
         });
 
         self.prev_active_key = Some(active);
     }
 }
 
-fn emit_notifications(pane_label: &str, pane: &mut Pane, fb: &mut FrameBuffer) {
+fn emit_notifications(pane_label: &str, pane: &mut Pane, fb: &mut FrameBuffer, emit: bool) {
     for event in pane.grid.host_mut().drain_events() {
-        if let HostEvent::Notification { title, msg } = event {
+        if let HostEvent::Notification { title, msg } = event
+            && emit
+        {
             fb.write_str(&seq(pane_label, &title, &msg));
         }
     }

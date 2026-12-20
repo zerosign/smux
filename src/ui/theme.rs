@@ -1,5 +1,4 @@
 use crate::term::pen::color;
-use std::path::PathBuf;
 
 /// Unified visual theme palette across all smux UI components
 /// (split dividers, tab bar, selection highlighting, and choose-tree modal).
@@ -46,82 +45,27 @@ pub struct Theme {
 
 impl Default for Theme {
     fn default() -> Self {
-        Self::from_env_or_default()
+        Self::tokyo_night()
     }
 }
 
+/// Optional hex/`"default"` color overrides parsed cleanly from `[theme]` or root TOML.
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+pub struct ThemeOverrides {
+    tab_bar_bg: Option<String>,
+    tab_active_bg: Option<String>,
+    tab_active_fg: Option<String>,
+    tab_inactive_bg: Option<String>,
+    tab_inactive_fg: Option<String>,
+    tab_bullet: Option<String>,
+    border_active: Option<String>,
+    border_inactive: Option<String>,
+    attention_badge: Option<String>,
+}
+
 impl Theme {
-    /// Loads theme from $`SMUX_THEME` env var or ~/.config/smux/smux.toml, falling back to tokyo-night.
-    pub fn from_env_or_default() -> Self {
-        let content = Self::read_config_file();
-        let mut theme = if let Ok(env_theme) = std::env::var("SMUX_THEME") {
-            Self::from_name(&env_theme).unwrap_or_else(Self::tokyo_night)
-        } else if let Some(cfg_theme) = content.as_deref().and_then(Self::parse_theme_name) {
-            Self::from_name(cfg_theme).unwrap_or_else(Self::tokyo_night)
-        } else if Self::detect_foot_light_mode() {
-            Self::light()
-        } else {
-            Self::tokyo_night()
-        };
-        if let Some(content) = content.as_deref() {
-            theme.apply_overrides_from_toml(content);
-            // Check if user requested OLED black menu (e.g. oled_menu = true or menu_bg = "oled")
-            if Self::has_oled_menu(content) {
-                theme.overlay_bg = color::rgb(0, 0, 0);
-                theme.overlay_inner_bg = color::rgb(0, 0, 0);
-                theme.overlay_border = color::rgb(0x44, 0x44, 0x55);
-            }
-        }
-
-        theme
-    }
-
-    pub(crate) fn parse_kv(line: &str) -> Option<(&str, &str)> {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('[') {
-            return None;
-        }
-        let (k, v) = trimmed.split_once('=')?;
-        let v = v.trim().trim_matches(['"', '\'']).trim();
-        Some((k.trim(), v))
-    }
-
-    fn has_oled_menu(content: &str) -> bool {
-        content.lines().filter_map(Self::parse_kv).any(|(k, v)| match k {
-            "oled_menu" | "oled" => matches!(v, "true" | "1" | "oled" | "black"),
-            "menu_bg" | "menu_color" => matches!(v, "oled" | "black" | "#000000"),
-            _ => false,
-        })
-    }
-
-    fn detect_foot_light_mode() -> bool {
-        let Ok(home) = std::env::var("HOME") else {
-            return false;
-        };
-        let Ok(content) = std::fs::read_to_string(PathBuf::from(home).join(".config/foot/foot.ini"))
-        else {
-            return false;
-        };
-        content
-            .lines()
-            .filter_map(Self::parse_kv)
-            .any(|(k, v)| k == "initial-color-theme" && v.eq_ignore_ascii_case("light"))
-    }
-
-    pub(crate) fn read_config_file() -> Option<String> {
-        let home = std::env::var("HOME").ok()?;
-        [".config/smux/smux.toml", ".config/smux/config.toml"]
-            .into_iter()
-            .find_map(|rel| std::fs::read_to_string(PathBuf::from(&home).join(rel)).ok())
-    }
-
-    fn parse_theme_name(content: &str) -> Option<&str> {
-        content
-            .lines()
-            .filter_map(Self::parse_kv)
-            .find_map(|(k, v)| (k == "theme" && !v.is_empty()).then_some(v))
-    }
-
+    /// Parses a color string (`#RRGGBB`, `RRGGBB`, or `"default"`).
     #[must_use]
     pub fn parse_color(val: &str) -> Option<u32> {
         let s = val.trim().trim_matches(['"', '\'']).trim();
@@ -141,23 +85,35 @@ impl Theme {
         None
     }
 
-    pub fn apply_overrides_from_toml(&mut self, content: &str) {
-        for (key, val) in content.lines().filter_map(Self::parse_kv) {
-            let Some(c) = Self::parse_color(val) else {
-                continue;
-            };
-            match key {
-                "tab_bar_bg" => self.tab_bar_bg = c,
-                "tab_active_bg" => self.tab_active_bg = c,
-                "tab_active_fg" => self.tab_active_fg = c,
-                "tab_inactive_bg" => self.tab_inactive_bg = c,
-                "tab_inactive_fg" => self.tab_inactive_fg = c,
-                "tab_bullet" => self.tab_bullet = c,
-                "border_active" => self.border_active = c,
-                "border_inactive" => self.border_inactive = c,
-                "attention_badge" => self.attention_badge = c,
-                _ => {}
+    pub fn apply_oled_menu(&mut self) {
+        self.overlay_bg = color::rgb(0, 0, 0);
+        self.overlay_inner_bg = color::rgb(0, 0, 0);
+        self.overlay_border = color::rgb(0x44, 0x44, 0x55);
+    }
+
+    pub fn apply_overrides(&mut self, ov: &ThemeOverrides) {
+        let slots = [
+            (&ov.tab_bar_bg, &mut self.tab_bar_bg),
+            (&ov.tab_active_bg, &mut self.tab_active_bg),
+            (&ov.tab_active_fg, &mut self.tab_active_fg),
+            (&ov.tab_inactive_bg, &mut self.tab_inactive_bg),
+            (&ov.tab_inactive_fg, &mut self.tab_inactive_fg),
+            (&ov.tab_bullet, &mut self.tab_bullet),
+            (&ov.border_active, &mut self.border_active),
+            (&ov.border_inactive, &mut self.border_inactive),
+            (&ov.attention_badge, &mut self.attention_badge),
+        ];
+        for (raw, target) in slots {
+            if let Some(val) = raw.as_deref().and_then(Self::parse_color) {
+                *target = val;
             }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply_overrides_from_toml(&mut self, content: &str) {
+        if let Ok(ov) = toml::from_str::<ThemeOverrides>(content) {
+            self.apply_overrides(&ov);
         }
     }
 

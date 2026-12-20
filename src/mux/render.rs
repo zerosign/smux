@@ -194,7 +194,7 @@ impl FrameEvents {
         }
     }
 
-    fn flush(self, workspace: &Workspace, tx: &mut impl FrameTx) {
+    fn flush(self, workspace: &Workspace, kitty_graphics: bool, tx: &mut impl FrameTx) {
         let active_tab = workspace.active_tab();
         let mirrors = active_tab
             .active_pane()
@@ -203,7 +203,11 @@ impl FrameEvents {
 
         for event in self.active {
             match event {
-                HostEvent::ApcForward(apc) => tx.write_apc(&apc),
+                HostEvent::ApcForward(apc) => {
+                    if kitty_graphics {
+                        tx.write_apc(&apc);
+                    }
+                }
                 HostEvent::ClipboardWrite { target, data } => {
                     tx.write_raw(&format!("\x1b]52;{target};{data}\x1b\\"));
                 }
@@ -308,9 +312,11 @@ impl Session {
         tx.diff(extras_ref.as_ref());
 
         let events = FrameEvents::drain(self.workspace.active_tab_mut(), screen_rect);
-        events.emit_sixels(&mut tx);
+        if self.features.sixel() {
+            events.emit_sixels(&mut tx);
+        }
         tx.finish_frame(cursor_pos, cursor_style);
-        events.flush(&self.workspace, &mut tx);
+        events.flush(&self.workspace, self.features.kitty_graphics(), &mut tx);
         self.attention.flush(&mut self.workspace, tx.frame_buf_mut());
         let _ = tx.commit(cursor_pos, cursor_style)?;
 

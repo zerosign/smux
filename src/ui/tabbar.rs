@@ -44,9 +44,10 @@ pub struct BarPass<'a> {
     pub overlay: Option<ChromeOverlay<'a>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TabBarPosition {
     Top,
+    #[default]
     Bottom,
 }
 
@@ -68,25 +69,6 @@ impl TabBarPosition {
     pub fn layout(self, screen: GridSize) -> ScreenLayout {
         let screen = Rect::new(0, 0, cells(screen.width), cells(screen.height));
         ScreenLayout::with_chrome(screen, self.edge(), 1)
-    }
-
-    /// Parses `"top"` / `"bottom"` from `$SMUX_TAB_BAR` or `tab_bar_position` in `smux.toml`.
-    #[must_use]
-    pub fn from_env_or_config() -> Self {
-        if let Ok(env_pos) = std::env::var("SMUX_TAB_BAR")
-            && let Some(pos) = Self::parse(&env_pos)
-        {
-            return pos;
-        }
-        if let Some(content) = Theme::read_config_file()
-            && let Some(pos) = content
-                .lines()
-                .filter_map(Theme::parse_kv)
-                .find_map(|(k, v)| (k == "tab_bar_position").then(|| Self::parse(v)).flatten())
-        {
-            return pos;
-        }
-        Self::Bottom
     }
 
     #[must_use]
@@ -150,6 +132,11 @@ impl TabBar {
     /// Structural change (tab added/removed/renamed, focus, layout shift).
     #[inline]
     pub fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    pub fn set_position(&mut self, position: TabBarPosition) {
+        self.position = position;
         self.dirty = true;
     }
 

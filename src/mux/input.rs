@@ -436,7 +436,9 @@ impl Session {
             Action::ResizePaneUp => self.resize_pane(ResizeDirection::Up, self.keys.resize_step),
             Action::ResizePaneDown => self.resize_pane(ResizeDirection::Down, self.keys.resize_step),
             Action::EnterCopyMode => {
-                if let Some(pane) = self.workspace.active_pane_mut() {
+                if self.features.copy_mode()
+                    && let Some(pane) = self.workspace.active_pane_mut()
+                {
                     pane.scroll_up(1);
                     self.needs_render = true;
                 }
@@ -505,7 +507,7 @@ impl Session {
             None => raw,
         };
 
-        if bytes.starts_with(b"\x1b[<") {
+        if self.features.mouse() && bytes.starts_with(b"\x1b[<") {
             if let Some((mouse_evt, _)) = parse_sgr_mouse(bytes) {
                 self.handle_mouse(&mouse_evt);
             }

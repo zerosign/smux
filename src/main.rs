@@ -1,5 +1,6 @@
 #![feature(portable_simd)]
 
+pub mod config;
 pub mod input;
 pub mod layout;
 pub mod mux;
@@ -17,7 +18,6 @@ use calloop::{EventLoop, Interest, Mode, PostAction};
 
 use crate::ui::compositor::Viewport;
 use crate::mux::ipc::{create_ipc_listener, run_client_command};
-use crate::input::bindings::KeyEngine;
 use crate::mux::pty::{TerminalGuard, open_pty, spawn_login_shell};
 use crate::ui::scheduler::FlushMode;
 use crate::mux::session::Session;
@@ -331,14 +331,12 @@ fn main() -> io::Result<()> {
         Interest::READ,
         Mode::Level,
     );
-    // Compile the binding trie once from built-in defaults layered with
-    // $XDG_CONFIG_HOME/smux/keybinds.toml (when present). Problems surface as
-    // startup warnings; the session always launches with a usable keymap.
-    let (key_engine, keybind_warnings) = KeyEngine::load();
-    for w in keybind_warnings {
-        eprintln!("smux: keybindings: {w}");
+    // Load unified config once (smux.toml / config.toml + keybinds.toml + env).
+    let cfg = crate::config::Config::load();
+    for w in cfg.warnings() {
+        eprintln!("smux: config: {w}");
     }
-    session.apply_key_config(key_engine);
+    session.apply_config(cfg);
 
     loop_handle
         .insert_source(stdin_source, move |_readiness, fd, session| {

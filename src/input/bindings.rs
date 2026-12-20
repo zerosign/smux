@@ -606,7 +606,7 @@ pub struct KeybindsFile {
     #[serde(default)]
     pub settings: SettingsFile,
     #[serde(default)]
-    pub performance: crate::ui::scheduler::PerformanceConfig,
+    pub performance: Option<crate::ui::scheduler::PerformanceConfig>,
     /// sequence spec -> action name, e.g. "C-s Up" = "resize-up"
     #[serde(default)]
     pub keys: BTreeMap<String, String>,
@@ -619,44 +619,33 @@ impl Default for KeyEngine {
 }
 
 impl KeyEngine {
-    /// Path to the user config, if determinable.
-    pub fn config_path() -> Option<std::path::PathBuf> {
-        let dir = std::env::var_os("XDG_CONFIG_HOME")
-            .filter(|d| !d.is_empty())
-            .map(std::path::PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config"))
-            })?;
-        Some(dir.join("smux").join("keybinds.toml"))
-    }
-
-    /// Defaults layered with the user config file. A missing file is not an
-    /// error; per-entry problems are returned as warnings (startup continues).
-    #[must_use]
-    pub fn load() -> (Self, Vec<String>) {
-        let path = Self::config_path();
-        let text = path.as_ref().and_then(|p| std::fs::read_to_string(p).ok());
-        match text {
-            Some(t) => Self::build_from_config_text(&t),
-            None => (Self::build(default_bindings(), 5), Vec::new()),
-        }
-    }
-
     #[must_use]
     pub fn build_from_config_text(text: &str) -> (Self, Vec<String>) {
-        let mut warnings = Vec::new();
         let file: KeybindsFile = match toml::from_str(text) {
             Ok(f) => f,
             Err(e) => {
-                warnings.push(format!("invalid TOML, falling back to defaults: {e}"));
-                return (Self::build(default_bindings(), 5), warnings);
+                return (
+                    Self::build(default_bindings(), 5),
+                    vec![format!("invalid TOML, falling back to defaults: {e}")],
+                );
             }
         };
 
-        let resize_step = file.settings.resize_step.unwrap_or(5).clamp(1, 100);
+        let (mut engine, warnings) = Self::build_from_parts(&file.settings, &file.keys);
+        engine.performance = file.performance.unwrap_or_default().clamped();
+        (engine, warnings)
+    }
+
+    #[must_use]
+    pub fn build_from_parts(
+        settings: &SettingsFile,
+        keys: &BTreeMap<String, String>,
+    ) -> (Self, Vec<String>) {
+        let mut warnings = Vec::new();
+        let resize_step = settings.resize_step.unwrap_or(5).clamp(1, 100);
         let mut map: BTreeMap<Vec<u8>, Action> = default_bindings().into_iter().collect();
 
-        for spec in &file.settings.unbind {
+        for spec in &settings.unbind {
             match expand_key_seq(spec) {
                 Ok(forms) => {
                     for f in forms {
@@ -669,7 +658,7 @@ impl KeyEngine {
             }
         }
 
-        for (spec, action_name) in &file.keys {
+        for (spec, action_name) in keys {
             let Some(action) = parse_action_name(action_name) else {
                 warnings.push(format!(
                     "keys: unknown action \"{action_name}\" for \"{spec}\""
@@ -686,9 +675,7 @@ impl KeyEngine {
             }
         }
 
-        let mut engine = Self::build(map, resize_step);
-        engine.performance = file.performance.clamped();
-        (engine, warnings)
+        (Self::build(map, resize_step), warnings)
     }
 }
 
