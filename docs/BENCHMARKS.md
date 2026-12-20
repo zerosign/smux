@@ -1,55 +1,63 @@
 # Benchmarks: `smux` vs `tmux` vs `zellij` (and 5 Wayland Terminals)
 
-All measurements below were run sequentially against `smux` release build (`master` @ `69e3241`) on Linux (`wayland-1`).
+Sections 1, 2, and 4 were re-measured sequentially against the `smux` release build (`master` @ `13ff959`, binary `1,374.3 KiB` vs `tmux` `1,697.6 KiB` and `zellij` `92,675.5 KiB`) on Linux. Section 3 preserves the earlier `master` @ `69e3241` 5-terminal Wayland matrix.
 
 ---
 
-## 1. Typing & Neovim (+LSP) Latency (`40×120` PTY)
+## 1. Event-Loop, Flood & Interactive Latency (`40×120` PTY, `bench_3way.py`)
 
+- **Idle wakeups (1.5 s, median of 3):** `sleep 1.5` under `perf stat`.
+- **ASCII flood (60 MB, median of 3):** Colored `INFO` lines streamed through each multiplexer.
 - **Raw typing:** 100 samples (+10 warmup) echoing single bytes through a raw PTY child.
-- **Neovim + LSP:** 67 keypresses (`j`/`k`/insert/undo) on `src/ui/sink.rs` with full user Neovim config/LSP after a 3.5s warmup, plus `perf stat` counters.
+- **Neovim + LSP:** 3 interleaved rounds (after warmup) on [cursor.rs](file:///home/zerosign/Repositories/devtool/console/smux/src/term/cursor.rs) with user Neovim config/LSP, plus `perf stat` counters.
 
-| Workload | Mux | Samples | p50 | p90 | p99 | `task-clock` | Instructions | IPC | `ctx_sw` |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Raw typing** | `smux` | 100 | **54.4 µs** | **100.1 µs** | **153.7 µs** | — | — | — | — |
-| | `tmux` | 100 | 63.7 µs | 140.3 µs | 195.3 µs | — | — | — | — |
-| | `zellij` | 100 | 315.0 µs | 615.2 µs | 869.6 µs | — | — | — | — |
-| **Neovim + LSP** | `smux` | 67 | **1,022.7 µs** | 8,098.3 µs | 51,163.8 µs | 2,906.5 ms | **4.13B** | 2.02 | 0 |
-| | `tmux` | 66 | 1,212.5 µs | 7,345.8 µs | **22,285.2 µs** | **2,436.0 ms** | 4.78B | 2.19 | 0 |
-| | `zellij` | 67 | 2,107.9 µs | **5,588.6 µs** | 82,561.0 µs | 2,922.4 ms | 6.26B | 2.23 | 0 |
+| Workload | Mux | Primary Metric | Secondary / Tail | `task-clock` | Instructions / Cycles |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| **`idle_wakeups` (1.5 s)** | `smux` | **1.522 s** wall | 1,151 B out | **5.79 ms** | **3.52M** insn / **3.41M** cyc |
+| | `tmux` | 1.548 s wall | 1,230 B out | 21.35 ms | 67.33M insn / 25.21M cyc |
+| | `zellij` | 2.779 s wall | 7,317 B out | 460.46 ms | 2.16B insn / 762.12M cyc |
+| **`ascii_flood` (60 MB)** | `smux` | **0.647 s** wall | **6,226 B** rendered | **1,151.88 ms** | **1.50B** insn / **479.40M** cyc |
+| | `tmux` | 2.462 s wall | 63,596,618 B rendered | 3,105.65 ms | 19.22B insn / 4,500.47M cyc |
+| | `zellij` | 1.806 s wall | 144,518 B rendered | 2,193.09 ms | 5.43B insn / 1,819.59M cyc |
+| **Raw typing (100 samples)** | `smux` | **47.0 µs** p50 | **59.4 µs** p90 / **69.5 µs** p99 | — | — |
+| | `tmux` | 82.4 µs p50 | 92.8 µs p90 / 197.6 µs p99 | — | — |
+| | `zellij` | 241.8 µs p50 | 287.4 µs p90 / 430.8 µs p99 | — | — |
+| **Neovim + LSP (3 rounds)** | `smux` | **1,421.7 µs** p50 | **3,752.1 µs** p90 | **440.19 ms** | **686.80M** cyc |
+| | `tmux` | 1,597.4 µs p50 | 5,539.8 µs p90 | 473.27 ms | 742.78M cyc |
+| | `zellij` | 4,204.5 µs p50 | 6,085.0 µs p90 | 990.63 ms | 1,540.57M cyc |
 
 ---
 
 ## 2. Headless `vtebench` + `perf stat` (`40×120` PTY)
 
-Sequential `vtebench` runs (`--max-secs 10`, `--warmup 1`) wrapped with `perf stat`.
+Sequential `vtebench` runs (`--max-secs 5`, `--warmup 1`) wrapped with `perf stat`.
 
-| Workload | Mux | Median | `task-clock` | Instructions | IPC | `br_miss` | `LLC_miss` | `L1D_miss` | `ctx_sw` |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`dense_cells`** | `smux` | **20.0 ms** | 20,001.4 ms | **71.50B** | **4.58** | **0.07%** | 4.91% | 0.28% | 0 |
-| | `tmux` | 249.0 ms | **14,647.1 ms** | 96.15B | 4.35 | 0.22% | **4.48%** | **0.15%** | 0 |
-| | `zellij` | 39.0 ms | 24,053.6 ms | 89.09B | 3.72 | 0.18% | 6.97% | 0.95% | 0 |
-| **`medium_cells`** | `smux` | **9.0 ms** | 16,968.6 ms | **62.83B** | 4.06 | 0.50% | **0.53%** | 1.57% | 0 |
-| | `tmux` | 72.0 ms | **11,336.8 ms** | 82.22B | **4.27** | **0.23%** | 1.24% | **0.34%** | 0 |
-| | `zellij` | 20.0 ms | 18,160.6 ms | 67.03B | 3.10 | 0.52% | 2.03% | 2.93% | 0 |
-| **`sync_medium_cells`** | `smux` | **9.0 ms** | 16,920.5 ms | **62.84B** | 4.05 | 0.46% | **0.36%** | 1.50% | 0 |
-| | `tmux` | 58.0 ms | **11,490.1 ms** | 86.11B | **4.44** | **0.21%** | 1.58% | **0.30%** | 0 |
-| | `zellij` | 20.0 ms | 18,219.3 ms | 66.23B | 3.09 | 0.54% | 1.90% | 2.91% | 0 |
-| **`unicode`** | `smux` | **8.0 ms** | 16,015.7 ms | 89.34B | **6.29** | **0.06%** | **1.15%** | 0.74% | 0 |
-| | `tmux` | 320.5 ms | **10,911.6 ms** | 105.88B | 5.13 | 0.18% | 2.61% | **0.17%** | 0 |
-| | `zellij` | 12.0 ms | 21,084.3 ms | **72.04B** | 3.32 | 0.23% | 5.64% | 1.18% | 0 |
-| **`light_cells`** | `smux` | **4.0 ms** | 18,767.2 ms | **32.82B** | **4.93** | 0.25% | **0.49%** | 3.90% | 0 |
-| | `tmux` | 31.0 ms | **12,337.0 ms** | 80.20B | 4.39 | **0.08%** | 0.93% | **0.43%** | 0 |
-| | `zellij` | 5.0 ms | 31,849.7 ms | 58.60B | 3.92 | 0.36% | 3.15% | 4.01% | 0 |
-| **`scrolling`** | `smux` | 286.0 ms | **20,934.5 ms** | **24.64B** | 2.55 | 0.51% | 8.46% | 7.77% | 0 |
-| | `tmux` | 329.0 ms | 21,513.0 ms | 75.55B | **4.12** | 0.27% | **2.41%** | 1.35% | 0 |
-| | `zellij` | **260.0 ms** | 25,998.3 ms | 33.57B | 3.98 | **0.25%** | 13.47% | **0.41%** | 0 |
+| Workload | Mux | Median (Mean) | `task-clock` | Instructions | IPC | `br_miss` | `L1D_miss` | `ctx_sw` |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`dense_cells`** | `smux` | 20.0 ms (20.34) | 10,902.7 ms | **40.83B** | **4.60** | **0.09%** | 0.26% | 0 |
+| | `tmux` | 246.0 ms (247.52) | **8,858.9 ms** | 52.96B | 4.19 | 0.23% | **0.14%** | 0 |
+| | `zellij` | **13.0 ms** (**13.28**) | 11,290.2 ms | 45.63B | 3.66 | 0.21% | 0.89% | 0 |
+| **`medium_cells`** | `smux` | **8.0 ms** (**8.63**) | 8,332.3 ms | **33.62B** | 4.22 | 0.41% | 1.55% | 0 |
+| | `tmux` | 70.0 ms (70.73) | **5,696.6 ms** | 42.44B | **4.28** | **0.26%** | **0.32%** | 0 |
+| | `zellij` | 17.0 ms (17.88) | 9,473.6 ms | 37.21B | 3.29 | 0.49% | 0.82% | 0 |
+| **`sync_medium_cells`** | `smux` | **9.0 ms** (**9.17**) | 8,307.5 ms | **33.92B** | 4.25 | 0.39% | 1.50% | 0 |
+| | `tmux` | 56.0 ms (66.16) | **5,714.2 ms** | 44.33B | **4.48** | **0.21%** | **0.29%** | 0 |
+| | `zellij` | 18.0 ms (17.41) | 9,604.5 ms | 37.96B | 3.32 | 0.46% | 0.80% | 0 |
+| **`unicode`** | `smux` | **8.0 ms** (**8.34**) | 7,543.2 ms | 42.45B | **5.76** | **0.06%** | 0.79% | 0 |
+| | `tmux` | 300.0 ms (301.76) | **5,606.0 ms** | 55.43B | 5.14 | 0.18% | **0.16%** | 0 |
+| | `zellij` | 11.0 ms (11.56) | 9,992.0 ms | **38.25B** | 3.32 | 0.26% | 0.84% | 0 |
+| **`light_cells`** | `smux` | **3.0 ms** (**2.94**) | 9,502.5 ms | **16.01B** | 4.08 | 0.35% | 4.02% | 0 |
+| | `tmux` | 29.0 ms (29.12) | **5,991.7 ms** | 41.65B | **4.52** | **0.07%** | **0.38%** | 0 |
+| | `zellij` | **3.0 ms** (3.63) | 16,956.8 ms | 38.60B | 3.77 | 0.40% | 2.23% | 0 |
+| **`scrolling`** | `smux` | 281.0 ms (285.13) | **10,886.2 ms** | **14.04B** | 2.67 | 0.48% | 7.38% | 0 |
+| | `tmux` | 337.0 ms (333.77) | 11,378.7 ms | 42.45B | **4.25** | **0.13%** | 1.37% | 0 |
+| | `zellij` | **242.5 ms** (**246.22**) | 13,732.3 ms | 19.84B | 3.50 | 0.32% | **0.38%** | 0 |
 
 ---
 
-## 3. 5-Terminal × 4-Multiplexer `vtebench` Matrix (Wayland)
+## 3. 5-Terminal × 4-Multiplexer `vtebench` Matrix (Wayland, `69e3241`)
 
-Sequential runs across all 20 combinations (`--max-secs 4`, `--warmup 1`, default Wayland window geometry per terminal; values are **avg ms**, lower is better).
+Historical sequential runs across all 20 combinations at `master` @ `69e3241` (`--max-secs 4`, `--warmup 1`, default Wayland window geometry per terminal; values are **avg ms**, lower is better).
 
 | Terminal | Mux | `cursor_motion` | `dense_cells` | `light_cells` | `medium_cells` | `sync_medium_cells` | `scrolling` | `scrolling_fullscreen` | `unicode` |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -80,6 +88,9 @@ Sequential runs across all 20 combinations (`--max-secs 4`, `--warmup 1`, defaul
 
 ## 4. Key Findings
 
-- **Frame-diffable workloads:** `smux` is fastest across all 5 terminals on `cursor_motion`, `dense_cells`, `light_cells`, `medium_cells`, and `sync_medium_cells`, often beating bare `none` due to dirty-cell diffing and frame batching.
-- **`dense_cells` on large/fullscreen `foot` vs `alacritty`:** Headless `smux` finishes `dense_cells` in `20.0 ms`, whereas `foot` alone takes `92 ms` and `foot + smux` takes `~232 ms` (vs `79.52 ms` on `alacritty + smux`). The `foot + smux` gap is outer-PTY backpressure (`HostStdout::flush` `writev`/`poll(POLLOUT)`) while `foot` parses and CPU-renders per-cell 24-bit RGB SGR (`Pen::apply` currently emits `\x1b[38;2;...m` and `\x1b[48;2;...m` separately).
-- **Regional `scrolling`:** `smux` stays around `286–298 ms` across headless and all 5 terminals (vs `235–265 ms` for `zellij`). `perf stat` shows `smux` uses the fewest instructions (`24.64B` vs `33.57B` `zellij` and `75.55B` `tmux`), but drops to `IPC = 2.55` with `L1D_miss = 7.77%` and `LLC_miss = 8.46%`—pointing to cache-locality overhead in scroll/row movement.
+- **Event-loop & interactive latency (`13ff959`):** `smux` leads on `idle_wakeups` (`5.79 ms` `task-clock` / `3.52M` insn vs `21.35 ms` `tmux` and `460.46 ms` `zellij`), `ascii_flood` (`0.647 s`, `6,226 B` rendered vs `2.462 s` `tmux` and `1.806 s` `zellij`), raw typing (`47.0 µs` p50), and Neovim + LSP (`1,421.7 µs` p50, `3,752.1 µs` p90).
+- **Headless `vtebench` (`13ff959`, `40×120`):** `smux` leads on `medium_cells` (`8.0 ms`), `sync_medium_cells` (`9.0 ms`), `unicode` (`8.0 ms`, `5.76` IPC, `0.06%` `br_miss`), and `light_cells` (`3.0 ms`, `2.94 ms` mean); `zellij` leads on `dense_cells` (`13.0 ms` vs `20.0 ms` `smux`) and `scrolling` (`242.5 ms` vs `281.0 ms` `smux`), where `smux` executes the fewest instructions (`14.04B`) at `IPC = 2.67` with `L1D_miss = 7.38%`.
+- **A/B vs pre-refactor `/usr/bin/smux` (`227×80` `vtebench` & event-loop):**
+  - `bench_event_loop.py` shows `neovim_lsp_interactive` improved on tail/CPU (`1,868.6` vs `1,909.3 µs` p50; `3,598.6` vs `6,513.1 µs` p90; `2,365.49` vs `3,275.12 ms` `task-clock`), while `static_tab_tui` dropped `4.58%` wall time (`0.0383 s` vs `0.0402 s`).
+  - `bench_vtebench_ab.py` (`3` paired runs) passed within the `10%` threshold on `9/12` suites (`light_cells` `-2.3%`, `scrolling*` `+0.1%`..`+2.5%`, `unicode` `+6.0%`, `dense_cells` `+9.6%`) and flagged regressions on `cursor_motion` (`+36.3%`: `32.83 ms` -> `44.73 ms`), `medium_cells` (`+12.2%`: `9.54 ms` -> `10.70 ms`), and `sync_medium_cells` (`+12.1%`: `9.67 ms` -> `10.84 ms`).
+- **Historical Wayland matrix (`69e3241`):** Across `foot`, `alacritty`, `ghostty`, `kitty`, and `wezterm`, `smux` led on `cursor_motion`, `dense_cells`, `light_cells`, `medium_cells`, and `sync_medium_cells`; large-window `foot + smux` `dense_cells` gaps reflected outer-PTY backpressure (`HostStdout::flush` `writev`/`poll(POLLOUT)`) under per-cell 24-bit RGB SGR emission.

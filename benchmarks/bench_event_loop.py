@@ -388,7 +388,7 @@ def main():
         delta = ((to[k] - tb[k]) / tb[k] * 100.0) if tb[k] else 0.0
         print(f"  {k:18s} | base={tb[k]:11.1f} us | opt={to[k]:11.1f} us | delta={delta:+6.2f}%")
 
-    target_rs = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src", "cursor.rs"))
+    target_rs = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src", "term", "cursor.rs"))
     nb = measure_neovim_lsp(args.base, target_rs)
     no = measure_neovim_lsp(args.opt, target_rs)
     print("\n=== neovim_lsp_interactive (user nvim config + LSP) ===")

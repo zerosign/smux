@@ -12,10 +12,10 @@
 ## Running A/B Verification
 
 ```bash
-cargo build --release --manifest-path smux/Cargo.toml
-python3 smux/benchmarks/bench_vtebench_ab.py \
+cargo build --release
+python3 benchmarks/bench_vtebench_ab.py \
   --base /usr/bin/smux \
-  --opt smux/target/release/smux \
+  --opt target/release/smux \
   --runs 3 --max-secs 3 --warmup 1
 ```
 

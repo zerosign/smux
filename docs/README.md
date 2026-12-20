@@ -35,16 +35,11 @@ daemons and session persistence in favor of low-latency tiling, tabs, and pane m
 
 ## How Fast Is It?
 
-Sequential `40×120` PTY and 5-terminal Wayland benchmarks (`master` @ `69e3241`) live in [BENCHMARKS.md](BENCHMARKS.md):
+Sequential `40×120` PTY benchmarks (`master` @ `13ff959`) and the historical `69e3241` 5-terminal Wayland matrix live in [BENCHMARKS.md](BENCHMARKS.md):
 
-- **Snappy typing & Neovim:** Raw key echo hits **54.4 µs** p50 (`tmux` `63.7 µs`, `zellij` `315.0 µs`), and 
-  interactive Neovim + LSP sits at **1,022.7 µs** p50 (`tmux` `1,212.5 µs`, `zellij` `2,107.9 µs`).
-- **Throughput:** Headless `vtebench` finishes `dense_cells` in **20.0 ms** (`zellij` `39.0 ms`, 
-  `tmux` `249.0 ms`), `medium_cells` in **9.0 ms**, `unicode` in **8.0 ms**, and `light_cells` in 
-  **4.0 ms**. Across `foot`, `alacritty`, `ghostty`, `kitty`, and `wezterm`, `smux` leads on 
-  every frame-diffable workload.
-- **Where it's still behind:** Regional `scrolling` sits around **286–298 ms** (`zellij` `235–265 ms`, `tmux` `316–334 ms`) 
-  due to row-movement cache misses.
+- **Snappy typing & Neovim:** Raw key echo hits **47.0 µs** p50 (`tmux` `82.4 µs`, `zellij` `241.8 µs`), `60 MB` colored ASCII flood finishes in **0.647 s** (`zellij` `1.806 s`, `tmux` `2.462 s`), and interactive Neovim + LSP sits at **1,421.7 µs** p50 / **3,752.1 µs** p90 (`tmux` `1,597.4` / `5,539.8 µs`, `zellij` `4,204.5` / `6,085.0 µs`).
+- **Throughput:** Headless `vtebench` finishes `light_cells` in **3.0 ms** (`2.94 ms` mean vs `zellij` `3.63 ms`, `tmux` `29.12 ms`), `medium_cells` in **8.0 ms** (`zellij` `17.0 ms`, `tmux` `70.0 ms`), `sync_medium_cells` in **9.0 ms**, `unicode` in **8.0 ms**, and `dense_cells` in **20.0 ms** (`tmux` `246.0 ms`, `zellij` `13.0 ms`). Across `foot`, `alacritty`, `ghostty`, `kitty`, and `wezterm` at `69e3241`, `smux` led on every frame-diffable workload.
+- **Where it's still behind:** Regional `scrolling` sits at **281.0 ms** headless (`zellij` `242.5 ms`, `tmux` `337.0 ms`) due to row-movement L1D cache misses (`7.38%`), and `227×80` `vtebench` A/B checks show `cursor_motion` (`+36.3%`) and `medium_cells` (`+12.2%`) regressions vs the pre-refactor `/usr/bin/smux` binary.
 
 ## Documentation Index
 

@@ -463,7 +463,7 @@ def main():
     args = ap.parse_args()
     muxes = ["smux", "tmux", "zellij"]
     if args.only_scroll:
-        session_rs = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src", "session.rs"))
+        session_rs = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src", "mux", "session.rs"))
         print("=== neovim_scroll_up_down (30x Ctrl+D + 30x Ctrl+U on session.rs) ===")
         for m in muxes:
             r = measure_nvim_scroll(m, session_rs)
@@ -518,7 +518,7 @@ def main():
         t = measure_typing(m, 100)
         print(f"  {m:8s} | min={t['min']:7.1f} | p50={t['p50']:7.1f} | p90={t['p90']:7.1f} | p99={t['p99']:7.1f}")
 
-    target_rs = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src", "cursor.rs"))
+    target_rs = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src", "term", "cursor.rs"))
     print("\n=== neovim_lsp_interactive (interleaved 3 rounds after warmup, user nvim + LSP) ===")
     # Warmup rust-analyzer cache once so the first measured multiplexer isn't penalized
     _ = measure_nvim("smux", target_rs)

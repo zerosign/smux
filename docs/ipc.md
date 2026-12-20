@@ -8,6 +8,8 @@
 - **Response**: one JSON line terminated by `\n`.
 - **CLI dual-mode**: Running `smux <subcommand> [args]` connects to `$SMUX_SOCK`, forwards the command, and prints the JSON reply.
 - **Parse once**: `ControlCommand::parse` tokenizes and validates arguments before `Session::dispatch_command` executes lock-free with `&mut Session`.
+- **Compile-time gating**: Building without `--features ipc` (or `--no-default-features`) swaps `mux/ipc.rs` to an inline no-op seam.
+- **Shared mutations**: Structural operations (`split-pane`, etc.) share helpers on `Session` (`Session::spawn_split`) and `PaneVisit` / `TabPanes` deterministic ordering rather than duplicating orchestration across IPC and keybindings.
 
 ## Supported Commands
 
