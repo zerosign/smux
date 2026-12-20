@@ -17,7 +17,7 @@
 | **OSC 10 / 11 `?`** (colors) | Full | Non-blocking RGB query replies |
 | **OSC 22** (pointer shape) | Full | Mirrored to host via `Display::set_pointer` |
 | **OSC 52** (clipboard) | Outbound | Copy mode / mouse selection emits OSC 52 + `wl-copy`; child OSC 52 queries return empty |
-| **OSC 7501** (program status) | Partial | Parsed into `PaneRecordStore`; drives tab-bar badges, switcher labels, and IPC |
+| **OSC 7501** (program status) | Partial | Parsed into `ProgramStatus`; drives tab-bar badges, switcher labels, and IPC |
 | **OSC 133** (semantic prompt) | Ingest | Recorded in `HostBridge` |
 | **DCS Sixel** | Full | `SixelState` overlay extent tracking + damage-driven erase lifecycle |
 | **DCS XTGETTCAP / CSI 6n** | Full | Immediate capability and cursor-position replies |
@@ -25,11 +25,12 @@
 
 ## 3. Attention Routing (`mux/attention.rs`)
 
-- **Derivation (`pane_attention`, `tab_attention`)**: Combines `bell_latched` and `program_status` into one `Option<Attention>` shared by tab-bar badges and IPC `list-tree`.
-- **Egress (`attention::drain`)**:
-  - **Visible pane**: forwards raw `BEL` while continuously watched; silently clears `bell_latched` on the frame focus arrives.
-  - **Hidden panes**: emits attributed OSC 777 notifications and preserves `bell_latched` for tab badges.
-  - **Stashed panes**: emits attributed notifications and consumes bell/presentation latches.
+- **Coordinator (`Attention`)**: Owns cross-frame watch history (`prev_active_key`) and runtime attention policy (`BellMode`, `notifications`, `osc_7501`).
+- **Derivation (`Attention::pane`, `Attention::tabs`, `Attention::tab_badges`)**: Combines `bell_latched` and `ProgramStatus` into `Option<Urgency>` for IPC `list-tree` and maps down to `Option<char>` badges for `TabBar::note_badges` so `ui/` never depends on `mux/`.
+- **Egress (`Attention::flush`)**:
+  - **Visible pane**: forwards raw `BEL` when `BellMode::Watch` is active and continuously watched; silently clears `bell_latched` on the frame focus arrives.
+  - **Hidden panes**: emits attributed OSC 777 notifications (`tab N · <title|proc>`) and preserves `bell_latched` for tab badges.
+  - **Stashed panes**: emits attributed notifications (`stashed #id · <title|proc>`) and consumes bell latches.
 
 ## 4. Wide-Character & Mode Reset Invariants
 

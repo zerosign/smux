@@ -50,7 +50,7 @@ Sequential `40×120` PTY and 5-terminal Wayland benchmarks (`master` @ `69e3241`
 
 | Document | Covers |
 | :--- | :--- |
-| [architecture.md](architecture.md) | Module layout, ownership contracts, and session/pane lifecycles |
+| [architecture.md](architecture.md) | Module layout, ownership contracts, architectural conventions, and lifecycles |
 | [protocols.md](protocols.md) | VTE parser, wide chars, Sixel/Kitty graphics, OSC protocols, and attention routing |
 | [rendering.md](rendering.md) | Compositor, SIMD row diffing, and frame pacing |
 | [layout-and-input.md](layout-and-input.md) | BSP split layout, keybinding trie, copy mode, paste, and clipboard |

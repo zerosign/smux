@@ -7,7 +7,7 @@
 
 ## 2. Input Subsystems (`input/`)
 
-- **Keybindings (`bindings.rs`)**: Sequence-trie `KeyEngine` loaded from TOML config layering; translates key tokens into `Action` values and replays unmatched prefix sequences cleanly.
+- **Configuration (`config.rs`) & Keybindings (`bindings.rs`)**: `Config::load` resolves XDG `smux.toml` (with `keybinds.toml` layering) into theme, UI, performance, `[features]` (`FeaturePolicy`), and keybinding settings; sequence-trie `KeyEngine` translates key tokens into `Action` values and replays unmatched prefix sequences cleanly.
 - **Mouse (`mouse.rs`)**: SGR mouse parser (`MouseEvent` with `shift` flag). `Shift+Mouse` bypasses child mouse reporting for host selection/scrolling; split divider drags update `SplitRatio` live via `InteractionMode::DraggingSplit`.
 - **Copy Mode & Selection (`copy_mode.rs`, `workspace.rs`)**:
   - `CopyModeState` holds scrollback cursor, `scroll_offset`, `selection_anchor`, and `/` search state.
