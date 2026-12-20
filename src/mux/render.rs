@@ -4,11 +4,11 @@ use std::io;
 use crate::layout::bsp::{Pos, Rect};
 use crate::layout::geom::cells;
 use crate::mux::pane::Pane;
-use crate::mux::session::{InteractionMode, Session};
+use crate::mux::session::Session;
 use crate::mux::tab::Tab;
 use crate::mux::workspace::Workspace;
 use crate::term::cursor::CursorStyle;
-use crate::ui::compositor::{Compositor, FrameTx, Widget};
+use crate::ui::compositor::{Compositor, FrameTx};
 use crate::ui::simd::RenderExtras;
 use crate::ui::tabbar::{BarPass, ChromeOverlay};
 use crate::ui::theme::Theme;
@@ -222,10 +222,7 @@ impl FrameEvents {
 impl Session {
     fn render_tab_bar(&mut self) {
         let active_tab = self.workspace.active_tab();
-        let rename = match &self.interaction {
-            InteractionMode::RenamingTab(s) => Some(ChromeOverlay::Rename(s.as_str())),
-            _ => None,
-        };
+        let rename = self.interaction.chrome_overlay();
         let search_prompt = rename
             .is_none()
             .then(|| {
@@ -284,11 +281,7 @@ impl Session {
                 });
         }
 
-        if let InteractionMode::Switcher(ref mut tree) = self.interaction
-            && tree.is_dirty()
-        {
-            tree.draw(&mut self.compositor, &self.theme);
-        }
+        self.interaction.draw_dirty(&mut self.compositor, &self.theme);
     }
 
     /// Composites damaged panes, overlays, and host graphics, then flushes the differential frame to stdout.

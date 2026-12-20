@@ -93,6 +93,22 @@ impl InteractionMode {
             _ => None,
         }
     }
+
+    #[must_use]
+    pub const fn chrome_overlay(&self) -> Option<crate::ui::tabbar::ChromeOverlay<'_>> {
+        match self {
+            Self::RenamingTab(s) => Some(crate::ui::tabbar::ChromeOverlay::Rename(s.as_str())),
+            _ => None,
+        }
+    }
+
+    pub fn draw_dirty(&mut self, compositor: &mut Compositor, theme: &Theme) {
+        if let Self::Switcher(tree) = self
+            && crate::ui::compositor::Widget::is_dirty(tree)
+        {
+            crate::ui::compositor::Widget::draw(tree, compositor, theme);
+        }
+    }
 }
 
 /// Scoped layout/chrome invalidation level after a workspace or focus mutation.

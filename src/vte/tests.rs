@@ -2,6 +2,7 @@ use super::sgr::xterm_256_to_rgb;
 use super::*;
 use crate::layout::bsp::{CellPx, GridPos, GridSize};
 use crate::parser::SmuxParser;
+use crate::term::pen::Pen;
 use crate::ui::compositor::Viewport;
 use rstest::{fixture, rstest};
 use std::os::fd::{AsRawFd, OwnedFd};
