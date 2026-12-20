@@ -429,10 +429,10 @@ mod tests {
         assert_eq!(entries.len(), 5);
 
         // Tab 0 is entry 0
-        assert_eq!(entries[0].target, PaneSwitcherTarget::Tab { tab_idx: 0 });
+        assert_eq!(entries[0].target(), PaneSwitcherTarget::Tab { tab_idx: 0 });
         // Tab 0 Pane 1 is entry 1
         assert_eq!(
-            entries[1].target,
+            entries[1].target(),
             PaneSwitcherTarget::Pane {
                 tab_idx: 0,
                 pane_id: p1
@@ -440,17 +440,17 @@ mod tests {
         );
         // Tab 0 Pane 2 is entry 2
         assert_eq!(
-            entries[2].target,
+            entries[2].target(),
             PaneSwitcherTarget::Pane {
                 tab_idx: 0,
                 pane_id: p2
             }
         );
         // Tab 1 is entry 3
-        assert_eq!(entries[3].target, PaneSwitcherTarget::Tab { tab_idx: 1 });
+        assert_eq!(entries[3].target(), PaneSwitcherTarget::Tab { tab_idx: 1 });
         // Tab 1 Pane 3 is entry 4
         assert_eq!(
-            entries[4].target,
+            entries[4].target(),
             PaneSwitcherTarget::Pane {
                 tab_idx: 1,
                 pane_id: p3
@@ -1155,7 +1155,7 @@ mod tests {
         assert!(session.interaction.is_switcher());
 
         let tree = session.interaction.switcher().unwrap();
-        let stashed_target = tree.entries().iter().find_map(|e| match e.target {
+        let stashed_target = tree.entries().iter().find_map(|e| match e.target() {
             PaneSwitcherTarget::StashedPane { pane_id } => Some(pane_id),
             _ => None,
         });

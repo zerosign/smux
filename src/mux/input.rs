@@ -7,6 +7,8 @@ use crate::input::mouse::{
 };
 use crate::layout::bsp::{ResizeDirection, SplitAxis};
 use crate::mux::session::{InteractionMode, Session, SplitDragState};
+use crate::mux::tab::TabPanes;
+use crate::mux::workspace::PaneVisit;
 use crate::ui::switcher::{PaneSwitcher, PaneSwitcherEntry, PaneSwitcherTarget, SwitcherInput};
 use crate::ui::tabbar::TabBarAction;
 
@@ -44,99 +46,49 @@ impl Session {
     pub fn open_switcher(&mut self) {
         let mut entries = Vec::new();
         let mut selected_idx = 0;
-        let active_tab_idx = self.workspace.active_tab_idx();
 
-        for (tab_idx, tab) in self.workspace.tabs().iter().enumerate() {
-            let is_active_tab = tab_idx == active_tab_idx;
-            let pane_count = tab.pane_count();
-            let pane_str = if pane_count == 1 {
-                "1 pane".to_string()
-            } else {
-                format!("{pane_count} panes")
-            };
-            let tab_title = if tab.title.is_empty() {
-                format!("#{}", tab.id)
-            } else {
-                tab.title.clone()
-            };
-
-            let tab_entry_idx = entries.len();
+        for (tab_idx, (is_active_tab, tab)) in self.workspace.tabs_with_focus().enumerate() {
             if is_active_tab && tab.is_empty() {
-                selected_idx = tab_entry_idx;
+                selected_idx = entries.len();
             }
+            entries.push(PaneSwitcherEntry::tab(
+                tab_idx,
+                tab.id,
+                &tab.title,
+                tab.pane_count(),
+                is_active_tab,
+            ));
 
-            entries.push(PaneSwitcherEntry {
-                target: PaneSwitcherTarget::Tab { tab_idx },
-                title: format!("{tab_idx}: \"{tab_title}\""),
-                detail: format!("[{pane_str}]"),
-                is_active: is_active_tab,
-                is_stashed: false,
-                depth: 0,
-            });
-
-            let mut pane_ids: Vec<u32> = tab.panes().keys().copied().collect();
-            pane_ids.sort_unstable();
-
-            for (p_idx, &p_id) in pane_ids.iter().enumerate() {
-                let pane = &tab.panes()[&p_id];
-                let is_active_pane = is_active_tab && p_id == tab.active_pane_id();
+            let panes = tab.sorted_panes();
+            for (idx, pane) in panes.iter().enumerate() {
+                let is_active_pane = is_active_tab && pane.id == tab.active_pane_id();
                 if is_active_pane {
                     selected_idx = entries.len();
                 }
-
-                let proc_name = pane
-                    .display_process()
-                    .unwrap_or_else(|| "shell".to_string());
-
-                let is_last = p_idx + 1 == pane_ids.len();
-                let tree_char = if is_last { "└─" } else { "├─" };
-                let (w, h) = pane.size();
-
-                entries.push(PaneSwitcherEntry {
-                    target: PaneSwitcherTarget::Pane {
-                        tab_idx,
-                        pane_id: p_id,
-                    },
-                    title: format!("  {tree_char} Pane #{p_id}: \"{proc_name}\""),
-                    detail: format!("[{w}x{h}]"),
-                    is_active: is_active_pane,
-                    is_stashed: false,
-                    depth: 1,
-                });
+                let proc_name = pane.display_process().unwrap_or_else(|| "shell".to_string());
+                entries.push(PaneSwitcherEntry::pane(
+                    tab_idx,
+                    pane.id,
+                    &proc_name,
+                    pane.size(),
+                    is_active_pane,
+                    idx + 1 == panes.len(),
+                ));
             }
         }
 
-        // Append stashed background panes if any are parked in session
-        if !self.workspace.stashed().is_empty() {
-            let mut stashed_ids: Vec<u32> = self.workspace.stashed().keys().copied().collect();
-            stashed_ids.sort_unstable();
-
-            for (s_idx, &s_id) in stashed_ids.iter().enumerate() {
-                let stashed = &self.workspace.stashed()[&s_id];
-                let proc_name = stashed
-                    .pane
-                    .display_process()
-                    .unwrap_or_else(|| "background".to_string());
-
-                let elapsed_secs = stashed.stashed_at.elapsed().as_secs();
-                let time_str = if elapsed_secs < 60 {
-                    format!("{elapsed_secs}s ago")
-                } else {
-                    format!("{}m ago", elapsed_secs / 60)
-                };
-
-                let is_last = s_idx + 1 == stashed_ids.len();
-                let tree_char = if is_last { "└─" } else { "├─" };
-
-                entries.push(PaneSwitcherEntry {
-                    target: PaneSwitcherTarget::StashedPane { pane_id: s_id },
-                    title: format!("  {tree_char} [Stashed] Pane #{s_id}: \"{proc_name}\""),
-                    detail: format!("[stashed {time_str}]"),
-                    is_active: false,
-                    is_stashed: true,
-                    depth: 1,
-                });
-            }
+        let stashed = self.workspace.sorted_stashed();
+        for (idx, &(s_id, stashed_pane)) in stashed.iter().enumerate() {
+            let proc_name = stashed_pane
+                .pane
+                .display_process()
+                .unwrap_or_else(|| "background".to_string());
+            entries.push(PaneSwitcherEntry::stashed(
+                s_id,
+                &proc_name,
+                stashed_pane.stashed_at.elapsed().as_secs(),
+                idx + 1 == stashed.len(),
+            ));
         }
 
         self.interaction = InteractionMode::Switcher(PaneSwitcher::new(entries, selected_idx));
@@ -154,9 +106,7 @@ impl Session {
 
     pub fn select_switcher_target(&mut self, target: PaneSwitcherTarget) {
         match target {
-            PaneSwitcherTarget::Tab { tab_idx } => {
-                self.switch_tab(tab_idx);
-            }
+            PaneSwitcherTarget::Tab { tab_idx } => self.switch_tab(tab_idx),
             PaneSwitcherTarget::Pane { tab_idx, pane_id } => {
                 if let Some((prev_id, next_id)) = self.workspace.focus_pane_at(tab_idx, pane_id) {
                     self.update_pane_focus(prev_id, next_id);
@@ -166,8 +116,7 @@ impl Session {
                 let _ = self.restore_pane(pane_id);
             }
         }
-        self.interaction = InteractionMode::Normal;
-        self.invalidate_all();
+        self.close_switcher();
     }
 
     fn handle_switcher_mouse(&mut self, event: &MouseEvent) -> bool {

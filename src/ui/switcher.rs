@@ -13,12 +13,86 @@ pub enum PaneSwitcherTarget {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaneSwitcherEntry {
-    pub target: PaneSwitcherTarget,
-    pub title: String,
-    pub detail: String,
-    pub is_active: bool,
-    pub is_stashed: bool,
-    pub depth: usize,
+    target: PaneSwitcherTarget,
+    title: String,
+    detail: String,
+    is_active: bool,
+    is_stashed: bool,
+    depth: usize,
+}
+
+impl PaneSwitcherEntry {
+    #[inline]
+    #[must_use]
+    pub const fn target(&self) -> PaneSwitcherTarget {
+        self.target
+    }
+
+    #[must_use]
+    pub fn tab(
+        tab_idx: usize,
+        tab_id: u32,
+        title: &str,
+        pane_count: usize,
+        is_active: bool,
+    ) -> Self {
+        let tab_title = if title.is_empty() {
+            format!("#{tab_id}")
+        } else {
+            title.to_string()
+        };
+        let detail = if pane_count == 1 {
+            "[1 pane]".to_string()
+        } else {
+            format!("[{pane_count} panes]")
+        };
+        Self {
+            target: PaneSwitcherTarget::Tab { tab_idx },
+            title: format!("{tab_idx}: \"{tab_title}\""),
+            detail,
+            is_active,
+            is_stashed: false,
+            depth: 0,
+        }
+    }
+
+    #[must_use]
+    pub fn pane(
+        tab_idx: usize,
+        pane_id: u32,
+        proc_name: &str,
+        size: (u16, u16),
+        is_active: bool,
+        is_last: bool,
+    ) -> Self {
+        let branch = if is_last { "└─" } else { "├─" };
+        Self {
+            target: PaneSwitcherTarget::Pane { tab_idx, pane_id },
+            title: format!("  {branch} Pane #{pane_id}: \"{proc_name}\""),
+            detail: format!("[{}x{}]", size.0, size.1),
+            is_active,
+            is_stashed: false,
+            depth: 1,
+        }
+    }
+
+    #[must_use]
+    pub fn stashed(pane_id: u32, proc_name: &str, elapsed_secs: u64, is_last: bool) -> Self {
+        let branch = if is_last { "└─" } else { "├─" };
+        let time_str = if elapsed_secs < 60 {
+            format!("{elapsed_secs}s ago")
+        } else {
+            format!("{}m ago", elapsed_secs / 60)
+        };
+        Self {
+            target: PaneSwitcherTarget::StashedPane { pane_id },
+            title: format!("  {branch} [Stashed] Pane #{pane_id}: \"{proc_name}\""),
+            detail: format!("[stashed {time_str}]"),
+            is_active: false,
+            is_stashed: true,
+            depth: 1,
+        }
+    }
 }
 
 /// The ONE display form of an entry row (docs/65 Rule 6: State/Layout/View).
@@ -570,7 +644,7 @@ mod tests {
         // Last entry row sits at bounds.bottom() - 1 (was the border row).
         let last_row = s.bounds.bottom() - 1;
         let target = s.handle_mouse_click(s.bounds.x + 1, last_row + 1);
-        assert_eq!(target, Some(entries[1].target));
+        assert_eq!(target, Some(entries[1].target()));
         assert_eq!(s.selected_idx, 1);
         // Header row (old top border) selects nothing.
         assert_eq!(s.handle_mouse_click(s.bounds.x + 1, s.bounds.y + 1), None);

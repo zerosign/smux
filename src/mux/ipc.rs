@@ -1,5 +1,6 @@
 use crate::layout::bsp::SplitAxis;
 use crate::mux::session::Session;
+use crate::mux::tab::TabPanes;
 use crate::mux::workspace::{FocusMatch, PaneVisit};
 
 use std::io::{BufRead, BufReader, Write};
@@ -255,12 +256,9 @@ impl Session {
 
     fn cmd_list_tree(&self) -> String {
         let mut tabs_json = Vec::new();
-        for (tab_idx, tab) in self.workspace.tabs().iter().enumerate() {
+        for (active_tab, tab) in self.workspace.tabs_with_focus() {
             let mut panes_json = Vec::new();
-            let mut pane_ids: Vec<u32> = tab.panes().keys().copied().collect();
-            pane_ids.sort_unstable();
-            for &p_id in &pane_ids {
-                let pane = &tab.panes()[&p_id];
+            for pane in tab.sorted_panes() {
                 let proc_name =
                     pane.pty.process_name().unwrap_or_else(|| "shell".to_string());
                 let att = self
@@ -269,8 +267,8 @@ impl Session {
                     .map_or_else(|| "null".to_string(), |a| format!(r#""{}""#, a.as_str()));
                 panes_json.push(format!(
                     r#"{{"id":{},"active":{},"process":"{}","width":{},"height":{},"attention":{}}}"#,
-                    p_id,
-                    p_id == tab.active_pane_id(),
+                    pane.id,
+                    pane.id == tab.active_pane_id(),
                     proc_name,
                     pane.bound().width,
                     pane.bound().height,
@@ -281,7 +279,7 @@ impl Session {
                 r#"{{"id":{},"title":"{}","active":{},"panes":[{}]}}"#,
                 tab.id,
                 tab.title,
-                tab_idx == self.workspace.active_tab_idx(),
+                active_tab,
                 panes_json.join(",")
             ));
         }
@@ -295,24 +293,20 @@ impl Session {
     fn cmd_list_panes(&self, all: bool) -> String {
         let mut list = Vec::new();
         if all {
-            for (tab_idx, tab) in self.workspace.tabs().iter().enumerate() {
-                let is_active_tab = tab_idx == self.workspace.active_tab_idx();
-                let mut pids: Vec<u32> = tab.panes().keys().copied().collect();
-                pids.sort_unstable();
-                for id in pids {
-                    let pane = &tab.panes()[&id];
+            for (is_active_tab, tab) in self.workspace.tabs_with_focus() {
+                for pane in tab.sorted_panes() {
                     let proc_name = pane.pty.process_name()
                         .unwrap_or_else(|| "shell".to_string());
                     list.push(format!(
                         r#"{{"id":{},"tab_id":{},"process":"{}","x":{},"y":{},"width":{},"height":{},"active":{}}}"#,
-                        id,
+                        pane.id,
                         tab.id,
                         proc_name,
                         pane.bound().x,
                         pane.bound().y,
                         pane.bound().width,
                         pane.bound().height,
-                        is_active_tab && id == tab.active_pane_id(),
+                        is_active_tab && pane.id == tab.active_pane_id(),
                     ));
                 }
             }

@@ -17,6 +17,7 @@ pub enum PaneSlot {
 pub(crate) trait PaneVisit {
     fn active_key(&self) -> (usize, u32);
     fn tabs_with_focus(&self) -> impl Iterator<Item = (bool, &Tab)>;
+    fn sorted_stashed(&self) -> Vec<(u32, &StashedPane)>;
     fn for_each_pane_mut(&mut self, f: impl FnMut(PaneSlot, &mut Pane));
 }
 
@@ -34,6 +35,13 @@ impl PaneVisit for Workspace {
             .iter()
             .enumerate()
             .map(move |(i, tab)| (i == active, tab))
+    }
+
+    fn sorted_stashed(&self) -> Vec<(u32, &StashedPane)> {
+        let mut items: Vec<(u32, &StashedPane)> =
+            self.stashed.iter().map(|(&id, s)| (id, s)).collect();
+        items.sort_unstable_by_key(|(id, _)| *id);
+        items
     }
 
     fn for_each_pane_mut(&mut self, mut f: impl FnMut(PaneSlot, &mut Pane)) {
