@@ -1,17 +1,16 @@
 //! Attention feature owner (docs/62, contract: docs/65).
 //!
-//! Owns session-level attention state and egress policy:
+//! Owns session-level attention state, query derivation, and egress policy:
 //! - **Ingest (stays in `vte::host::HostBridge`)**: `bell_latched`,
 //!   `kitty_note`, `HostEvent::Notification`.
-//! - **Derivation (this module)**: `pane` / `tabs` / `tab_badges` — single
-//!   truth shared by tab-bar badges and IPC `attention` fields.
+//! - **Derivation (`Attention::pane_signal` / `tab_signals` / `tab_badges`)**:
+//!   single truth shared by tab-bar badges and IPC `attention` fields.
 //! - **Egress (`Attention::flush`)**: active-pane watch-aware bell forwarding
 //!   plus attributed `OSC 777` notifications across active, hidden, and stashed
 //!   panes.
 
-use crate::mux::osc_7501::Attention as Signal;
+use crate::mux::osc_7501::Urgency;
 use crate::mux::pane::Pane;
-use crate::mux::tab::Tab;
 use crate::mux::workspace::Workspace;
 use crate::ui::sink::FrameBuffer;
 use crate::vte::host::HostEvent;
@@ -33,14 +32,53 @@ impl Attention {
         }
     }
 
-    /// Emits attributed notifications and watch-aware bells across the active,
+    /// Highest urgency signal for one pane: a latched bell outranks program state.
+    #[must_use]
+    pub fn pane_signal(&self, pane: &Pane) -> Option<Urgency> {
+        pane.grid
+            .host()
+            .bell_latched()
+            .then_some(Urgency::Bell)
+            .max(
+                pane.program_status()
+                    .most_urgent_state()
+                    .and_then(Urgency::from_state),
+            )
+    }
+
+    /// Per-tab attention urgency derived across each tab's UNWATCHED panes.
+    #[must_use]
+    pub fn tab_signals(&self, workspace: &Workspace) -> Vec<Option<Urgency>> {
+        let active_tab_idx = workspace.active_tab_idx();
+        workspace
+            .tabs()
+            .iter()
+            .enumerate()
+            .map(|(tab_idx, tab)| {
+                tab.panes()
+                    .iter()
+                    .filter(|(pane_id, _)| {
+                        !(tab_idx == active_tab_idx && **pane_id == tab.active_pane_id())
+                    })
+                    .filter_map(|(_, pane)| self.pane_signal(pane))
+                    .max()
+            })
+            .collect()
+    }
+
+    /// Per-tab UI badge glyph derived from `tab_signals` so UI stays decoupled
+    /// from protocol-level urgency variants.
+    #[must_use]
+    pub fn tab_badges(&self, workspace: &Workspace) -> Vec<Option<char>> {
+        self.tab_signals(workspace)
+            .into_iter()
+            .map(|sig| sig.map(Urgency::glyph))
+            .collect()
+    }
+
+    /// Emits attributed notifications and watch-aware bells across active,
     /// hidden, and stashed panes for one rendered frame, then records focus history.
-    pub fn flush(
-        &mut self,
-        workspace: &mut Workspace,
-        active_notifications: Vec<(String, String)>,
-        fb: &mut FrameBuffer,
-    ) {
+    pub fn flush(&mut self, workspace: &mut Workspace, fb: &mut FrameBuffer) {
         let active_visible = (
             workspace.active_tab_idx(),
             workspace.active_tab().active_pane_id(),
@@ -48,49 +86,38 @@ impl Attention {
         // On the first frame there is no prior focus, so treat it as watched since spawn.
         let was_same_active = self.prev_active_key.is_none_or(|key| key == active_visible);
 
-        if !active_notifications.is_empty() {
-            let active_tab = workspace.active_tab();
-            if let Some(pane) = active_tab.pane(active_visible.1) {
-                let pane_label = label(active_tab.id, pane);
-                for (title, msg) in active_notifications {
-                    fb.write_str(&seq(&pane_label, &title, &msg));
-                }
-            }
-        }
-
         let (tabs, stashed) = workspace.tabs_and_stashed_mut();
         for (tab_idx, tab) in tabs.iter_mut().enumerate() {
             let tab_id = tab.id;
             for (pane_id, pane) in tab.panes_mut() {
-                if (tab_idx, *pane_id) == active_visible {
-                    if pane.grid.host().bell_latched() {
-                        if was_same_active {
-                            fb.write_str("\x07");
-                        }
-                        pane.grid.host_mut().take_bell_latch();
+                if (tab_idx, *pane_id) == active_visible
+                    && pane.grid.host().bell_latched()
+                {
+                    if was_same_active {
+                        fb.write_str("\x07");
                     }
-                    continue;
+                    pane.grid.host_mut().take_bell_latch();
                 }
                 let pane_label = label(tab_id, pane);
-                for event in pane.grid.host_mut().drain_events() {
-                    if let HostEvent::Notification { title, msg } = event {
-                        fb.write_str(&seq(&pane_label, &title, &msg));
-                    }
-                }
+                emit_notifications(&pane_label, pane, fb);
             }
         }
 
         for (&s_id, stashed_pane) in stashed.iter_mut() {
             let pane_label = format!("stashed #{s_id} · {}", stashed_pane.pane.label("pane"));
-            for event in stashed_pane.pane.grid.host_mut().drain_events() {
-                if let HostEvent::Notification { title, msg } = event {
-                    fb.write_str(&seq(&pane_label, &title, &msg));
-                }
-            }
+            emit_notifications(&pane_label, &mut stashed_pane.pane, fb);
             stashed_pane.pane.grid.host_mut().take_bell_latch();
         }
 
         self.prev_active_key = Some(active_visible);
+    }
+}
+
+fn emit_notifications(pane_label: &str, pane: &mut Pane, fb: &mut FrameBuffer) {
+    for event in pane.grid.host_mut().drain_events() {
+        if let HostEvent::Notification { title, msg } = event {
+            fb.write_str(&seq(pane_label, &title, &msg));
+        }
     }
 }
 
@@ -116,48 +143,6 @@ pub fn seq(label: &str, title: &str, msg: &str) -> String {
         .collect();
     let safe_msg: String = msg.chars().filter(|c| !c.is_control()).collect();
     format!("\x1b]777;notify;{safe_title};{safe_msg}\x07")
-}
-
-/// Highest attention signal for one pane: a latched bell outranks program
-/// state (Bell is the top `Signal` variant, so `max()` suffices).
-#[must_use]
-pub fn pane(pane: &Pane) -> Option<Signal> {
-    pane.grid
-        .host()
-        .bell_latched()
-        .then_some(Signal::Bell)
-        .max(
-            pane.program_status()
-                .most_urgent_state()
-                .and_then(Signal::from_state),
-        )
-}
-
-/// Per-tab attention signal derived across each tab's UNWATCHED panes.
-#[must_use]
-pub fn tabs(tabs: &[Tab], active_tab_idx: usize) -> Vec<Option<Signal>> {
-    tabs.iter()
-        .enumerate()
-        .map(|(tab_idx, tab)| {
-            tab.panes()
-                .iter()
-                .filter(|(pane_id, _)| {
-                    !(tab_idx == active_tab_idx && **pane_id == tab.active_pane_id())
-                })
-                .filter_map(|(_, p)| pane(p))
-                .max()
-        })
-        .collect()
-}
-
-/// Per-tab UI badge glyph derived from `tabs(...)` so UI stays decoupled from
-/// protocol-level attention variants.
-#[must_use]
-pub fn tab_badges(all_tabs: &[Tab], active_tab_idx: usize) -> Vec<Option<char>> {
-    tabs(all_tabs, active_tab_idx)
-        .into_iter()
-        .map(|sig| sig.map(Signal::glyph))
-        .collect()
 }
 
 #[cfg(test)]

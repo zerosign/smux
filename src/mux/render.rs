@@ -3,7 +3,6 @@ use std::io;
 
 use crate::layout::bsp::{Pos, Rect};
 use crate::layout::geom::cells;
-use crate::mux::attention;
 use crate::mux::pane::Pane;
 use crate::mux::session::{InteractionMode, Session};
 use crate::mux::tab::Tab;
@@ -170,14 +169,12 @@ fn compose_pane(
 
 struct FrameEvents {
     sixels: Vec<(Pos, Vec<u8>)>,
-    notifications: Vec<(String, String)>,
     active: Vec<HostEvent>,
 }
 
 impl FrameEvents {
     fn drain(active_tab: &mut Tab, screen_rect: Rect) -> Self {
         let mut sixels = Vec::new();
-        let mut notifications = Vec::new();
         let mut active = Vec::new();
         let active_id = active_tab.active_pane_id();
         for (pane_id, pane) in active_tab.visible_panes_mut() {
@@ -189,24 +186,19 @@ impl FrameEvents {
                 }
             };
             if pane_id == active_id {
-                for event in pane.grid.host_mut().drain_events() {
+                for event in pane.grid.host_mut().drain_active_events() {
                     match event {
                         HostEvent::Sixel { pos, data } => push_sixel(pos, data),
-                        HostEvent::Notification { title, msg } => notifications.push((title, msg)),
                         other => active.push(other),
                     }
                 }
             } else if live_view {
-                for (pos, data) in pane.grid.host_mut().drain_sixel_events() {
+                for (pos, data) in pane.grid.host_mut().drain_sixels() {
                     push_sixel(pos, data);
                 }
             }
         }
-        Self {
-            sixels,
-            notifications,
-            active,
-        }
+        Self { sixels, active }
     }
 
     fn emit_sixels(&self, tx: &mut impl FrameTx) {
@@ -215,7 +207,7 @@ impl FrameEvents {
         }
     }
 
-    fn flush_active(self, workspace: &Workspace, tx: &mut impl FrameTx) -> Vec<(String, String)> {
+    fn flush(self, workspace: &Workspace, tx: &mut impl FrameTx) {
         let active_tab = workspace.active_tab();
         let mirrors = active_tab
             .active_pane()
@@ -233,8 +225,6 @@ impl FrameEvents {
                 | HostEvent::Notification { .. } => {}
             }
         }
-
-        self.notifications
     }
 }
 
@@ -255,7 +245,7 @@ impl Session {
             })
             .flatten();
 
-        let badges = attention::tab_badges(self.workspace.tabs(), self.workspace.active_tab_idx());
+        let badges = self.attention.tab_badges(&self.workspace);
         self.tab_bar.note_badges(&badges);
 
         let tabs_meta: Vec<(u32, &str, Option<char>)> = self
@@ -333,9 +323,8 @@ impl Session {
         let events = FrameEvents::drain(self.workspace.active_tab_mut(), screen_rect);
         events.emit_sixels(&mut tx);
         tx.finish_frame(cursor_pos, cursor_style);
-        let active_notes = events.flush_active(&self.workspace, &mut tx);
-        self.attention
-            .flush(&mut self.workspace, active_notes, tx.frame_buf_mut());
+        events.flush(&self.workspace, &mut tx);
+        self.attention.flush(&mut self.workspace, tx.frame_buf_mut());
         let _ = tx.commit(cursor_pos, cursor_style)?;
 
         self.needs_render = false;

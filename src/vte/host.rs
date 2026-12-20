@@ -154,20 +154,34 @@ impl HostBridge {
         self.graphics.note_span_write(row, start_col, end_col);
     }
 
-    /// Drains only `HostEvent::Sixel` events, leaving notifications/other events intact.
-    pub fn drain_sixel_events(&mut self) -> Vec<(GridPos, Vec<u8>)> {
+    fn drain_matching(&mut self, mut pred: impl FnMut(&HostEvent) -> bool) -> Vec<HostEvent> {
         let mut out = Vec::new();
         let mut i = 0;
         while i < self.pending_events.len() {
-            if matches!(self.pending_events[i], HostEvent::Sixel { .. }) {
-                if let HostEvent::Sixel { pos, data } = self.pending_events.remove(i) {
-                    out.push((pos, data));
-                }
+            if pred(&self.pending_events[i]) {
+                out.push(self.pending_events.remove(i));
             } else {
                 i += 1;
             }
         }
         out
+    }
+
+    /// Drains only `HostEvent::Sixel` events, leaving other events intact.
+    pub fn drain_sixels(&mut self) -> Vec<(GridPos, Vec<u8>)> {
+        self.drain_matching(|e| matches!(e, HostEvent::Sixel { .. }))
+            .into_iter()
+            .filter_map(|e| match e {
+                HostEvent::Sixel { pos, data } => Some((pos, data)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Drains presentation and clipboard events for the active pane, leaving
+    /// `HostEvent::Notification` queued for `Attention::flush`.
+    pub fn drain_active_events(&mut self) -> Vec<HostEvent> {
+        self.drain_matching(|e| !matches!(e, HostEvent::Notification { .. }))
     }
 
     /// Scroll-region content shift: pane-local coordinates go stale, and the

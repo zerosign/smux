@@ -54,12 +54,11 @@ pub enum Osc7501Command {
     Clear { id: Option<String> },
 }
 
-/// Unified per-pane attention source (docs/62). Ordinal on purpose:
+/// Unified per-pane attention urgency (docs/62). Ordinal on purpose:
 /// discriminant IS priority, so `max()` composes sources — Bell (explicit
-/// user signal) outranks every program state. One representation serves
-/// the tab-bar glyph, the IPC name, and future consumers (sound, push).
+/// user signal) outranks every program state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Attention {
+pub enum Urgency {
     Working = 2,
     Done = 3,
     Error = 4,
@@ -67,7 +66,7 @@ pub enum Attention {
     Bell = 6,
 }
 
-impl Attention {
+impl Urgency {
     #[must_use]
     pub fn from_state(state: ProgramState) -> Option<Self> {
         match state {
