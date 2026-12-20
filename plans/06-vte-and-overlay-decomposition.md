@@ -18,8 +18,9 @@
 - `src/vte/csi.rs`: `Csi<'a>` borrowed handler (parallel to `dcs_apc.rs`) handling cursor movement, erase, scroll regions, SGR/mode forwarding, queries (`DSR`, `CPR`, `DECRQM`).
 - `src/vte/osc.rs`: `Osc<'a>` handling clipboard (`OSC 52`), titles/CWD (`OSC 0/2/7`), notifications (`OSC 9/99`), hyperlinks (`OSC 8`), colors (`OSC 10/11`), pointer (`OSC 22`), and `OSC 7501`.
 
-**Why borrowed handlers (`'a`) work better than massive `&mut Grid` methods**:
+**Why borrowed handlers (`'a`) + opt-in capability traits work better than massive `&mut Grid` methods**:
 - Each handler explicitly lists the small slice of `Grid` fields it needs (`screen`, `cursor`, `host`, `viewport`), keeping borrow scopes obvious and shrinking `mod.rs` so each subsystem fits on one screen.
+- Secondary capabilities on large structs (`Grid`, `Pane`, `Session`, `Workspace`, `Tab`) can be extracted into opt-in `pub(crate) trait` extensions (see [lifecycle-and-behavior.md](./lifecycle-and-behavior.md)) so callers only bring them into scope where needed.
 
 ### 2. Uniform Modal Overlay Hook (Optional Polish)
 - Give interactive overlays (`Switcher`, `RenamingTab`, and split/drag modes) a unified session-level dispatch helper:

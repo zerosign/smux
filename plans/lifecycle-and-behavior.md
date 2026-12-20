@@ -39,6 +39,21 @@ Whenever a caller starts doing math or multi-step setup before calling a method,
 
 ---
 
+## 4. Slim Large Structs with Opt-In Capability Traits (Tentative Caller Exposure)
+
+Core domain types (`Workspace`, `Tab`, `Pane`, `Grid`, `Session`) naturally accumulate dozens of helper methods over time. Rather than leaving every traversal, query, or subsystem adapter on the main inherent `impl`:
+
+- **Extract role-specific slices into `pub(crate) trait` extensions** (implemented cleanly for the target struct):
+  - **Proven in `explore/01-attention-boundary`**: `Workspace` implements `PaneVisit` (`active_key`, `tabs_with_focus`, `for_each_pane_mut`) and `Tab` implements `TabPanes` (`inactive_panes`).
+  - Only modules that explicitly `use crate::mux::workspace::PaneVisit;` or `use crate::mux::tab::TabPanes;` (`attention.rs`, `ipc.rs`) see those methods — every other caller sees only the minimal inherent API.
+- **Benefits for large structs (`Workspace`, `Tab`, `Grid`, `Session`)**:
+  1. **Smaller core surface**: inherent `impl` shrinks to construction, primary invariants, and core operations.
+  2. **Explicit dependency graph**: you can read the `use` block at the top of any caller file and immediately see *which* capability slices of `Workspace`/`Tab`/`Grid` it touches.
+  3. **Modular placement & tentative reuse**: the trait implementation can live with the struct (`workspace.rs`) or inside a focused capability file without turning into a random `pub` method dump on `Session` or `Tab`.
+  4. **Easy swap/gating**: any consumer coded against a small trait bound stays easy to mock in tests or gate cleanly under compile-time features.
+
+---
+
 ## When to Use Inherent `impl` vs. a Trait
 
 | Case | Use | Why |
