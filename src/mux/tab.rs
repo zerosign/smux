@@ -541,13 +541,14 @@ impl Tabs {
     }
 
     pub fn focus_pane_by_id(&mut self, pane_id: u32) -> Option<(usize, u32)> {
-        for (tab_idx, tab) in self.items.iter_mut().enumerate() {
-            if tab.contains_pane(pane_id) {
+        self.items
+            .iter_mut()
+            .enumerate()
+            .find(|(_, tab)| tab.contains_pane(pane_id))
+            .map(|(tab_idx, tab)| {
                 tab.focus_pane_if_present(pane_id);
-                return Some((tab_idx, tab.id));
-            }
-        }
-        None
+                (tab_idx, tab.id)
+            })
     }
 
     #[inline]

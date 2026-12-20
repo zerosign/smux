@@ -202,42 +202,48 @@ impl Workspace {
     }
 
     pub fn find_focus_target(&mut self, query: &str) -> Option<FocusMatch> {
-        if let Ok(num) = query.parse::<u32>() {
-            if let Some((tab_idx, tab_id)) = self.tabs.focus_pane_by_id(num) {
-                return Some(FocusMatch::Pane { pane_id: num, tab_id, tab_idx });
-            }
-            if let Some(pos) = self.tabs.idx_by_id(num) {
-                return Some(FocusMatch::Tab { tab_id: num, tab_idx: pos });
-            }
-        }
-
-        if let Some((tab_idx, tab_id)) = self.tabs.idx_by_title(query) {
-            return Some(FocusMatch::Tab { tab_id, tab_idx });
-        }
-
-        for (tab_idx, tab) in self.tabs.iter_mut().enumerate() {
-            let mut matched_pane = None;
-            for (&p_id, pane) in tab.panes() {
-                let proc_name = pane.display_process();
-                if let Some(name) = proc_name
-                    && name.eq_ignore_ascii_case(query)
-                {
-                    matched_pane = Some((p_id, name));
-                    break;
-                }
-            }
-            if let Some((pane_id, process)) = matched_pane {
-                let tab_id = tab.id;
-                tab.focus_pane_if_present(pane_id);
-                return Some(FocusMatch::Process {
-                    pane_id,
-                    tab_id,
-                    tab_idx,
-                    process,
-                });
-            }
-        }
-        None
+        query
+            .parse::<u32>()
+            .ok()
+            .and_then(|num| {
+                self.tabs
+                    .focus_pane_by_id(num)
+                    .map(|(tab_idx, tab_id)| FocusMatch::Pane {
+                        pane_id: num,
+                        tab_id,
+                        tab_idx,
+                    })
+                    .or_else(|| {
+                        self.tabs
+                            .idx_by_id(num)
+                            .map(|tab_idx| FocusMatch::Tab { tab_id: num, tab_idx })
+                    })
+            })
+            .or_else(|| {
+                self.tabs
+                    .idx_by_title(query)
+                    .map(|(tab_idx, tab_id)| FocusMatch::Tab { tab_id, tab_idx })
+            })
+            .or_else(|| {
+                self.tabs
+                    .iter_mut()
+                    .enumerate()
+                    .find_map(|(tab_idx, tab)| {
+                        let (pane_id, process) = tab.panes().iter().find_map(|(&p_id, pane)| {
+                            pane.display_process()
+                                .filter(|name| name.eq_ignore_ascii_case(query))
+                                .map(|name| (p_id, name))
+                        })?;
+                        let tab_id = tab.id;
+                        tab.focus_pane_if_present(pane_id);
+                        Some(FocusMatch::Process {
+                            pane_id,
+                            tab_id,
+                            tab_idx,
+                            process,
+                        })
+                    })
+            })
     }
 
     pub(crate) fn drain_pane(&mut self, pane_id: u32, buf: &mut [u8], max_reads: usize) -> Option<(bool, Drain)> {
