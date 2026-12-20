@@ -11,6 +11,12 @@ pub struct StashedPane {
     pub stashed_at: std::time::Instant,
 }
 
+pub enum FocusMatch {
+    Pane { pane_id: u32, tab_id: u32, tab_idx: usize },
+    Tab { tab_id: u32, tab_idx: usize },
+    Process { pane_id: u32, tab_id: u32, tab_idx: usize, process: String },
+}
+
 pub struct Tab {
     pub id: u32,
     pub title: String,
@@ -290,6 +296,16 @@ impl Tab {
         }
     }
 
+    pub fn focus_pane_by_process(&mut self, query: &str) -> Option<(u32, String)> {
+        let (pane_id, process) = self.panes.iter().find_map(|(&p_id, pane)| {
+            pane.display_process()
+                .filter(|name| name.eq_ignore_ascii_case(query))
+                .map(|name| (p_id, name))
+        })?;
+        self.focus_pane_if_present(pane_id);
+        Some((pane_id, process))
+    }
+
     pub fn focus_direction(&mut self, dir_x: i32, dir_y: i32) -> Option<(u32, u32)> {
         if self.panes.len() <= 1 {
             return None;
@@ -549,6 +565,49 @@ impl Tabs {
                 tab.focus_pane_if_present(pane_id);
                 (tab_idx, tab.id)
             })
+    }
+
+    pub fn focus_by_num(&mut self, num: u32) -> Option<FocusMatch> {
+        self.focus_pane_by_id(num)
+            .map(|(tab_idx, tab_id)| FocusMatch::Pane {
+                pane_id: num,
+                tab_id,
+                tab_idx,
+            })
+            .or_else(|| {
+                self.idx_by_id(num)
+                    .map(|tab_idx| FocusMatch::Tab { tab_id: num, tab_idx })
+            })
+    }
+
+    #[must_use]
+    pub fn focus_by_title(&self, query: &str) -> Option<FocusMatch> {
+        self.idx_by_title(query)
+            .map(|(tab_idx, tab_id)| FocusMatch::Tab { tab_id, tab_idx })
+    }
+
+    pub fn focus_by_process(&mut self, query: &str) -> Option<FocusMatch> {
+        self.items
+            .iter_mut()
+            .enumerate()
+            .find_map(|(tab_idx, tab)| {
+                let (pane_id, process) = tab.focus_pane_by_process(query)?;
+                Some(FocusMatch::Process {
+                    pane_id,
+                    tab_id: tab.id,
+                    tab_idx,
+                    process,
+                })
+            })
+    }
+
+    pub fn find_focus_target(&mut self, query: &str) -> Option<FocusMatch> {
+        query
+            .parse::<u32>()
+            .ok()
+            .and_then(|num| self.focus_by_num(num))
+            .or_else(|| self.focus_by_title(query))
+            .or_else(|| self.focus_by_process(query))
     }
 
     #[inline]

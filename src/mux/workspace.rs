@@ -4,7 +4,7 @@ use std::io;
 use crate::layout::bsp::{CellPx, Rect, SplitAxis, SplitRatio};
 use crate::mux::pane::Drain;
 pub use crate::mux::pane::Pane;
-pub use crate::mux::tab::{StashedPane, Tab, Tabs};
+pub use crate::mux::tab::{FocusMatch, StashedPane, Tab, Tabs};
 
 /// Owns the tab collection, monotonic pane ID allocator, stashed panes,
 /// and child-PID lookup table.
@@ -15,12 +15,6 @@ pub struct Workspace {
     stashed: HashMap<u32, StashedPane>,
     /// Maps child process PID -> pane ID for SIGCHLD-based exit detection.
     pid_to_pane: HashMap<u32, u32>,
-}
-
-pub enum FocusMatch {
-    Pane { pane_id: u32, tab_id: u32, tab_idx: usize },
-    Tab { tab_id: u32, tab_idx: usize },
-    Process { pane_id: u32, tab_id: u32, tab_idx: usize, process: String },
 }
 
 impl Default for Workspace {
@@ -202,48 +196,7 @@ impl Workspace {
     }
 
     pub fn find_focus_target(&mut self, query: &str) -> Option<FocusMatch> {
-        query
-            .parse::<u32>()
-            .ok()
-            .and_then(|num| {
-                self.tabs
-                    .focus_pane_by_id(num)
-                    .map(|(tab_idx, tab_id)| FocusMatch::Pane {
-                        pane_id: num,
-                        tab_id,
-                        tab_idx,
-                    })
-                    .or_else(|| {
-                        self.tabs
-                            .idx_by_id(num)
-                            .map(|tab_idx| FocusMatch::Tab { tab_id: num, tab_idx })
-                    })
-            })
-            .or_else(|| {
-                self.tabs
-                    .idx_by_title(query)
-                    .map(|(tab_idx, tab_id)| FocusMatch::Tab { tab_id, tab_idx })
-            })
-            .or_else(|| {
-                self.tabs
-                    .iter_mut()
-                    .enumerate()
-                    .find_map(|(tab_idx, tab)| {
-                        let (pane_id, process) = tab.panes().iter().find_map(|(&p_id, pane)| {
-                            pane.display_process()
-                                .filter(|name| name.eq_ignore_ascii_case(query))
-                                .map(|name| (p_id, name))
-                        })?;
-                        let tab_id = tab.id;
-                        tab.focus_pane_if_present(pane_id);
-                        Some(FocusMatch::Process {
-                            pane_id,
-                            tab_id,
-                            tab_idx,
-                            process,
-                        })
-                    })
-            })
+        self.tabs.find_focus_target(query)
     }
 
     pub(crate) fn drain_pane(&mut self, pane_id: u32, buf: &mut [u8], max_reads: usize) -> Option<(bool, Drain)> {
