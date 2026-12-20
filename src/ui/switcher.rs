@@ -177,14 +177,14 @@ struct EntryRowView<'a> {
 #[cfg(feature = "choose-tree")]
 impl<'a> EntryRowView<'a> {
     fn from_entry(entry: &'a PaneSwitcherEntry, is_selected: bool, theme: &Theme) -> Self {
-        let white = crate::term::pen::color::rgb(255, 255, 255);
         let line = entry.line(is_selected);
         let badge = entry.badge();
 
-        let (bg, prefix_fg, detail_fg) = if is_selected {
+        let (bg, prefix_fg, sep_fg, detail_fg) = if is_selected {
             (
                 theme.overlay_selected_bg,
-                white,
+                theme.selection_fg,
+                theme.selection_fg,
                 theme.overlay_detail_selected,
             )
         } else {
@@ -192,11 +192,12 @@ impl<'a> EntryRowView<'a> {
                 theme.overlay_inner_bg,
                 theme.overlay_title,
                 theme.overlay_detail,
+                theme.overlay_detail,
             )
         };
 
         let (title_fg, title_bold) = match (is_selected, entry.is_stashed, entry.depth == 0) {
-            (true, _, _) => (white, true),
+            (true, _, _) => (theme.selection_fg, true),
             (false, true, _) => (theme.overlay_stashed_badge, true),
             (false, false, true) => (theme.overlay_border, true),
             (false, false, false) => (theme.overlay_title, false),
@@ -207,7 +208,7 @@ impl<'a> EntryRowView<'a> {
             spans: [
                 StyledSpan { text: line.prefix, fg: prefix_fg, bold: is_selected },
                 StyledSpan { text: line.title, fg: title_fg, bold: title_bold },
-                StyledSpan { text: line.sep, fg: white, bold: false },
+                StyledSpan { text: line.sep, fg: sep_fg, bold: false },
                 StyledSpan { text: line.detail, fg: detail_fg, bold: false },
                 StyledSpan { text: line.badge, fg: badge.fg(theme), bold: true },
             ],
@@ -832,5 +833,31 @@ mod tests {
         assert_eq!(s.handle_input(b"\x1b"), SwitcherInput::Close);
         // Anything else is swallowed while the menu is open.
         assert_eq!(s.handle_input(b"hello"), SwitcherInput::Swallow);
+    }
+
+    #[test]
+    fn light_theme_selected_row_uses_theme_selection_fg() {
+        let theme = Theme::light();
+        let entry = PaneSwitcherEntry {
+            target: PaneSwitcherTarget::Pane {
+                tab_idx: 0,
+                pane_id: 1,
+            },
+            title: "Pane #1".into(),
+            detail: "[80x24]".into(),
+            is_active: true,
+            is_stashed: false,
+            depth: 1,
+        };
+
+        let selected = EntryRowView::from_entry(&entry, true, &theme);
+        assert_eq!(selected.bg, theme.overlay_selected_bg);
+        assert_eq!(selected.spans[0].fg, theme.selection_fg);
+        assert_eq!(selected.spans[1].fg, theme.selection_fg);
+        assert_eq!(selected.spans[2].fg, theme.selection_fg);
+
+        let unselected = EntryRowView::from_entry(&entry, false, &theme);
+        assert_eq!(unselected.bg, theme.overlay_inner_bg);
+        assert_eq!(unselected.spans[2].fg, theme.overlay_detail);
     }
 }
