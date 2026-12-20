@@ -110,61 +110,61 @@ fn test_xterm_256_colors(#[case] idx: u8, #[case] expected: u32) {
 fn test_vte_scrolling_and_margins(#[with(20, 10)] mut vte: TestVte) {
     // Write line 0, 1, 2
     vte.feed(b"Line 0\r\nLine 1\r\nLine 2");
-    assert_eq!(vte.grid.cursor.pos.row, 2);
+    assert_eq!(vte.grid.cursor_row(), 2);
 
     // Set scroll region rows 1 to 5 (1-based: \x1b[2;6r)
     vte.feed(b"\x1b[2;6r");
-    assert_eq!(vte.grid.screen.scroll_top, 1);
-    assert_eq!(vte.grid.screen.scroll_bottom, 5);
+    assert_eq!(vte.grid.scroll_top(), 1);
+    assert_eq!(vte.grid.scroll_bottom(), 5);
 
     // Reverse Index at top of region should scroll region down
-    vte.grid.cursor.pos.row = 1;
+    vte.grid.set_cursor_pos(vte.grid.cursor_col(), 1);
     vte.feed(b"\x1bM");
     // Row 1 should now be cleared
     assert_eq!(vte.grid.cell(1, 0).codepoint, 0);
 
     // Reset scroll region (\x1b[r)
     vte.feed(b"\x1b[r");
-    assert_eq!(vte.grid.screen.scroll_top, 0);
-    assert_eq!(vte.grid.screen.scroll_bottom, 9);
+    assert_eq!(vte.grid.scroll_top(), 0);
+    assert_eq!(vte.grid.scroll_bottom(), 9);
 }
 
 #[rstest]
 fn test_vte_cursor_addressing(mut vte: TestVte) {
     // Move to row 5, col 12 (1-based: \x1b[5;12H)
     vte.feed(b"\x1b[5;12H");
-    assert_eq!(vte.grid.cursor.pos.row, 4);
-    assert_eq!(vte.grid.cursor.pos.col, 11);
+    assert_eq!(vte.grid.cursor_row(), 4);
+    assert_eq!(vte.grid.cursor_col(), 11);
 
     // CHA (move to column 25: \x1b[25G)
     vte.feed(b"\x1b[25G");
-    assert_eq!(vte.grid.cursor.pos.col, 24);
+    assert_eq!(vte.grid.cursor_col(), 24);
 
     // VPA (move to row 8: \x1b[8d)
     vte.feed(b"\x1b[8d");
-    assert_eq!(vte.grid.cursor.pos.row, 7);
+    assert_eq!(vte.grid.cursor_row(), 7);
 
     // HPA (move to column 15 using \x1b[15`):
     vte.feed(b"\x1b[15`");
-    assert_eq!(vte.grid.cursor.pos.col, 14);
+    assert_eq!(vte.grid.cursor_col(), 14);
 
     // CNL (Cursor Next Line 3 lines down, col 0: \x1b[3E):
     vte.feed(b"\x1b[3E");
-    assert_eq!(vte.grid.cursor.pos.row, 10);
-    assert_eq!(vte.grid.cursor.pos.col, 0);
+    assert_eq!(vte.grid.cursor_row(), 10);
+    assert_eq!(vte.grid.cursor_col(), 0);
 
     // CPL (Cursor Preceding Line 2 lines up, col 0: \x1b[2F):
     vte.feed(b"\x1b[2F");
-    assert_eq!(vte.grid.cursor.pos.row, 8);
-    assert_eq!(vte.grid.cursor.pos.col, 0);
+    assert_eq!(vte.grid.cursor_row(), 8);
+    assert_eq!(vte.grid.cursor_col(), 0);
 
     // CHT (Cursor Forward Tabulation 2 stops from col 0 -> col 16: \x1b[2I):
     vte.feed(b"\x1b[2I");
-    assert_eq!(vte.grid.cursor.pos.col, 16);
+    assert_eq!(vte.grid.cursor_col(), 16);
 
     // CBT (Cursor Backward Tabulation 1 stop -> col 8: \x1b[1Z):
     vte.feed(b"\x1b[1Z");
-    assert_eq!(vte.grid.cursor.pos.col, 8);
+    assert_eq!(vte.grid.cursor_col(), 8);
 }
 
 #[rstest]
@@ -172,13 +172,13 @@ fn test_vte_pacman_multibar_cpl_cnl_progress(#[with(80, 24)] mut vte: TestVte) {
     // Simulate pacman multibar initial rendering:
     vte.feed(b"pkg1\r\npkg2\r\nTotal (0/2)\r\n");
 
-    assert_eq!(vte.grid.cursor.pos.row, 3);
-    assert_eq!(vte.grid.cursor.pos.col, 0);
+    assert_eq!(vte.grid.cursor_row(), 3);
+    assert_eq!(vte.grid.cursor_col(), 0);
 
     // Pacman moves up 3 lines to update pkg1 using \x1b[3F (CPL 3 lines up)
     vte.feed(b"\x1b[3F");
-    assert_eq!(vte.grid.cursor.pos.row, 0);
-    assert_eq!(vte.grid.cursor.pos.col, 0);
+    assert_eq!(vte.grid.cursor_row(), 0);
+    assert_eq!(vte.grid.cursor_col(), 0);
 
     // Pacman clears line with \x1b[K and writes updated progress
     vte.feed(b"\x1b[Kpkg1 [======>    ] 50%");
@@ -191,8 +191,8 @@ fn test_vte_pacman_multibar_cpl_cnl_progress(#[with(80, 24)] mut vte: TestVte) {
 
     // Pacman moves down 1 line to update pkg2 using \x1b[1E (CNL 1 line down)
     vte.feed(b"\x1b[1E");
-    assert_eq!(vte.grid.cursor.pos.row, 1);
-    assert_eq!(vte.grid.cursor.pos.col, 0);
+    assert_eq!(vte.grid.cursor_row(), 1);
+    assert_eq!(vte.grid.cursor_col(), 0);
 
     // Pacman clears line with \x1b[K and writes updated progress
     vte.feed(b"\x1b[Kpkg2 [=========> ] 75%");
@@ -205,8 +205,8 @@ fn test_vte_pacman_multibar_cpl_cnl_progress(#[with(80, 24)] mut vte: TestVte) {
 
     // Pacman moves down 1 line to update Total using \x1b[1E
     vte.feed(b"\x1b[1E");
-    assert_eq!(vte.grid.cursor.pos.row, 2);
-    assert_eq!(vte.grid.cursor.pos.col, 0);
+    assert_eq!(vte.grid.cursor_row(), 2);
+    assert_eq!(vte.grid.cursor_col(), 0);
     vte.feed(b"\x1b[KTotal (1/2) 62%");
     let row2 = vte.grid.row_cells(2);
     let text2: String = row2[..15]
@@ -260,16 +260,15 @@ fn test_kitty_query_answered_only_without_params(mut vte_pipe: TestVte) {
 fn test_vte_dec_line_drawing(mut vte: TestVte) {
     // Switch to DEC Line Drawing: \x1b(0
     vte.feed(b"\x1b(0lqqk\r\nx  x\r\nmqqj");
-    assert_eq!(vte.grid.screen.cells[0].codepoint, '┌' as u32);
-    assert_eq!(vte.grid.screen.cells[1].codepoint, '─' as u32);
-    assert_eq!(vte.grid.screen.cells[2].codepoint, '─' as u32);
-    assert_eq!(vte.grid.screen.cells[3].codepoint, '┐' as u32);
+    assert_eq!(vte.grid.cell(0, 0).codepoint, '┌' as u32);
+    assert_eq!(vte.grid.cell(0, 1).codepoint, '─' as u32);
+    assert_eq!(vte.grid.cell(0, 2).codepoint, '─' as u32);
+    assert_eq!(vte.grid.cell(0, 3).codepoint, '┐' as u32);
 
     // Switch back to US-ASCII: \x1b(B
     vte.feed(b"\x1b(B\r\nlqqk");
-    let start = 3 * 40;
-    assert_eq!(vte.grid.screen.cells[start].codepoint, 'l' as u32);
-    assert_eq!(vte.grid.screen.cells[start + 1].codepoint, 'q' as u32);
+    assert_eq!(vte.grid.cell(3, 0).codepoint, 'l' as u32);
+    assert_eq!(vte.grid.cell(3, 1).codepoint, 'q' as u32);
 }
 
 #[rstest]
@@ -277,35 +276,35 @@ fn test_vte_ris_and_decstr(mut vte: TestVte) {
     // Set alternate screen, restrict margins, write some text, move cursor
     vte.feed(b"\x1b[?1049h\x1b[2;10r\x1b[5;5HHello");
     assert!(vte.grid.is_alternate_screen());
-    assert_eq!(vte.grid.screen.scroll_top, 1);
-    assert_eq!(vte.grid.screen.scroll_bottom, 9);
-    assert_eq!(vte.grid.screen.cells[4 * 40 + 4].codepoint, 'H' as u32);
+    assert_eq!(vte.grid.scroll_top(), 1);
+    assert_eq!(vte.grid.scroll_bottom(), 9);
+    assert_eq!(vte.grid.cell(4, 4).codepoint, 'H' as u32);
 
     // Send RIS (\x1bc)
     vte.feed(b"\x1bc");
     assert!(!vte.grid.is_alternate_screen());
-    assert_eq!(vte.grid.screen.scroll_top, 0);
-    assert_eq!(vte.grid.screen.scroll_bottom, 19);
-    assert_eq!(vte.grid.cursor.pos.col, 0);
-    assert_eq!(vte.grid.cursor.pos.row, 0);
+    assert_eq!(vte.grid.scroll_top(), 0);
+    assert_eq!(vte.grid.scroll_bottom(), 19);
+    assert_eq!(vte.grid.cursor_col(), 0);
+    assert_eq!(vte.grid.cursor_row(), 0);
     // Cells should be cleared
-    assert_eq!(vte.grid.screen.cells[4 * 40 + 4].codepoint, 0);
+    assert_eq!(vte.grid.cell(4, 4).codepoint, 0);
 
     // Test DECSTR (\x1b[!p)
     vte.feed(b"\x1b[3;8r\x1b[?1h\x1b[10;15H");
-    assert_eq!(vte.grid.screen.scroll_top, 2);
-    assert_eq!(vte.grid.screen.scroll_bottom, 7);
-    assert_eq!(vte.grid.cursor.pos.row, 9);
-    assert_eq!(vte.grid.cursor.pos.col, 14);
+    assert_eq!(vte.grid.scroll_top(), 2);
+    assert_eq!(vte.grid.scroll_bottom(), 7);
+    assert_eq!(vte.grid.cursor_row(), 9);
+    assert_eq!(vte.grid.cursor_col(), 14);
     assert!(vte.grid.modes.cursor_key_mode());
 
     vte.feed(b"\x1b[!p");
-    assert_eq!(vte.grid.screen.scroll_top, 0);
-    assert_eq!(vte.grid.screen.scroll_bottom, 19);
+    assert_eq!(vte.grid.scroll_top(), 0);
+    assert_eq!(vte.grid.scroll_bottom(), 19);
     assert!(!vte.grid.modes.cursor_key_mode());
     // Cursor position must NOT be reset by DECSTR
-    assert_eq!(vte.grid.cursor.pos.row, 9);
-    assert_eq!(vte.grid.cursor.pos.col, 14);
+    assert_eq!(vte.grid.cursor_row(), 9);
+    assert_eq!(vte.grid.cursor_col(), 14);
 
     // Test ED 3 clears scrollback
     vte.scrollback.append_line(&vec![TerminalCell::default(); 40]);
@@ -323,48 +322,48 @@ fn test_vte_ris_and_decstr(mut vte: TestVte) {
 
     // Test DECSC (\x1b7) saves pen and DECRC (\x1b8) restores pen
     vte.feed(b"\x1b[31m\x1b7\x1b[32m");
-    assert_eq!(vte.grid.cursor.pen.fg, crate::term::pen::color::ansi(2)); // Green
+    assert_eq!(vte.grid.cursor_pen().fg, crate::term::pen::color::ansi(2)); // Green
     vte.feed(b"\x1b8");
-    assert_eq!(vte.grid.cursor.pen.fg, crate::term::pen::color::ansi(1)); // Red restored
+    assert_eq!(vte.grid.cursor_pen().fg, crate::term::pen::color::ansi(1)); // Red restored
 }
 
 #[rstest]
 fn test_alternate_screen_resize_and_restore_cleanliness(mut vte: TestVte) {
     // 1. Write in primary screen
     vte.feed(b"PrimaryLine1\r\nPrimaryLine2");
-    assert_eq!(vte.grid.screen.cells[0].codepoint, 'P' as u32);
-    assert_eq!(vte.grid.screen.cells[40].codepoint, 'P' as u32);
+    assert_eq!(vte.grid.cell(0, 0).codepoint, 'P' as u32);
+    assert_eq!(vte.grid.cell(1, 0).codepoint, 'P' as u32);
 
     // 2. Switch to alternate screen (?1049h)
     vte.feed(b"\x1b[?1049h");
     assert!(vte.grid.is_alternate_screen());
-    assert_eq!(vte.grid.screen.cells[0].codepoint, 0);
+    assert_eq!(vte.grid.cell(0, 0).codepoint, 0);
 
     // 3. Write in alternate screen (simulate nvtop/btop)
     vte.feed(b"NvtopGraphLine");
-    assert_eq!(vte.grid.screen.cells[0].codepoint, 'N' as u32);
+    assert_eq!(vte.grid.cell(0, 0).codepoint, 'N' as u32);
 
     // 4. Resize while in alternate screen from 40x20 to 60x30
     vte.resize(60, 30);
-    assert_eq!(vte.grid.screen.width, 60);
-    assert_eq!(vte.grid.screen.height, 30);
+    assert_eq!(vte.grid.width(), 60);
+    assert_eq!(vte.grid.height(), 30);
 
     // 5. Exit alternate screen (?1049l)
     vte.feed(b"\x1b[?1049l");
     assert!(!vte.grid.is_alternate_screen());
 
     // 6. Verify 2D coordinate preservation without memory skew:
-    // Row 0 col 0 should be 'P', row 1 col 0 should be 'P' (at index 1 * 60 = 60, NOT skewed at 40!)
-    assert_eq!(vte.grid.screen.cells[0].codepoint, 'P' as u32);
-    assert_eq!(vte.grid.screen.cells[60].codepoint, 'P' as u32);
-    assert_eq!(vte.grid.screen.cells[11].codepoint, '1' as u32);
-    assert_eq!(vte.grid.screen.cells[60 + 11].codepoint, '2' as u32);
+    // Row 0 col 0 should be 'P', row 1 col 0 should be 'P'
+    assert_eq!(vte.grid.cell(0, 0).codepoint, 'P' as u32);
+    assert_eq!(vte.grid.cell(1, 0).codepoint, 'P' as u32);
+    assert_eq!(vte.grid.cell(0, 11).codepoint, '1' as u32);
+    assert_eq!(vte.grid.cell(1, 11).codepoint, '2' as u32);
 
     // 7. Verify trailing cells are completely cleared to default (no nvtop graph leftovers)
     for r in 2..30 {
         for c in 0..60 {
             assert_eq!(
-                vte.grid.screen.cells[r * 60 + c].codepoint,
+                vte.grid.cell(r, c).codepoint,
                 0,
                 "Row {r} col {c} should be clean default",
             );
@@ -376,18 +375,18 @@ fn test_alternate_screen_resize_and_restore_cleanliness(mut vte: TestVte) {
 fn test_vte_wide_char_overwrite(mut vte: TestVte) {
     // Print a wide char at col 0: Korean '가' (codepoint 0xAC00)
     vte.feed("가".as_bytes());
-    assert_eq!(vte.grid.screen.cells[0].codepoint, 0xAC00);
-    assert_eq!(vte.grid.screen.cells[0].width, 2);
-    assert_eq!(vte.grid.screen.cells[1].width, 0);
-    assert_eq!(vte.grid.screen.cells[1].flags, 1); // Spacer
+    assert_eq!(vte.grid.cell(0, 0).codepoint, 0xAC00);
+    assert_eq!(vte.grid.cell(0, 0).width, 2);
+    assert_eq!(vte.grid.cell(0, 1).width, 0);
+    assert_eq!(vte.grid.cell(0, 1).flags, 1); // Spacer
 
     // Overwrite col 0 with single char 'X'
     vte.feed(b"\rX");
-    assert_eq!(vte.grid.screen.cells[0].codepoint, 'X' as u32);
-    assert_eq!(vte.grid.screen.cells[0].width, 1);
+    assert_eq!(vte.grid.cell(0, 0).codepoint, 'X' as u32);
+    assert_eq!(vte.grid.cell(0, 0).width, 1);
     // Spacer at col 1 must have been cleared!
-    assert_eq!(vte.grid.screen.cells[1].flags, 0);
-    assert_eq!(vte.grid.screen.cells[1].codepoint, 0);
+    assert_eq!(vte.grid.cell(0, 1).flags, 0);
+    assert_eq!(vte.grid.cell(0, 1).codepoint, 0);
 }
 
 #[rstest]
@@ -395,31 +394,31 @@ fn test_vte_sgr_empty_param_reset_and_bce(mut vte: TestVte) {
     // 1. Set TrueColor BG (e.g. #27272E) and reverse video
     vte.feed(b"\x1b[7;48;2;39;39;46m");
     assert_eq!(
-        vte.grid.cursor.pen.attr & crate::term::pen::attr::REVERSE,
+        vte.grid.cursor_pen().attr & crate::term::pen::attr::REVERSE,
         crate::term::pen::attr::REVERSE
     );
     assert_eq!(
-        vte.grid.cursor.pen.bg,
+        vte.grid.cursor_pen().bg,
         crate::term::pen::color::rgb(39, 39, 46)
     );
 
     // 2. Erase line (EL 0) should erase with active pen bg (BCE)
     vte.feed(b"\x1b[K");
     assert_eq!(
-        vte.grid.screen.cells[0].bg_color,
+        vte.grid.cell(0, 0).bg_color,
         crate::term::pen::color::rgb(39, 39, 46)
     );
 
     // 3. Reset via empty \x1b[m (omitted parameter)
     vte.feed(b"\x1b[m");
-    assert_eq!(vte.grid.cursor.pen, Pen::DEFAULT);
-    assert_eq!(vte.grid.cursor.pen.bg, 0x0000_0000);
-    assert_eq!(vte.grid.cursor.pen.attr, 0);
+    assert_eq!(vte.grid.cursor_pen(), Pen::DEFAULT);
+    assert_eq!(vte.grid.cursor_pen().bg, 0x0000_0000);
+    assert_eq!(vte.grid.cursor_pen().attr, 0);
 
     // 4. Following EL should erase with default background (0)
-    vte.grid.cursor.pos.col = 5;
+    vte.grid.set_cursor_pos(5, vte.grid.cursor_row());
     vte.feed(b"\x1b[K");
-    assert_eq!(vte.grid.screen.cells[5].bg_color, 0x0000_0000);
+    assert_eq!(vte.grid.cell(0, 5).bg_color, 0x0000_0000);
 }
 
 #[rstest]
@@ -436,9 +435,9 @@ fn test_vte_truecolor_colon_and_semicolon_syntax(
 ) {
     vte.feed(seq);
     let actual = if is_fg {
-        vte.grid.cursor.pen.fg
+        vte.grid.cursor_pen().fg
     } else {
-        vte.grid.cursor.pen.bg
+        vte.grid.cursor_pen().bg
     };
     assert_eq!(actual, expected);
 }
@@ -487,12 +486,12 @@ fn test_vte_xtgettcap_dcs_query(mut vte_pipe: TestVte) {
 fn test_vte_decom_origin_mode_and_right_margin_cpr(#[with(5, 10)] mut vte_pipe: TestVte) {
     // DECSTBM rows 3..=7 (1-based: 3;7) + DECOM (?6h) + CUP 1;1H
     vte_pipe.feed(b"\x1b[3;7r\x1b[?6h\x1b[1;1H");
-    assert_eq!(vte_pipe.grid.cursor.pos.row, 2);
-    assert_eq!(vte_pipe.grid.cursor.pos.col, 0);
+    assert_eq!(vte_pipe.grid.cursor_row(), 2);
+    assert_eq!(vte_pipe.grid.cursor_col(), 0);
 
     // CUP 99;1H must clamp to scroll_bottom (6)
     vte_pipe.feed(b"\x1b[99;1H");
-    assert_eq!(vte_pipe.grid.cursor.pos.row, 6);
+    assert_eq!(vte_pipe.grid.cursor_row(), 6);
 
     // Reset DECOM (?6l) and write 5 chars filling 5-col width, then query CPR
     vte_pipe.feed(b"\x1b[?6l\x1b[1;1HABCDE\x1b[6n");
@@ -651,7 +650,7 @@ fn test_vte_mode_2048_2031_996n_osc22_and_modify_other_keys(#[with(80, 24)] mut 
         &[HostEvent::PointerShape("pointer".into())]
     );
     assert_eq!(vte_pipe.grid.modes.modify_other_keys(), 2);
-    assert_eq!(vte_pipe.grid.cursor.pen, Pen::DEFAULT);
+    assert_eq!(vte_pipe.grid.cursor_pen(), Pen::DEFAULT);
 }
 
 #[rstest]
@@ -674,7 +673,7 @@ fn test_vte_sixel_dcs_and_mode_2027_grapheme_clustering(#[with(40, 10)] mut vte:
         vte.grid.extras.grapheme_pool()[c.codepoint as usize],
         "👨\u{200D}💻"
     );
-    assert_eq!(vte.grid.cursor.pos.col, 2); // Wide emoji = 2 cols, NOT 4
+    assert_eq!(vte.grid.cursor_col(), 2); // Wide emoji = 2 cols, NOT 4
 }
 
 #[rstest]
@@ -686,12 +685,12 @@ fn test_vertical_shrink_preserves_bottom_content_and_pushes_to_scrollback(
     }
     vte.feed(b"row-8");
     assert_eq!(vte.scrollback.head(), 0);
-    assert_eq!(vte.grid.cursor.pos.row, 8);
+    assert_eq!(vte.grid.cursor_row(), 8);
 
     // Shrink height from 10 to 5: cursor is on row 8, so 4 rows (row-0..row-3) must scroll into scrollback
     vte.resize(40, 5);
     assert_eq!(vte.scrollback.head(), 4);
-    assert_eq!(vte.grid.cursor.pos.row, 4);
+    assert_eq!(vte.grid.cursor_row(), 4);
 
     let sb0: String = vte
         .scrollback

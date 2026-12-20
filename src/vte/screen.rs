@@ -1,6 +1,8 @@
+use std::simd::prelude::SimdUint;
+
 use crate::layout::bsp::{GridPos, GridSize};
 use crate::term::cell::{TerminalCell, pair_closed_cols};
-use crate::term::cursor::CursorStyle;
+use crate::term::cursor::{CursorShape, CursorStyle};
 use crate::term::pen::Pen;
 use crate::term::ring::Buffer;
 
@@ -88,21 +90,21 @@ pub fn map_dec_special_graphics(c: char) -> char {
 
 #[derive(Clone, Debug)]
 pub struct SavedPrimaryGrid {
-    pub cells: Vec<TerminalCell>,
-    pub size: GridSize,
-    pub cursor: GridPos,
+    cells: Vec<TerminalCell>,
+    size: GridSize,
+    cursor: GridPos,
 }
 
 /// Visible cell matrix, scroll region bounds, row indirection, and wide-char row tracking.
 pub struct ScreenBuffer {
-    pub(super) cells: Vec<TerminalCell>,
-    pub(super) width: usize,
-    pub(super) height: usize,
-    pub(super) row_map: Vec<usize>,
-    pub(super) scroll_top: usize,
-    pub(super) scroll_bottom: usize,
-    pub(super) has_wide_chars: bool,
-    pub(super) wide_row_mask: [u64; 4],
+    cells: Vec<TerminalCell>,
+    width: usize,
+    height: usize,
+    row_map: Vec<usize>,
+    scroll_top: usize,
+    scroll_bottom: usize,
+    has_wide_chars: bool,
+    wide_row_mask: [u64; 4],
 }
 
 impl ScreenBuffer {
@@ -118,6 +120,402 @@ impl ScreenBuffer {
             has_wide_chars: false,
             wide_row_mask: [0; 4],
         }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn width(&self) -> usize {
+        self.width
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn height(&self) -> usize {
+        self.height
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn last_col(&self) -> usize {
+        self.width.saturating_sub(1)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn last_row(&self) -> usize {
+        self.height.saturating_sub(1)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn scroll_top(&self) -> usize {
+        self.scroll_top
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn scroll_bottom(&self) -> usize {
+        self.scroll_bottom
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn scroll_region(&self) -> (usize, usize) {
+        (self.scroll_top, self.scroll_bottom)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn has_wide_chars(&self) -> bool {
+        self.has_wide_chars
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn phys_row(&self, row: usize) -> usize {
+        self.row_map[row]
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn row_map(&self) -> &[usize] {
+        &self.row_map
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn clamp_col(&self, col: usize) -> usize {
+        col.min(self.last_col())
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn clamp_row(&self, row: usize) -> usize {
+        row.min(self.last_row())
+    }
+
+    /// Resolves a 1-based cursor row parameter against active DEC origin mode.
+    #[inline]
+    #[must_use]
+    pub fn resolve_row(&self, row_1based: usize, origin_mode: bool) -> usize {
+        let zero_based = row_1based.saturating_sub(1);
+        if origin_mode {
+            (self.scroll_top + zero_based).min(self.scroll_bottom)
+        } else {
+            zero_based.min(self.last_row())
+        }
+    }
+
+    /// Resolves a 1-based cursor column parameter within visible columns.
+    #[inline]
+    #[must_use]
+    pub fn resolve_col(&self, col_1based: usize) -> usize {
+        col_1based.saturating_sub(1).min(self.last_col())
+    }
+
+    /// Updates DECSTBM scroll bounds from 1-based parameters (`0` bottom resets to last row).
+    pub fn set_scroll_region(&mut self, top_1based: usize, bot_1based: usize) {
+        let last = self.last_row();
+        let top = top_1based.saturating_sub(1).min(last);
+        let bot = if bot_1based == 0 {
+            last
+        } else {
+            bot_1based.saturating_sub(1)
+        }
+        .min(last);
+        if top < bot {
+            self.scroll_top = top;
+            self.scroll_bottom = bot;
+        } else {
+            self.reset_scroll_region();
+        }
+    }
+
+    #[inline]
+    pub fn reset_scroll_region(&mut self) {
+        self.scroll_top = 0;
+        self.scroll_bottom = self.last_row();
+    }
+
+    #[inline]
+    pub(super) fn rotate_up(&mut self, top: usize, bottom: usize, n: usize) {
+        self.row_map[top..=bottom].rotate_left(n);
+    }
+
+    #[inline]
+    pub(super) fn rotate_down(&mut self, top: usize, bottom: usize, n: usize) {
+        self.row_map[top..=bottom].rotate_right(n);
+    }
+
+    #[inline]
+    pub fn clear(&mut self, fill: TerminalCell) {
+        self.cells.fill(fill);
+        self.reset_row_map();
+        self.clear_all_wide();
+    }
+
+    pub(super) fn snapshot(&mut self, cursor: GridPos) -> SavedPrimaryGrid {
+        self.normalize_rows();
+        SavedPrimaryGrid {
+            cells: self.cells.clone(),
+            size: self.size(),
+            cursor,
+        }
+    }
+
+    pub(super) fn restore_snapshot(&mut self, primary: &SavedPrimaryGrid) -> GridPos {
+        self.cells.fill(TerminalCell::default());
+        let copy_w = primary.size.width.min(self.width);
+        let copy_h = primary.size.height.min(self.height);
+        for r in 0..copy_h {
+            let src_start = r * primary.size.width;
+            let dst_start = r * self.width;
+            self.cells[dst_start..dst_start + copy_w]
+                .copy_from_slice(&primary.cells[src_start..src_start + copy_w]);
+        }
+        self.reset_row_map();
+        self.clear_all_wide();
+        self.size().clamp_pos(primary.cursor)
+    }
+
+    #[inline]
+    pub(super) fn try_append_grapheme(
+        &mut self,
+        extras: &mut super::extras::CellExtras,
+        c: char,
+    ) -> bool {
+        extras.try_append_grapheme(&mut self.cells, self.width, c)
+    }
+
+    /// Writes `chunk` of 7-bit ASCII bytes starting at `(row, start_col)`, breaking
+    /// wide pairs only when the target span overlaps existing wide cells/extras.
+    pub(super) fn write_ascii_slice(
+        &mut self,
+        row: usize,
+        start_col: usize,
+        chunk: &[u8],
+        template: TerminalCell,
+    ) -> bool {
+        let start_idx = self.row_start(row) + start_col;
+        let to_write = chunk.len();
+        let end_idx = start_idx + to_write;
+        if end_idx > self.cells.len() {
+            return false;
+        }
+        let has_wide = self.is_row_wide(row) && {
+            (start_idx > 0 && self.cells[start_idx].is_wide_spacer())
+                || (end_idx < self.cells.len() && self.cells[end_idx - 1].width == 2)
+                || self.cells[start_idx..end_idx]
+                    .iter()
+                    .any(|c| c.flags != 0 || c.width > 1)
+        };
+
+        if has_wide {
+            for (offset, &b) in chunk.iter().enumerate() {
+                let cell_idx = start_idx + offset;
+                self.break_pair_at(cell_idx);
+                let mut cell = template;
+                cell.codepoint = u32::from(b);
+                self.cells[cell_idx] = cell;
+            }
+        } else {
+            let mut cell = template;
+            let mut offset = 0;
+            let dst = &mut self.cells[start_idx..end_idx];
+            while offset + 4 <= to_write {
+                let cps =
+                    std::simd::Simd::<u8, 4>::from_slice(&chunk[offset..offset + 4]).cast::<u32>();
+                let mut c0 = cell;
+                let mut c1 = cell;
+                let mut c2 = cell;
+                let mut c3 = cell;
+                c0.codepoint = cps[0];
+                c1.codepoint = cps[1];
+                c2.codepoint = cps[2];
+                c3.codepoint = cps[3];
+                dst[offset] = c0;
+                dst[offset + 1] = c1;
+                dst[offset + 2] = c2;
+                dst[offset + 3] = c3;
+                offset += 4;
+            }
+            while offset < to_write {
+                cell.codepoint = u32::from(chunk[offset]);
+                dst[offset] = cell;
+                offset += 1;
+            }
+        }
+        true
+    }
+
+    #[inline]
+    pub(super) fn stamp_ascii_if_plain(
+        &mut self,
+        row: usize,
+        col: usize,
+        cell: TerminalCell,
+    ) -> bool {
+        if row >= self.height || col + 1 >= self.width {
+            return false;
+        }
+        let idx = self.row_start(row) + col;
+        let Some(existing) = self.cells.get(idx) else {
+            return false;
+        };
+        if existing.flags == 0 && existing.width <= 1 {
+            self.cells[idx] = cell;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Writes one printable cell (single-width or 2-column wide pair) at `(row, col)`.
+    #[inline]
+    pub(super) fn write_printed_cell(
+        &mut self,
+        row: usize,
+        col: usize,
+        mut cell: TerminalCell,
+        char_w: usize,
+    ) -> bool {
+        if row >= self.height || col >= self.width {
+            return false;
+        }
+        let idx = self.row_start(row) + col;
+        if idx >= self.cells.len() {
+            return false;
+        }
+        if char_w == 2 {
+            if self.place_wide_pair(idx, cell) {
+                self.mark_row_wide(row);
+            } else {
+                // Degenerate 1-column row: plain overwrite fallback.
+                self.break_pair_at(idx);
+                cell.width = 1;
+                self.cells[idx] = cell;
+            }
+        } else {
+            // Wipe the whole old pair when a wide primary or spacer sits here.
+            self.break_pair_at(idx);
+            self.cells[idx] = cell;
+        }
+        true
+    }
+
+    /// Writes one single-width or 2-column wide pair inside a UTF-8 row chunk.
+    #[inline]
+    pub(super) fn write_utf8_cell(
+        &mut self,
+        row: usize,
+        col: usize,
+        mut cell: TerminalCell,
+        wide: bool,
+        row_wide: &mut bool,
+    ) -> bool {
+        if wide {
+            cell.width = 2;
+            if self.place_wide_pair_at(row, col, cell) {
+                self.mark_row_wide(row);
+                *row_wide = true;
+                return true;
+            }
+            return false;
+        }
+        cell.width = 1;
+        if *row_wide {
+            self.break_pair_at_col(row, col);
+        }
+        let idx = self.row_start(row) + col;
+        self.cells[idx] = cell;
+        true
+    }
+
+    /// Clears a single trailing cell left behind when a wide character wraps past the right margin.
+    #[inline]
+    pub(super) fn clear_cell_if_in_bounds(&mut self, row: usize, col: usize) -> bool {
+        if row >= self.height || col >= self.width {
+            return false;
+        }
+        let idx = self.row_start(row) + col;
+        if let Some(cell) = self.cells.get_mut(idx) {
+            *cell = TerminalCell::default();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Widens the base cell at `(row, base_col)` into a 2-column VS16 pair if eligible.
+    #[inline]
+    pub(super) fn promote_vs16(&mut self, row: usize, base_col: usize) -> bool {
+        if row >= self.height {
+            return false;
+        }
+        let idx = self.row_start(row) + base_col;
+        if let Some(base) = self.cells.get(idx).copied()
+            && vs16_promotes(&base)
+            && self.place_wide_pair(idx, base)
+        {
+            self.mark_row_wide(row);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Deletes `n` pair-aligned characters starting at `start_col` (`DCH`), returning
+    /// the pair-snapped column if within row bounds.
+    pub(super) fn delete_chars(
+        &mut self,
+        row: usize,
+        start_col: usize,
+        n: usize,
+        empty: TerminalCell,
+    ) -> Option<usize> {
+        let cur = self.snap_col_to_pair_start(row, start_col);
+        if row >= self.height || cur >= self.width {
+            return None;
+        }
+        let row_start = self.row_start(row);
+        let mut shift = n.min(self.width - cur);
+        if cur + shift < self.width && self.is_spacer_at(row, cur + shift) {
+            shift += 1;
+        }
+        let src = row_start + cur + shift;
+        let dst = row_start + cur;
+        let count = self.width - cur - shift;
+        if count > 0 {
+            self.cells.copy_within(src..src + count, dst);
+        }
+        self.cells[dst + count..row_start + self.width].fill(empty);
+        Some(cur)
+    }
+
+    /// Inserts `n` pair-aligned blank characters starting at `start_col` (`ICH`),
+    /// returning the pair-snapped column if within row bounds.
+    pub(super) fn insert_chars(
+        &mut self,
+        row: usize,
+        start_col: usize,
+        n: usize,
+        empty: TerminalCell,
+    ) -> Option<usize> {
+        let cur = self.snap_col_to_pair_start(row, start_col);
+        if row >= self.height || cur >= self.width {
+            return None;
+        }
+        let row_start = self.row_start(row);
+        let shift = n.min(self.width - cur);
+        let count = self.width - cur - shift;
+        let src = row_start + cur;
+        let dst = row_start + cur + shift;
+        if count > 0 {
+            self.cells.copy_within(src..src + count, dst);
+            self.truncate_row_edge(row);
+        }
+        self.cells[src..src + shift].fill(empty);
+        Some(cur)
     }
 
     #[inline]
@@ -402,17 +800,18 @@ impl ScreenBuffer {
     pub fn resize(
         &mut self,
         new_size: GridSize,
-        cursor: &mut GridPos,
+        cursor: &mut CursorState,
         scrollback: Option<&mut Buffer>,
     ) -> usize {
         self.normalize_rows();
         let mut size = self.size();
+        let mut pos = cursor.pos();
         let scroll_off =
-            Self::resize_matrix(&mut self.cells, &mut size, cursor, new_size, scrollback);
+            Self::resize_matrix(&mut self.cells, &mut size, &mut pos, new_size, scrollback);
+        cursor.set_pos(pos);
         self.width = size.width;
         self.height = size.height;
-        self.scroll_top = 0;
-        self.scroll_bottom = size.height.saturating_sub(1);
+        self.reset_scroll_region();
         self.reset_row_map();
         self.clear_all_wide();
         for r in 0..self.height {
@@ -426,11 +825,11 @@ impl ScreenBuffer {
 
 /// Active cursor coordinates, DECSCUSR style, active SGR pen, and DECSC/DECRC saved state.
 pub struct CursorState {
-    pub(super) pos: GridPos,
-    pub(super) style: CursorStyle,
-    pub(super) pen: Pen,
-    pub(super) saved_pos: GridPos,
-    pub(super) saved_pen: Pen,
+    pos: GridPos,
+    style: CursorStyle,
+    pen: Pen,
+    saved_pos: GridPos,
+    saved_pen: Pen,
 }
 
 impl Default for CursorState {
@@ -446,6 +845,159 @@ impl Default for CursorState {
 }
 
 impl CursorState {
+    #[inline]
+    #[must_use]
+    pub const fn pos(&self) -> GridPos {
+        self.pos
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn col(&self) -> usize {
+        self.pos.col
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn row(&self) -> usize {
+        self.pos.row
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn style(&self) -> CursorStyle {
+        self.style
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_visible(&self) -> bool {
+        self.style.visible
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn pen(&self) -> Pen {
+        self.pen
+    }
+
+    #[inline]
+    pub fn pen_mut(&mut self) -> &mut Pen {
+        &mut self.pen
+    }
+
+    #[inline]
+    pub fn set_col(&mut self, col: usize) {
+        self.pos.col = col;
+    }
+
+    #[inline]
+    pub fn set_row(&mut self, row: usize) {
+        self.pos.row = row;
+    }
+
+    #[inline]
+    pub fn set_pos(&mut self, pos: GridPos) {
+        self.pos = pos;
+    }
+
+    #[inline]
+    pub fn reset_pos(&mut self) {
+        self.pos = GridPos::ZERO;
+    }
+
+    #[inline]
+    pub fn set_visible(&mut self, visible: bool) {
+        self.style.visible = visible;
+    }
+
+    #[inline]
+    pub fn set_style(&mut self, shape: CursorShape, blink: bool) {
+        self.style.shape = shape;
+        self.style.deccsusr_blink = blink;
+    }
+
+    #[inline]
+    pub fn advance_col(&mut self, delta: usize) {
+        self.pos.col += delta;
+    }
+
+    #[inline]
+    pub fn advance_row(&mut self, delta: usize) {
+        self.pos.row += delta;
+    }
+
+    #[inline]
+    pub fn carriage_return(&mut self) {
+        self.pos.col = 0;
+    }
+
+    #[inline]
+    pub fn backspace(&mut self) {
+        self.pos.col = self.pos.col.saturating_sub(1);
+    }
+
+    #[inline]
+    pub fn clamp_row(&mut self, height: usize) {
+        if self.pos.row >= height {
+            self.pos.row = height.saturating_sub(1);
+        }
+    }
+
+    #[inline]
+    pub fn up(&mut self, n: usize) {
+        self.pos.row = self.pos.row.saturating_sub(n.max(1));
+    }
+
+    #[inline]
+    pub fn down(&mut self, n: usize, last_row: usize) {
+        self.pos.row = (self.pos.row + n.max(1)).min(last_row);
+    }
+
+    #[inline]
+    pub fn forward(&mut self, n: usize, last_col: usize) {
+        self.pos.col = (self.pos.col + n.max(1)).min(last_col);
+    }
+
+    #[inline]
+    pub fn back(&mut self, n: usize, last_col: usize) {
+        self.pos.col = self.pos.col.min(last_col).saturating_sub(n.max(1));
+    }
+
+    #[inline]
+    pub fn tab_forward(&mut self, n: usize, last_col: usize) {
+        const TAB_WIDTH: usize = 8;
+        for _ in 0..n.max(1) {
+            let next = ((self.pos.col / TAB_WIDTH) + 1) * TAB_WIDTH;
+            self.pos.col = next.min(last_col);
+        }
+    }
+
+    #[inline]
+    pub fn tab_back(&mut self, n: usize) {
+        const TAB_WIDTH: usize = 8;
+        for _ in 0..n.max(1) {
+            if self.pos.col > 0 {
+                self.pos.col = ((self.pos.col - 1) / TAB_WIDTH) * TAB_WIDTH;
+            }
+        }
+    }
+
+    /// 1-based `(row, col)` formatted for CPR (`DSR 6n`).
+    #[inline]
+    #[must_use]
+    pub fn cpr_coords(&self, last_col: usize) -> (usize, usize) {
+        (self.pos.row + 1, self.pos.col.min(last_col) + 1)
+    }
+
+    pub fn soft_reset(&mut self) {
+        // Cursor position is NOT changed by DECSTR per VT510 specification.
+        self.saved_pos = GridPos::ZERO;
+        self.saved_pen = Pen::DEFAULT;
+        self.pen = Pen::DEFAULT;
+        self.style = CursorStyle::DEFAULT;
+    }
+
     pub fn reset(&mut self) {
         *self = Self::default();
     }
@@ -465,9 +1017,9 @@ impl CursorState {
 
 /// Active G0/G1 character set selection (`ESC (`, `ESC )`, `SO`/`SI`).
 pub struct CharsetState {
-    pub(super) g0: Charset,
-    pub(super) g1: Charset,
-    pub(super) active: u8,
+    g0: Charset,
+    g1: Charset,
+    active: u8,
 }
 
 impl Default for CharsetState {
@@ -489,6 +1041,36 @@ impl CharsetState {
         } else {
             self.g1 == Charset::Ascii
         }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn map_char(&self, c: char) -> char {
+        let active_cs = if self.active == 0 { self.g0 } else { self.g1 };
+        if active_cs == Charset::DecSpecialGraphics {
+            map_dec_special_graphics(c)
+        } else {
+            c
+        }
+    }
+
+    #[inline]
+    pub fn set_slot_from_byte(&mut self, slot: u8, byte: u8) {
+        let cs = if byte == b'0' {
+            Charset::DecSpecialGraphics
+        } else {
+            Charset::Ascii
+        };
+        if slot == 0 {
+            self.g0 = cs;
+        } else {
+            self.g1 = cs;
+        }
+    }
+
+    #[inline]
+    pub fn set_active(&mut self, active: u8) {
+        self.active = active;
     }
 
     pub fn reset(&mut self) {
@@ -513,6 +1095,7 @@ impl ScreenMode {
         matches!(self, Self::Alternate(_))
     }
 
+    /// Cursor pointer to mutable `pos` isn't needed externally; alt screen resize passes a snapshot cursor.
     pub fn resize_saved(&mut self, new_size: GridSize, scrollback: &mut Buffer) {
         if let Self::Alternate(primary) = self {
             ScreenBuffer::resize_matrix(

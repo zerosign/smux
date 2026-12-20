@@ -396,7 +396,7 @@ pub(super) struct OscHandler<'a, R: ReplySink> {
 
 impl<R: ReplySink> OscHandler<'_, R> {
     fn sync_pen_flags(&mut self) {
-        self.cursor.pen.sync_template(self.extras.pen_flags());
+        self.cursor.pen_mut().sync_template(self.extras.pen_flags());
     }
 
     fn dispatch_osc9(&mut self, payload: &[u8]) {
@@ -453,7 +453,7 @@ impl<R: ReplySink> OscHandler<'_, R> {
         if self.host.semantic_prompts.len() >= 256 {
             self.host.semantic_prompts.remove(0);
         }
-        let abs_row = self.scrollback_head + self.cursor.pos.row;
+        let abs_row = self.scrollback_head + self.cursor.row();
         self.host.semantic_prompts.push((abs_row, kind, exit_code));
     }
 
@@ -591,7 +591,7 @@ impl<R: ReplySink> OscHandler<'_, R> {
             }
             11 if payload == b"?" => {
                 let (r, g, b) =
-                    crate::term::pen::color::unpack_rgb(self.cursor.pen.bg).unwrap_or((0, 0, 0));
+                    crate::term::pen::color::unpack_rgb(self.cursor.pen().bg).unwrap_or((0, 0, 0));
                 let response =
                     format!("\x1b]11;rgb:{r:02x}{r:02x}/{g:02x}{g:02x}/{b:02x}{b:02x}\x1b\\");
                 self.reply.write_reply(response.as_bytes());

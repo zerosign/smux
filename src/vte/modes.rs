@@ -2,7 +2,7 @@ use crate::term::cell::TerminalCell;
 
 use super::ReplySink;
 use super::host::HostBridge;
-use super::screen::{CursorState, SavedPrimaryGrid, ScreenBuffer, ScreenMode};
+use super::screen::{CursorState, ScreenBuffer, ScreenMode};
 
 pub(super) mod mode_bits {
     pub(crate) const MOUSE_REPORTING: u32 = 1 << 0;
@@ -352,24 +352,16 @@ pub(super) struct ModeHandler<'a, R: ReplySink, V: super::VteViewport> {
 
 impl<R: ReplySink, V: super::VteViewport> ModeHandler<'_, R, V> {
     fn clear_active_screen(&mut self) {
-        self.screen.cells.fill(TerminalCell::default());
-        self.cursor.pos.col = 0;
-        self.cursor.pos.row = 0;
-        self.screen.reset_row_map();
-        self.screen.clear_all_wide();
-        self.viewport.mark_all(self.screen.height);
+        self.screen.clear(TerminalCell::default());
+        self.cursor.reset_pos();
+        self.viewport.mark_all(self.screen.height());
         self.host.clear_pixels();
     }
 
     fn enter_alt_screen(&mut self, clear_if_already_active: bool) {
         match self.alt {
             ScreenMode::Primary => {
-                self.screen.normalize_rows();
-                *self.alt = ScreenMode::Alternate(Box::new(SavedPrimaryGrid {
-                    cells: self.screen.cells.clone(),
-                    size: self.screen.size(),
-                    cursor: self.cursor.pos,
-                }));
+                *self.alt = ScreenMode::Alternate(Box::new(self.screen.snapshot(self.cursor.pos())));
                 self.clear_active_screen();
             }
             ScreenMode::Alternate(_) if clear_if_already_active => {
@@ -383,29 +375,17 @@ impl<R: ReplySink, V: super::VteViewport> ModeHandler<'_, R, V> {
         let ScreenMode::Alternate(primary) = std::mem::take(self.alt) else {
             return;
         };
-        let target_w = self.screen.width;
-        let target_h = self.screen.height;
-        self.screen.cells.fill(TerminalCell::default());
-        let copy_w = primary.size.width.min(target_w);
-        let copy_h = primary.size.height.min(target_h);
-        for r in 0..copy_h {
-            let src_start = r * primary.size.width;
-            let dst_start = r * target_w;
-            self.screen.cells[dst_start..dst_start + copy_w]
-                .copy_from_slice(&primary.cells[src_start..src_start + copy_w]);
-        }
-        self.cursor.pos = self.screen.size().clamp_pos(primary.cursor);
-        self.viewport.sync_cursor(self.cursor.pos);
-        self.screen.reset_row_map();
-        self.screen.clear_all_wide();
-        self.viewport.mark_all(self.screen.height);
+        let pos = self.screen.restore_snapshot(&primary);
+        self.cursor.set_pos(pos);
+        self.viewport.sync_cursor(pos);
+        self.viewport.mark_all(self.screen.height());
         self.host.clear_pixels();
     }
 
     pub(super) fn set_dec_mode(&mut self, mode: u16, enable: bool) {
         match mode {
             25 => {
-                self.cursor.style.visible = enable;
+                self.cursor.set_visible(enable);
                 return;
             }
             1049 | 1047 | 47 => {
@@ -427,11 +407,16 @@ impl<R: ReplySink, V: super::VteViewport> ModeHandler<'_, R, V> {
         // Mode-specific side effects
         match mode {
             6 => {
-                self.cursor.pos.col = 0;
-                self.cursor.pos.row = if enable { self.screen.scroll_top } else { 0 };
+                self.cursor.carriage_return();
+                self.cursor
+                    .set_row(if enable { self.screen.scroll_top() } else { 0 });
             }
             2048 if enable => {
-                let seq = format!("\x1b[48;{};{};0;0t", self.screen.height, self.screen.width);
+                let seq = format!(
+                    "\x1b[48;{};{};0;0t",
+                    self.screen.height(),
+                    self.screen.width()
+                );
                 self.reply.write_reply(seq.as_bytes());
             }
             _ => {}

@@ -1,10 +1,8 @@
-use crate::layout::geom::{cells, param};
+use crate::layout::geom::param;
 use crate::parser::{CsiParams, TerminalHandler};
-use crate::term::cursor::CursorStyle;
-use crate::term::pen::Pen;
+use crate::term::cursor::CursorShape;
 
 use super::modes::TerminalModes;
-use super::screen::Charset;
 use super::sgr::SgrHandler;
 use super::{VteDispatcher, VteViewport};
 
@@ -12,229 +10,66 @@ impl<V: VteViewport> VteDispatcher<'_, V> {
     fn cursor_motion(&mut self, params: &CsiParams, action: u8) -> bool {
         match action {
             // Cursor Position (CUP / HVP)
-            b'H' | b'f' => {
-                let row = params.get(0, 1) as usize;
-                let col = params.get(1, 1) as usize;
-                self.grid.cursor.pos.row = if self.grid.modes.origin_mode() {
-                    (self.grid.screen.scroll_top + row.saturating_sub(1))
-                        .min(self.grid.screen.scroll_bottom)
-                } else {
-                    (row.saturating_sub(1)).min(self.grid.screen.height.saturating_sub(1))
-                };
-                self.grid.cursor.pos.col =
-                    (col.saturating_sub(1)).min(self.grid.screen.width.saturating_sub(1));
-                self.sync_cursor();
-            }
+            b'H' | b'f' => self
+                .grid
+                .move_to(params.get(0, 1) as usize, params.get(1, 1) as usize),
             // Cursor Up (CUU)
-            b'A' => {
-                let n = params.get(0, 1) as usize;
-                self.grid.cursor.pos.row = self.grid.cursor.pos.row.saturating_sub(n.max(1));
-                self.sync_cursor();
-            }
+            b'A' => self.grid.cursor_up(params.get(0, 1) as usize),
             // Cursor Down (CUD) / VPR
-            b'B' | b'e' => {
-                let n = params.get(0, 1) as usize;
-                self.grid.cursor.pos.row = (self.grid.cursor.pos.row + n.max(1))
-                    .min(self.grid.screen.height.saturating_sub(1));
-                self.sync_cursor();
-            }
+            b'B' | b'e' => self.grid.cursor_down(params.get(0, 1) as usize),
             // Cursor Forward (CUF) / HPR
-            b'C' | b'a' => {
-                let n = params.get(0, 1) as usize;
-                self.grid.cursor.pos.col = (self.grid.cursor.pos.col + n.max(1))
-                    .min(self.grid.screen.width.saturating_sub(1));
-                self.sync_cursor();
-            }
+            b'C' | b'a' => self.grid.cursor_forward(params.get(0, 1) as usize),
             // Cursor Back (CUB)
-            b'D' => {
-                let n = params.get(0, 1) as usize;
-                let clamped = self
-                    .grid
-                    .cursor
-                    .pos
-                    .col
-                    .min(self.grid.screen.width.saturating_sub(1));
-                self.grid.cursor.pos.col = clamped.saturating_sub(n.max(1));
-                self.sync_cursor();
-            }
+            b'D' => self.grid.cursor_back(params.get(0, 1) as usize),
             // Cursor Next Line (CNL)
-            b'E' => {
-                let n = params.get(0, 1) as usize;
-                self.grid.cursor.pos.col = 0;
-                self.grid.cursor.pos.row = (self.grid.cursor.pos.row + n.max(1))
-                    .min(self.grid.screen.height.saturating_sub(1));
-                self.sync_cursor();
-            }
+            b'E' => self.grid.next_line(params.get(0, 1) as usize),
             // Cursor Preceding Line (CPL)
-            b'F' => {
-                let n = params.get(0, 1) as usize;
-                self.grid.cursor.pos.col = 0;
-                self.grid.cursor.pos.row = self.grid.cursor.pos.row.saturating_sub(n.max(1));
-                self.sync_cursor();
-            }
+            b'F' => self.grid.prev_line(params.get(0, 1) as usize),
             // Cursor Character Absolute (CHA) / HPA
-            b'G' | b'\x60' => {
-                let col = params.get(0, 1) as usize;
-                self.grid.cursor.pos.col = col
-                    .saturating_sub(1)
-                    .min(self.grid.screen.width.saturating_sub(1));
-                self.sync_cursor();
-            }
+            b'G' | b'\x60' => self.grid.move_to_col(params.get(0, 1) as usize),
             // Line Position Absolute (VPA)
-            b'd' => {
-                let row = params.get(0, 1) as usize;
-                self.grid.cursor.pos.row = if self.grid.modes.origin_mode() {
-                    (self.grid.screen.scroll_top + row.saturating_sub(1))
-                        .min(self.grid.screen.scroll_bottom)
-                } else {
-                    row.saturating_sub(1)
-                        .min(self.grid.screen.height.saturating_sub(1))
-                };
-                self.sync_cursor();
-            }
+            b'd' => self.grid.move_to_row(params.get(0, 1) as usize),
             // Cursor Forward Tabulation (CHT)
-            b'I' => {
-                let n = (params.get(0, 1) as usize).max(1);
-                let tab_stops = 8;
-                for _ in 0..n {
-                    let cur = self.grid.cursor.pos.col;
-                    let next = ((cur / tab_stops) + 1) * tab_stops;
-                    self.grid.cursor.pos.col = next.min(self.grid.screen.width.saturating_sub(1));
-                }
-                self.sync_cursor();
-            }
+            b'I' => self.grid.tab_forward(params.get(0, 1) as usize),
             // Cursor Backward Tabulation (CBT)
-            b'Z' => {
-                let n = (params.get(0, 1) as usize).max(1);
-                let tab_stops = 8;
-                for _ in 0..n {
-                    let cur = self.grid.cursor.pos.col;
-                    if cur > 0 {
-                        self.grid.cursor.pos.col = ((cur - 1) / tab_stops) * tab_stops;
-                    }
-                }
-                self.sync_cursor();
-            }
+            b'Z' => self.grid.tab_back(params.get(0, 1) as usize),
             _ => return false,
         }
         true
     }
 
-    fn erase_in_display(&mut self, mode: u16) {
-        let w = self.grid.screen.width;
-        let h = self.grid.screen.height;
-        let cur_row = self.grid.cursor.pos.row;
-        let cur_col = self.grid.cursor.pos.col;
-        match mode {
-            0 => {
-                self.grid.erase_row_cols(cur_row, cur_col..w, self.viewport);
-                for r in (cur_row + 1)..h {
-                    self.grid.erase_row_cols(r, 0..w, self.viewport);
-                }
-            }
-            1 => {
-                for r in 0..cur_row {
-                    self.grid.erase_row_cols(r, 0..w, self.viewport);
-                }
-                self.grid
-                    .erase_row_cols(cur_row, 0..(cur_col + 1), self.viewport);
-            }
-            2 => {
-                let empty = self.grid.erase_cell();
-                self.grid.reset_row_map();
-                self.grid.screen.cells.fill(empty);
-                self.grid.extras.clear_screen_cells();
-                self.grid.clear_all_wide();
-                self.viewport.mark_all(h);
-            }
-            3 => self.scrollback.clear(),
-            _ => {}
-        }
-    }
-
     fn erase_and_scroll(&mut self, params: &CsiParams, is_private: bool, action: u8) -> bool {
         match action {
             // Erase in Display (ED)
-            b'J' => self.erase_in_display(params.get(0, 0)),
+            b'J' => self
+                .grid
+                .erase_display(params.get(0, 0), self.scrollback, self.viewport),
             // Erase in Line (EL)
-            b'K' => {
-                let w = self.grid.screen.width;
-                let cur_row = self.grid.cursor.pos.row;
-                let cur_col = self.grid.cursor.pos.col.min(w.saturating_sub(1));
-                match params.get(0, 0) {
-                    0 => self.grid.erase_row_cols(cur_row, cur_col..w, self.viewport),
-                    1 => self
-                        .grid
-                        .erase_row_cols(cur_row, 0..(cur_col + 1), self.viewport),
-                    2 => self.grid.erase_row_cols(cur_row, 0..w, self.viewport),
-                    _ => {}
-                }
-            }
+            b'K' => self.grid.erase_line(params.get(0, 0), self.viewport),
             // Set Scrolling Region (DECSTBM)
-            b'r' if !is_private => {
-                let top = params.get(0, 1) as usize;
-                let bot = params.get(1, cells(self.grid.screen.height)) as usize;
-                let top = if top == 0 { 0 } else { top.saturating_sub(1) }
-                    .min(self.grid.screen.height.saturating_sub(1));
-                let bot = if bot == 0 {
-                    self.grid.screen.height.saturating_sub(1)
-                } else {
-                    bot.saturating_sub(1)
-                }
-                .min(self.grid.screen.height.saturating_sub(1));
-                if top < bot {
-                    self.grid.screen.scroll_top = top;
-                    self.grid.screen.scroll_bottom = bot;
-                } else {
-                    self.grid.screen.scroll_top = 0;
-                    self.grid.screen.scroll_bottom = self.grid.screen.height.saturating_sub(1);
-                }
-                self.grid.cursor.pos.row = 0;
-                self.grid.cursor.pos.col = 0;
-                self.sync_cursor();
-            }
+            b'r' if !is_private => self
+                .grid
+                .set_scroll_region(params.get(0, 1) as usize, params.get(1, 0) as usize),
             // Scroll Up (SU)
-            b'S' => {
-                let n = params.get(0, 1) as usize;
-                let top = self.grid.screen.scroll_top;
-                let bot = self.grid.screen.scroll_bottom;
-                self.grid
-                    .scroll_up_region(top, bot, n.max(1), self.scrollback, self.viewport);
-            }
+            b'S' => self
+                .grid
+                .scroll_up(params.get(0, 1) as usize, self.scrollback, self.viewport),
             // Scroll Down (SD)
-            b'T' => {
-                let n = params.get(0, 1) as usize;
-                let top = self.grid.screen.scroll_top;
-                let bot = self.grid.screen.scroll_bottom;
-                self.grid
-                    .scroll_down_region(top, bot, n.max(1), self.viewport);
-            }
+            b'T' => self
+                .grid
+                .scroll_down(params.get(0, 1) as usize, self.viewport),
             // Insert Line (IL)
-            b'L' => {
-                let n = (params.get(0, 1) as usize).max(1);
-                let cur = self.grid.cursor.pos.row;
-                if cur >= self.grid.screen.scroll_top && cur <= self.grid.screen.scroll_bottom {
-                    let bot = self.grid.screen.scroll_bottom;
-                    self.grid.scroll_down_region(cur, bot, n, self.viewport);
-                }
-            }
+            b'L' => self
+                .grid
+                .insert_lines(params.get(0, 1) as usize, self.viewport),
             // Delete Line (DL)
-            b'M' => {
-                let n = (params.get(0, 1) as usize).max(1);
-                let cur = self.grid.cursor.pos.row;
-                if cur >= self.grid.screen.scroll_top && cur <= self.grid.screen.scroll_bottom {
-                    let bot = self.grid.screen.scroll_bottom;
-                    self.grid.delete_line_region(cur, bot, n, self.viewport);
-                }
-            }
+            b'M' => self
+                .grid
+                .delete_lines(params.get(0, 1) as usize, self.viewport),
             // Erase Character (ECH)
-            b'X' => {
-                let n = (params.get(0, 1) as usize).max(1);
-                let cur = self.grid.cursor.pos.col;
-                let end = (cur + n).min(self.grid.screen.width);
-                self.grid
-                    .erase_row_cols(self.grid.cursor.pos.row, cur..end, self.viewport);
-            }
+            b'X' => self
+                .grid
+                .erase_chars(params.get(0, 1) as usize, self.viewport),
             _ => return false,
         }
         true
@@ -242,55 +77,12 @@ impl<V: VteViewport> VteDispatcher<'_, V> {
 
     fn dch_ich(&mut self, params: &CsiParams, action: u8) -> bool {
         let n = (params.get(0, 1) as usize).max(1);
-        let row = self.grid.cursor.pos.row;
-        let row_start = self.grid.row_start(row);
-        let cur = self
-            .grid
-            .screen
-            .snap_col_to_pair_start(row, self.grid.cursor.pos.col);
-        let w = self.grid.screen.width;
-        if cur >= w {
-            return matches!(action, b'P' | b'@');
-        }
         match action {
-            b'P' => {
-                let mut shift = n.min(w - cur);
-                if cur + shift < w && self.grid.screen.is_spacer_at(row, cur + shift) {
-                    shift += 1;
-                }
-                let src = row_start + cur + shift;
-                let dst = row_start + cur;
-                let count = w - cur - shift;
-                if count > 0 {
-                    self.grid.screen.cells.copy_within(src..src + count, dst);
-                }
-                let empty = self.grid.erase_cell();
-                for c in &mut self.grid.screen.cells[dst + count..row_start + w] {
-                    *c = empty;
-                }
-                self.grid.host.note_span_write(row, cur, w);
-                self.viewport.mark_row(row);
-                true
-            }
-            b'@' => {
-                let shift = n.min(w - cur);
-                let count = w - cur - shift;
-                let src = row_start + cur;
-                let dst = row_start + cur + shift;
-                if count > 0 {
-                    self.grid.screen.cells.copy_within(src..src + count, dst);
-                    self.grid.screen.truncate_row_edge(row);
-                }
-                let empty = self.grid.erase_cell();
-                for c in &mut self.grid.screen.cells[src..src + shift] {
-                    *c = empty;
-                }
-                self.grid.host.note_span_write(row, cur, w);
-                self.viewport.mark_row(row);
-                true
-            }
-            _ => false,
+            b'P' => self.grid.delete_chars(n, self.viewport),
+            b'@' => self.grid.insert_chars(n, self.viewport),
+            _ => return false,
         }
+        true
     }
 
     fn queries(
@@ -305,22 +97,18 @@ impl<V: VteViewport> VteDispatcher<'_, V> {
             b't' => {
                 match params.get(0, 0) {
                     14 => {
-                        let (pw, ph) = self.grid.cell_px.grid_pixels(self.grid.screen.size());
+                        let (pw, ph) = self.grid.grid_pixels();
                         let resp = format!("\x1b[4;{ph};{pw}t");
                         self.write_pty_response(resp.as_bytes());
                     }
                     16 => {
-                        let resp = format!(
-                            "\x1b[6;{};{}t",
-                            self.grid.cell_px.height, self.grid.cell_px.width
-                        );
+                        let px = self.grid.cell_px();
+                        let resp = format!("\x1b[6;{};{}t", px.height, px.width);
                         self.write_pty_response(resp.as_bytes());
                     }
                     18 => {
-                        let resp = format!(
-                            "\x1b[8;{};{}t",
-                            self.grid.screen.height, self.grid.screen.width
-                        );
+                        let resp =
+                            format!("\x1b[8;{};{}t", self.grid.height(), self.grid.width());
                         self.write_pty_response(resp.as_bytes());
                     }
                     _ => {}
@@ -358,17 +146,11 @@ impl<V: VteViewport> VteDispatcher<'_, V> {
                         self.grid.pty_master_fd
                     );
                 } else if code == 6 {
-                    let col = self
-                        .grid
-                        .cursor
-                        .pos
-                        .col
-                        .min(self.grid.screen.width.saturating_sub(1))
-                        + 1;
+                    let (row, col) = self.grid.cpr_coords();
                     let response = if is_private {
-                        format!("\x1b[?{};{}R", self.grid.cursor.pos.row + 1, col)
+                        format!("\x1b[?{row};{col}R")
                     } else {
-                        format!("\x1b[{};{}R", self.grid.cursor.pos.row + 1, col)
+                        format!("\x1b[{row};{col}R")
                     };
                     self.write_pty_response(response.as_bytes());
                     log::trace!(
@@ -394,16 +176,15 @@ impl<V: VteViewport> VteDispatcher<'_, V> {
             // DECSCUSR - Set Cursor Style (\x1b[n q)
             b'q' if intermediates.first() == Some(&b' ') => {
                 if let Some((shape, blink)) = match params.get(0, 1) {
-                    1 => Some((crate::term::cursor::CursorShape::Block, true)),
-                    2 => Some((crate::term::cursor::CursorShape::Block, false)),
-                    3 => Some((crate::term::cursor::CursorShape::Underline, true)),
-                    4 => Some((crate::term::cursor::CursorShape::Underline, false)),
-                    5 => Some((crate::term::cursor::CursorShape::Bar, true)),
-                    6 => Some((crate::term::cursor::CursorShape::Bar, false)),
+                    1 => Some((CursorShape::Block, true)),
+                    2 => Some((CursorShape::Block, false)),
+                    3 => Some((CursorShape::Underline, true)),
+                    4 => Some((CursorShape::Underline, false)),
+                    5 => Some((CursorShape::Bar, true)),
+                    6 => Some((CursorShape::Bar, false)),
                     _ => None,
                 } {
-                    self.grid.cursor.style.shape = shape;
-                    self.grid.cursor.style.deccsusr_blink = blink;
+                    self.grid.set_cursor_style(shape, blink);
                 }
                 true
             }
@@ -414,16 +195,7 @@ impl<V: VteViewport> VteDispatcher<'_, V> {
             }
             // Soft Terminal Reset (DECSTR: \x1b[!p)
             b'p' if intermediates.first() == Some(&b'!') || params.has_prefix(b'!') => {
-                self.grid.screen.scroll_top = 0;
-                self.grid.screen.scroll_bottom = self.grid.screen.height.saturating_sub(1);
-                // Cursor position is NOT changed by DECSTR per VT510 specification.
-                self.grid.cursor.saved_pos = crate::layout::bsp::GridPos::ZERO;
-                self.grid.cursor.saved_pen = Pen::DEFAULT;
-                self.grid.cursor.pen = Pen::DEFAULT;
-                self.grid.cursor.style = CursorStyle::DEFAULT;
-                self.grid.charset.reset();
-                self.grid.modes.reset_soft();
-                self.grid.update_fast_ascii_flag();
+                self.grid.soft_reset();
                 true
             }
             // DECRQM — Request Mode (DEC Private Mode: \x1b[? Ps $ p)
@@ -453,7 +225,7 @@ impl<V: VteViewport> VteDispatcher<'_, V> {
         action: u8,
     ) -> bool {
         match action {
-            b's' if !is_private && intermediates.is_empty() => self.grid.cursor.save(),
+            b's' if !is_private && intermediates.is_empty() => self.grid.save_cursor(),
             b's' if is_private => {
                 for &mode in params.used() {
                     let value = self.dec_mode_value(mode);
@@ -466,8 +238,7 @@ impl<V: VteViewport> VteDispatcher<'_, V> {
                 && !params.has_prefix(b'=')
                 && intermediates.is_empty() =>
             {
-                self.grid.cursor.restore(self.grid.screen.size());
-                self.viewport.sync_cursor(self.grid.cursor.pos);
+                self.grid.restore_cursor();
             }
             b'u' if is_private && params.is_empty() => {
                 let flags = self.grid.modes.kitty_query_flags();
@@ -539,7 +310,7 @@ impl<V: VteViewport> VteDispatcher<'_, V> {
             }
             b'm' => {
                 SgrHandler {
-                    pen: &mut self.grid.cursor.pen,
+                    pen: self.grid.cursor.pen_mut(),
                     extras: &mut self.grid.extras,
                 }
                 .apply(params);
@@ -547,8 +318,9 @@ impl<V: VteViewport> VteDispatcher<'_, V> {
             // Repeat Preceding Graphic Character (REP: \x1b[Ps b)
             b'b' => {
                 if let Some(ch) = self.grid.last_graphic_char {
-                    let count = (params.get(0, 1).max(1) as usize)
-                        .min(self.grid.screen.width * self.grid.screen.height);
+                    let count = self
+                        .grid
+                        .clamp_rep_count(params.get(0, 1).max(1) as usize);
                     for _ in 0..count {
                         TerminalHandler::print_char(self, ch);
                     }
@@ -561,78 +333,29 @@ impl<V: VteViewport> VteDispatcher<'_, V> {
 
     pub(super) fn dispatch_esc(&mut self, intermediates: &[u8], byte: u8) {
         if intermediates.first() == Some(&b'(') {
-            match byte {
-                b'0' => self.grid.charset.g0 = Charset::DecSpecialGraphics,
-                _ => self.grid.charset.g0 = Charset::Ascii,
-            }
-            self.grid.update_fast_ascii_flag();
+            self.grid.set_charset(0, byte);
             return;
         }
-
         if intermediates.first() == Some(&b')') {
-            match byte {
-                b'0' => self.grid.charset.g1 = Charset::DecSpecialGraphics,
-                _ => self.grid.charset.g1 = Charset::Ascii,
-            }
-            self.grid.update_fast_ascii_flag();
+            self.grid.set_charset(1, byte);
             return;
         }
 
         match byte {
             // RIS - Reset to Initial State (\x1bc)
-            b'c' => {
-                self.grid.reset_to_initial_state(self.viewport);
-            }
+            b'c' => self.grid.reset_to_initial_state(self.viewport),
             // Index (IND: \x1bD)
-            b'D' => {
-                if self.grid.cursor.pos.row == self.grid.screen.scroll_bottom {
-                    self.grid.scroll_up_one_line(self.scrollback, self.viewport);
-                } else if self.grid.cursor.pos.row + 1 < self.grid.screen.height {
-                    self.grid.cursor.pos.row += 1;
-                }
-                self.viewport.mark_row(self.grid.cursor.pos.row);
-                self.sync_cursor();
-            }
+            b'D' => self.grid.index_down(false, self.scrollback, self.viewport),
             // Next Line (NEL: \x1bE)
-            b'E' => {
-                self.grid.cursor.pos.col = 0;
-                self.sync_cursor();
-                if self.grid.cursor.pos.row == self.grid.screen.scroll_bottom {
-                    self.grid.scroll_up_one_line(self.scrollback, self.viewport);
-                } else if self.grid.cursor.pos.row + 1 < self.grid.screen.height {
-                    self.grid.cursor.pos.row += 1;
-                }
-                self.viewport.mark_row(self.grid.cursor.pos.row);
-                self.sync_cursor();
-            }
-            // DECKPAM - Keypad Application Mode
-            b'=' => {
-                self.grid.modes.set_cursor_key_mode(true);
-            }
-            // DECKPNM - Keypad Numeric Mode
-            b'>' => {
-                self.grid.modes.set_cursor_key_mode(false);
-            }
-            // DECSC - Save Cursor
-            b'7' => {
-                self.grid.cursor.save();
-            }
-            // DECRC - Restore Cursor
-            b'8' => {
-                self.grid.cursor.restore(self.grid.screen.size());
-                self.viewport.sync_cursor(self.grid.cursor.pos);
-            }
+            b'E' => self.grid.index_down(true, self.scrollback, self.viewport),
+            // DECKPAM / DECKPNM
+            b'=' => self.grid.modes.set_cursor_key_mode(true),
+            b'>' => self.grid.modes.set_cursor_key_mode(false),
+            // DECSC / DECRC
+            b'7' => self.grid.save_cursor(),
+            b'8' => self.grid.restore_cursor(),
             // Reverse index (RI): move cursor up, scroll down if at scroll top
-            b'M' => {
-                if self.grid.cursor.pos.row == self.grid.screen.scroll_top {
-                    let top = self.grid.screen.scroll_top;
-                    let bot = self.grid.screen.scroll_bottom;
-                    self.grid.scroll_down_region(top, bot, 1, self.viewport);
-                } else if self.grid.cursor.pos.row > 0 {
-                    self.grid.cursor.pos.row -= 1;
-                }
-                self.sync_cursor();
-            }
+            b'M' => self.grid.reverse_index(self.viewport),
             _ => {}
         }
         self.sync_cursor();
