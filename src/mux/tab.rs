@@ -431,7 +431,7 @@ pub(crate) trait TabPanes {
     /// Iterates panes in this tab, skipping the active watched pane when `active_tab` is true.
     fn inactive_panes(&self, active_tab: bool) -> impl Iterator<Item = &Pane>;
     /// Panes in deterministic ascending ID order.
-    fn sorted_panes(&self) -> Vec<&Pane>;
+    fn ordered_panes(&self) -> Vec<&Pane>;
 }
 
 impl TabPanes for Tab {
@@ -444,7 +444,7 @@ impl TabPanes for Tab {
             .map(|(_, pane)| pane)
     }
 
-    fn sorted_panes(&self) -> Vec<&Pane> {
+    fn ordered_panes(&self) -> Vec<&Pane> {
         let mut panes: Vec<&Pane> = self.panes.values().collect();
         panes.sort_unstable_by_key(|p| p.id);
         panes

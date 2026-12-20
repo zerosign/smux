@@ -133,7 +133,7 @@ fn compose_pane(
                 compositor.blit_row(clipped, r, pane.grid.row_cells(r));
             }
         }
-        let overlay = pane.grid.host_mut().take_pixel_overlay();
+        let overlay = pane.grid.host_mut().take_pixels();
         let to_screen =
             |r: Rect| Rect::new(clipped.x + r.x, clipped.y + r.y, r.width, r.height).clip(clipped);
         for layer in overlay.layers() {

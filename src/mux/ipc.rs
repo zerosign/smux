@@ -238,9 +238,10 @@ pub fn run_client_command(cmd_args: &[String]) -> std::io::Result<()> {
 
 impl Session {
     fn cmd_list_tabs(&self) -> String {
-        let signals = self.attention.tab_signals(&self.workspace);
+        let signals = self.attention.tabs(&self.workspace);
         let mut list = Vec::new();
-        for (idx, (active, tab)) in self.workspace.tabs_with_focus().enumerate() {
+        for (idx, tab) in self.workspace.tabs().iter().enumerate() {
+            let active = self.workspace.is_active_tab(tab.id);
             let att = signals
                 .get(idx)
                 .copied()
@@ -256,14 +257,15 @@ impl Session {
 
     fn cmd_list_tree(&self) -> String {
         let mut tabs_json = Vec::new();
-        for (active_tab, tab) in self.workspace.tabs_with_focus() {
+        for tab in self.workspace.tabs() {
+            let active_tab = self.workspace.is_active_tab(tab.id);
             let mut panes_json = Vec::new();
-            for pane in tab.sorted_panes() {
+            for pane in tab.ordered_panes() {
                 let proc_name =
                     pane.pty.process_name().unwrap_or_else(|| "shell".to_string());
                 let att = self
                     .attention
-                    .pane_signal(pane)
+                    .pane(pane)
                     .map_or_else(|| "null".to_string(), |a| format!(r#""{}""#, a.as_str()));
                 panes_json.push(format!(
                     r#"{{"id":{},"active":{},"process":"{}","width":{},"height":{},"attention":{}}}"#,
@@ -293,8 +295,9 @@ impl Session {
     fn cmd_list_panes(&self, all: bool) -> String {
         let mut list = Vec::new();
         if all {
-            for (is_active_tab, tab) in self.workspace.tabs_with_focus() {
-                for pane in tab.sorted_panes() {
+            for tab in self.workspace.tabs() {
+                let is_active_tab = self.workspace.is_active_tab(tab.id);
+                for pane in tab.ordered_panes() {
                     let proc_name = pane.pty.process_name()
                         .unwrap_or_else(|| "shell".to_string());
                     list.push(format!(

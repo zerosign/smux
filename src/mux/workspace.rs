@@ -16,8 +16,9 @@ pub enum PaneSlot {
 
 pub(crate) trait PaneVisit {
     fn active_key(&self) -> (usize, u32);
-    fn tabs_with_focus(&self) -> impl Iterator<Item = (bool, &Tab)>;
-    fn sorted_stashed(&self) -> Vec<(u32, &StashedPane)>;
+    fn is_active_tab(&self, tab_id: u32) -> bool;
+    /// Stashed background panes in deterministic ascending ID order.
+    fn stashed_panes(&self) -> Vec<&StashedPane>;
     fn for_each_pane_mut(&mut self, f: impl FnMut(PaneSlot, &mut Pane));
 }
 
@@ -28,19 +29,13 @@ impl PaneVisit for Workspace {
     }
 
     #[inline]
-    fn tabs_with_focus(&self) -> impl Iterator<Item = (bool, &Tab)> {
-        let active = self.tabs.active_idx();
-        self.tabs
-            .as_slice()
-            .iter()
-            .enumerate()
-            .map(move |(i, tab)| (i == active, tab))
+    fn is_active_tab(&self, tab_id: u32) -> bool {
+        !self.tabs.is_empty() && self.tabs.active().id == tab_id
     }
 
-    fn sorted_stashed(&self) -> Vec<(u32, &StashedPane)> {
-        let mut items: Vec<(u32, &StashedPane)> =
-            self.stashed.iter().map(|(&id, s)| (id, s)).collect();
-        items.sort_unstable_by_key(|(id, _)| *id);
+    fn stashed_panes(&self) -> Vec<&StashedPane> {
+        let mut items: Vec<&StashedPane> = self.stashed.values().collect();
+        items.sort_unstable_by_key(|s| s.pane.id);
         items
     }
 

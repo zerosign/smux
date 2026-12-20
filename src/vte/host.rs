@@ -263,7 +263,7 @@ impl HostBridge {
     /// Drains per-frame pane-local pixel overlay state (rects + touched rows)
     /// across both Sixel and Kitty/iTerm2 graphics sources.
     #[inline]
-    pub fn take_pixel_overlay(&mut self) -> PixelOverlay {
+    pub fn take_pixels(&mut self) -> PixelOverlay {
         let (sixel_layer, sixel_unbounded) = self.sixel.take_layer();
         let (gfx_layer, gfx_unbounded) = self.graphics.take_layer();
         PixelOverlay {

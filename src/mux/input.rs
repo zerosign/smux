@@ -47,7 +47,8 @@ impl Session {
         let mut entries = Vec::new();
         let mut selected_idx = 0;
 
-        for (tab_idx, (is_active_tab, tab)) in self.workspace.tabs_with_focus().enumerate() {
+        for (tab_idx, tab) in self.workspace.tabs().iter().enumerate() {
+            let is_active_tab = self.workspace.is_active_tab(tab.id);
             if is_active_tab && tab.is_empty() {
                 selected_idx = entries.len();
             }
@@ -59,7 +60,7 @@ impl Session {
                 is_active_tab,
             ));
 
-            let panes = tab.sorted_panes();
+            let panes = tab.ordered_panes();
             for (idx, pane) in panes.iter().enumerate() {
                 let is_active_pane = is_active_tab && pane.id == tab.active_pane_id();
                 if is_active_pane {
@@ -77,14 +78,14 @@ impl Session {
             }
         }
 
-        let stashed = self.workspace.sorted_stashed();
-        for (idx, &(s_id, stashed_pane)) in stashed.iter().enumerate() {
+        let stashed = self.workspace.stashed_panes();
+        for (idx, stashed_pane) in stashed.iter().enumerate() {
             let proc_name = stashed_pane
                 .pane
                 .display_process()
                 .unwrap_or_else(|| "background".to_string());
             entries.push(PaneSwitcherEntry::stashed(
-                s_id,
+                stashed_pane.pane.id,
                 &proc_name,
                 stashed_pane.stashed_at.elapsed().as_secs(),
                 idx + 1 == stashed.len(),

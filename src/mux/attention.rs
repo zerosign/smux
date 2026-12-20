@@ -33,9 +33,9 @@ impl Attention {
         }
     }
 
-    /// Highest urgency signal for one pane: a latched bell outranks program state.
+    /// Highest urgency for one pane: a latched bell outranks program state.
     #[must_use]
-    pub fn pane_signal(&self, pane: &Pane) -> Option<Urgency> {
+    pub fn pane(&self, pane: &Pane) -> Option<Urgency> {
         pane.grid
             .host()
             .bell_latched()
@@ -51,20 +51,21 @@ impl Attention {
         &'a self,
         workspace: &'a Workspace,
     ) -> impl Iterator<Item = Option<Urgency>> + 'a {
-        workspace.tabs_with_focus().map(|(is_active, tab)| {
-            tab.inactive_panes(is_active)
-                .filter_map(|pane| self.pane_signal(pane))
+        workspace.tabs().iter().map(|tab| {
+            let active = workspace.is_active_tab(tab.id);
+            tab.inactive_panes(active)
+                .filter_map(|p| self.pane(p))
                 .max()
         })
     }
 
     /// Per-tab attention urgency derived across each tab's UNWATCHED panes.
     #[must_use]
-    pub fn tab_signals(&self, workspace: &Workspace) -> Vec<Option<Urgency>> {
+    pub fn tabs(&self, workspace: &Workspace) -> Vec<Option<Urgency>> {
         self.tab_signal_iter(workspace).collect()
     }
 
-    /// Per-tab UI badge glyph derived from `tab_signals` so UI stays decoupled
+    /// Per-tab UI badge glyph derived from `tabs` so UI stays decoupled
     /// from protocol-level urgency variants.
     #[must_use]
     pub fn tab_badges(&self, workspace: &Workspace) -> Vec<Option<char>> {
@@ -115,7 +116,7 @@ fn emit_notifications(pane_label: &str, pane: &mut Pane, fb: &mut FrameBuffer) {
 /// Pane attribution for host-side attention events: "tab N · <title|proc>".
 #[inline]
 #[must_use]
-pub fn label(tab_id: u32, pane: &Pane) -> String {
+fn label(tab_id: u32, pane: &Pane) -> String {
     format!("tab {tab_id} · {}", pane.label("pane"))
 }
 
