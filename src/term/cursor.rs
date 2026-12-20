@@ -24,6 +24,20 @@ impl CursorStyle {
         visible: true,
     };
 
+    pub const BLOCK: Self = Self {
+        shape: CursorShape::Block,
+        deccsusr_blink: false,
+        mode12_blink: false,
+        visible: true,
+    };
+
+    pub const HIDDEN: Self = Self {
+        shape: CursorShape::Default,
+        deccsusr_blink: false,
+        mode12_blink: false,
+        visible: false,
+    };
+
     #[must_use]
     pub fn is_blinking(&self) -> bool {
         self.deccsusr_blink || self.mode12_blink

@@ -132,6 +132,13 @@ impl Tab {
             .map(|(&id, pane)| (id, pane))
     }
 
+    /// Consumes and ORs `take_sixel_cleared()` across all panes in this tab.
+    pub fn take_sixel_cleared(&mut self) -> bool {
+        self.panes
+            .values_mut()
+            .fold(false, |acc, pane| acc | pane.grid.host_mut().take_sixel_cleared())
+    }
+
     #[inline]
     #[must_use]
     pub fn into_panes(self) -> HashMap<u32, Pane> {
