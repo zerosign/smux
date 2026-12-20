@@ -427,6 +427,22 @@ impl Tab {
 }
 
 /// Non-empty ordered list of tabs with active-tab selection and monotonic ID allocation.
+pub(crate) trait TabPanes {
+    /// Iterates panes in this tab, skipping the active watched pane when `active_tab` is true.
+    fn inactive_panes(&self, active_tab: bool) -> impl Iterator<Item = &Pane>;
+}
+
+impl TabPanes for Tab {
+    #[inline]
+    fn inactive_panes(&self, active_tab: bool) -> impl Iterator<Item = &Pane> {
+        let skip = active_tab.then_some(self.active_pane_id());
+        self.panes
+            .iter()
+            .filter(move |&(&id, _)| skip != Some(id))
+            .map(|(_, pane)| pane)
+    }
+}
+
 pub struct Tabs {
     items: Vec<Tab>,
     active_idx: usize,

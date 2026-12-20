@@ -1,6 +1,6 @@
 use crate::layout::bsp::{GridSize, SplitAxis};
 use crate::mux::session::Session;
-use crate::mux::workspace::FocusMatch;
+use crate::mux::workspace::{FocusMatch, PaneVisit};
 use crate::ui::theme::Theme;
 
 use std::io::{BufRead, BufReader, Write};
@@ -240,7 +240,7 @@ impl Session {
     fn cmd_list_tabs(&self) -> String {
         let signals = self.attention.tab_signals(&self.workspace);
         let mut list = Vec::new();
-        for (idx, tab) in self.workspace.tabs().iter().enumerate() {
+        for (idx, (active, tab)) in self.workspace.tabs_with_focus().enumerate() {
             let att = signals
                 .get(idx)
                 .copied()
@@ -248,10 +248,7 @@ impl Session {
                 .map_or_else(|| "null".to_string(), |a| format!(r#""{}""#, a.as_str()));
             list.push(format!(
                 r#"{{"id":{},"title":"{}","active":{},"attention":{}}}"#,
-                tab.id,
-                tab.title,
-                idx == self.workspace.active_tab_idx(),
-                att
+                tab.id, tab.title, active, att
             ));
         }
         format!(r#"{{"status":"ok","tabs":[{}]}}"#, list.join(","))

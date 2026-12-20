@@ -11,7 +11,8 @@
 
 use crate::mux::osc_7501::Urgency;
 use crate::mux::pane::Pane;
-use crate::mux::workspace::Workspace;
+use crate::mux::tab::TabPanes;
+use crate::mux::workspace::{PaneSlot, PaneVisit, Workspace};
 use crate::ui::sink::FrameBuffer;
 use crate::vte::host::HostEvent;
 
@@ -46,32 +47,28 @@ impl Attention {
             )
     }
 
+    fn tab_signal_iter<'a>(
+        &'a self,
+        workspace: &'a Workspace,
+    ) -> impl Iterator<Item = Option<Urgency>> + 'a {
+        workspace.tabs_with_focus().map(|(is_active, tab)| {
+            tab.inactive_panes(is_active)
+                .filter_map(|pane| self.pane_signal(pane))
+                .max()
+        })
+    }
+
     /// Per-tab attention urgency derived across each tab's UNWATCHED panes.
     #[must_use]
     pub fn tab_signals(&self, workspace: &Workspace) -> Vec<Option<Urgency>> {
-        let active_tab_idx = workspace.active_tab_idx();
-        workspace
-            .tabs()
-            .iter()
-            .enumerate()
-            .map(|(tab_idx, tab)| {
-                tab.panes()
-                    .iter()
-                    .filter(|(pane_id, _)| {
-                        !(tab_idx == active_tab_idx && **pane_id == tab.active_pane_id())
-                    })
-                    .filter_map(|(_, pane)| self.pane_signal(pane))
-                    .max()
-            })
-            .collect()
+        self.tab_signal_iter(workspace).collect()
     }
 
     /// Per-tab UI badge glyph derived from `tab_signals` so UI stays decoupled
     /// from protocol-level urgency variants.
     #[must_use]
     pub fn tab_badges(&self, workspace: &Workspace) -> Vec<Option<char>> {
-        self.tab_signals(workspace)
-            .into_iter()
+        self.tab_signal_iter(workspace)
             .map(|sig| sig.map(Urgency::glyph))
             .collect()
     }
@@ -79,37 +76,31 @@ impl Attention {
     /// Emits attributed notifications and watch-aware bells across active,
     /// hidden, and stashed panes for one rendered frame, then records focus history.
     pub fn flush(&mut self, workspace: &mut Workspace, fb: &mut FrameBuffer) {
-        let active_visible = (
-            workspace.active_tab_idx(),
-            workspace.active_tab().active_pane_id(),
-        );
+        let active = workspace.active_key();
         // On the first frame there is no prior focus, so treat it as watched since spawn.
-        let was_same_active = self.prev_active_key.is_none_or(|key| key == active_visible);
+        let was_same_active = self.prev_active_key.is_none_or(|key| key == active);
 
-        let (tabs, stashed) = workspace.tabs_and_stashed_mut();
-        for (tab_idx, tab) in tabs.iter_mut().enumerate() {
-            let tab_id = tab.id;
-            for (pane_id, pane) in tab.panes_mut() {
-                if (tab_idx, *pane_id) == active_visible
-                    && pane.grid.host().bell_latched()
-                {
-                    if was_same_active {
-                        fb.write_str("\x07");
+        workspace.for_each_pane_mut(|slot, pane| {
+            let pane_label = match slot {
+                PaneSlot::Active { tab_id } => {
+                    if pane.grid.host().bell_latched() {
+                        if was_same_active {
+                            fb.write_str("\x07");
+                        }
+                        pane.grid.host_mut().take_bell_latch();
                     }
-                    pane.grid.host_mut().take_bell_latch();
+                    label(tab_id, pane)
                 }
-                let pane_label = label(tab_id, pane);
-                emit_notifications(&pane_label, pane, fb);
-            }
-        }
+                PaneSlot::Background { tab_id } => label(tab_id, pane),
+                PaneSlot::Stashed => {
+                    pane.grid.host_mut().take_bell_latch();
+                    format!("stashed #{} · {}", pane.id, pane.label("pane"))
+                }
+            };
+            emit_notifications(&pane_label, pane, fb);
+        });
 
-        for (&s_id, stashed_pane) in stashed.iter_mut() {
-            let pane_label = format!("stashed #{s_id} · {}", stashed_pane.pane.label("pane"));
-            emit_notifications(&pane_label, &mut stashed_pane.pane, fb);
-            stashed_pane.pane.grid.host_mut().take_bell_latch();
-        }
-
-        self.prev_active_key = Some(active_visible);
+        self.prev_active_key = Some(active);
     }
 }
 

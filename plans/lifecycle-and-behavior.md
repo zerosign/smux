@@ -44,5 +44,6 @@ Whenever a caller starts doing math or multi-step setup before calling a method,
 | Case | Use | Why |
 |---|---|---|
 | Single concrete owner (`Session`, `Compositor`, `Attention`) | Split **inherent `impl` blocks** by lifecycle phase | Direct navigation, zero trait boilerplate, static calls |
-| 2+ types plugged into the same caller loop (`SixelState` + `GraphicsState`, modal overlays, `RenderBackend`) | **Small focused trait** | Caller stays generic/uniform (`for src in ...`), adding a new variant requires zero caller re-wiring |
+| Capability exposed only to opt-in consumers (`PaneVisit` on `Workspace`, `TabPanes` on `Tab`) | **Extension/capability trait** (`pub(crate) trait`) | Keeps inherent API clean; methods only exist in scope where the trait is imported |
+| 2+ types plugged into the same caller loop (`SixelState` + `GraphicsState`, modal overlays, `RenderBackend`) | **Shared lifecycle trait** | Caller stays generic/uniform (`for src in ...`), adding a new variant requires zero caller re-wiring |
 | Compile-time disable (`#[cfg(feature = "...")]`) | **`imp` / `noop` module swap** exposing the same concrete `impl` / trait impl | Callers compile cleanly whether enabled or disabled |

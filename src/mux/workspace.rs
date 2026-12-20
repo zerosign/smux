@@ -6,6 +6,56 @@ use crate::mux::pane::Drain;
 pub use crate::mux::pane::Pane;
 pub use crate::mux::tab::{FocusMatch, StashedPane, Tab, Tabs};
 
+/// Where a pane currently lives in the workspace tree/pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaneSlot {
+    Active { tab_id: u32 },
+    Background { tab_id: u32 },
+    Stashed,
+}
+
+pub(crate) trait PaneVisit {
+    fn active_key(&self) -> (usize, u32);
+    fn tabs_with_focus(&self) -> impl Iterator<Item = (bool, &Tab)>;
+    fn for_each_pane_mut(&mut self, f: impl FnMut(PaneSlot, &mut Pane));
+}
+
+impl PaneVisit for Workspace {
+    #[inline]
+    fn active_key(&self) -> (usize, u32) {
+        (self.tabs.active_idx(), self.tabs.active().active_pane_id())
+    }
+
+    #[inline]
+    fn tabs_with_focus(&self) -> impl Iterator<Item = (bool, &Tab)> {
+        let active = self.tabs.active_idx();
+        self.tabs
+            .as_slice()
+            .iter()
+            .enumerate()
+            .map(move |(i, tab)| (i == active, tab))
+    }
+
+    fn for_each_pane_mut(&mut self, mut f: impl FnMut(PaneSlot, &mut Pane)) {
+        let active_tab_idx = self.tabs.active_idx();
+        for (tab_idx, tab) in self.tabs.as_mut_slice().iter_mut().enumerate() {
+            let tab_id = tab.id;
+            let active_pane = tab.active_pane_id();
+            for (pane_id, pane) in tab.panes_mut() {
+                let slot = if tab_idx == active_tab_idx && *pane_id == active_pane {
+                    PaneSlot::Active { tab_id }
+                } else {
+                    PaneSlot::Background { tab_id }
+                };
+                f(slot, pane);
+            }
+        }
+        for stashed in self.stashed.values_mut() {
+            f(PaneSlot::Stashed, &mut stashed.pane);
+        }
+    }
+}
+
 /// Owns the tab collection, monotonic pane ID allocator, stashed panes,
 /// and child-PID lookup table.
 pub struct Workspace {
@@ -154,12 +204,7 @@ impl Workspace {
     }
 
     pub fn mark_all_panes_damaged(&mut self) {
-        for tab in &mut self.tabs {
-            tab.invalidate_panes();
-        }
-        for stashed in self.stashed.values_mut() {
-            stashed.pane.mark_damaged();
-        }
+        self.for_each_pane_mut(|_, pane| pane.mark_damaged());
     }
 
     pub fn flush_pty_writes(&mut self) -> bool {
@@ -173,12 +218,7 @@ impl Workspace {
     }
 
     pub fn apply_theme(&mut self, scheme: crate::vte::host::ColorScheme) {
-        for tab in &mut self.tabs {
-            tab.apply_theme(scheme);
-        }
-        for stashed in self.stashed.values_mut() {
-            stashed.pane.apply_color_scheme(scheme);
-        }
+        self.for_each_pane_mut(|_, pane| pane.apply_color_scheme(scheme));
     }
 
     pub fn resize_split(&mut self, node_id: usize, ratio: SplitRatio) {
@@ -207,10 +247,6 @@ impl Workspace {
         } else {
             None
         }
-    }
-
-    pub(crate) fn tabs_and_stashed_mut(&mut self) -> (&mut [Tab], &mut HashMap<u32, StashedPane>) {
-        (self.tabs.as_mut_slice(), &mut self.stashed)
     }
 
     pub fn insert_pane_in_active_tab(&mut self, pane: Pane, rect: Rect) -> bool {
