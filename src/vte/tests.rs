@@ -622,7 +622,7 @@ fn test_vte_apc_graphics_ledger_lifecycle(vte_pipe: TestVte) {
     .dispatch_apc(b"Ga=d,i=1");
     assert_eq!(host.pending_events().len(), 3);
     assert!(host.graphics_is_empty());
-    assert!(!host.take_pixel_overlay().unbounded);
+    assert!(!host.take_pixel_overlay().is_unbounded());
 }
 
 #[rstest]

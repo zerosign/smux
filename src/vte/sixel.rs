@@ -21,7 +21,7 @@
 
 use crate::layout::bsp::{CellPx, GridPos, GridSize, Rect};
 use crate::term::damage::DamageTracker;
-use crate::layout::geom::{PxExtent, cells, count};
+use crate::layout::geom::{PxExtent, count};
 
 /// Pane-local Sixel lifecycle: emitted flag and currently-covered cell rect.
 #[derive(Default)]
@@ -70,13 +70,8 @@ impl SixelState {
     /// only forces re-emission when the write overlaps the active overlay.
     #[inline]
     pub fn note_span_write(&mut self, row: usize, start_col: usize, end_col: usize) {
-        let Some(ov) = self.overlay else {
-            return;
-        };
-        if row >= ov.y as usize
-            && (cells(row)) < ov.bottom()
-            && start_col < ov.right() as usize
-            && end_col > ov.x as usize
+        if let Some(ov) = self.overlay
+            && crate::vte::host::rect_overlaps_span(ov, row, start_col, end_col)
         {
             self.touched_rows.mark_row(row);
         }
@@ -107,6 +102,35 @@ impl SixelState {
     ) {
         let covered = image_pixels(payload).and_then(|extent| cell.cover_rect(pos, extent, screen));
         self.note_image(covered);
+    }
+}
+
+impl crate::vte::host::PixelSource for SixelState {
+    #[inline]
+    fn clear(&mut self) {
+        SixelState::clear(self);
+    }
+
+    #[inline]
+    fn disarm(&mut self) {
+        SixelState::disarm(self);
+    }
+
+    #[inline]
+    fn note_span_write(&mut self, row: usize, start_col: usize, end_col: usize) {
+        SixelState::note_span_write(self, row, start_col, end_col);
+    }
+
+    #[inline]
+    fn take_layer(&mut self) -> (crate::vte::host::OverlayLayer, bool) {
+        let mut rects = crate::vte::graphics::RectList::default();
+        if let Some(ov) = self.overlay {
+            rects.push(ov);
+        }
+        (
+            crate::vte::host::OverlayLayer::new(rects, self.take_touched_rows()),
+            self.is_unbounded(),
+        )
     }
 }
 

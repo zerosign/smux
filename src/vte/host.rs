@@ -69,17 +69,82 @@ pub struct HostBridge {
     kitty_note: Option<KittyNoteState>,
 }
 
+/// Shared lifecycle for pane-local forwarded host pixel owners (Sixel, Kitty).
+pub(crate) trait PixelSource {
+    fn clear(&mut self);
+    fn disarm(&mut self);
+    fn note_span_write(&mut self, row: usize, start_col: usize, end_col: usize);
+    fn take_layer(&mut self) -> (OverlayLayer, bool);
+}
+
+#[inline]
+#[must_use]
+pub(crate) fn rect_overlaps_span(
+    ov: crate::layout::bsp::Rect,
+    row: usize,
+    start_col: usize,
+    end_col: usize,
+) -> bool {
+    row >= ov.y as usize
+        && crate::layout::geom::cells(row) < ov.bottom()
+        && start_col < ov.right() as usize
+        && end_col > ov.x as usize
+}
+
+/// One pixel owner's live rects and overlapping cell-write rows for a frame.
+#[derive(Default)]
+pub struct OverlayLayer {
+    rects: crate::vte::graphics::RectList,
+    touched: crate::term::damage::DamageTracker,
+}
+
+impl OverlayLayer {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn new(
+        rects: crate::vte::graphics::RectList,
+        touched: crate::term::damage::DamageTracker,
+    ) -> Self {
+        Self { rects, touched }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn rects(&self) -> &[crate::layout::bsp::Rect] {
+        self.rects.as_slice()
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn touched(&self) -> &crate::term::damage::DamageTracker {
+        &self.touched
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.rects.is_empty()
+    }
+}
+
 /// Combined pane-local host-pixel forcing state drained per frame.
 pub struct PixelOverlay {
-    pub sixel: (
-        Option<crate::layout::bsp::Rect>,
-        crate::term::damage::DamageTracker,
-    ),
-    pub graphics: (
-        crate::vte::graphics::RectList,
-        crate::term::damage::DamageTracker,
-    ),
-    pub unbounded: bool,
+    layers: [OverlayLayer; 2],
+    unbounded: bool,
+}
+
+impl PixelOverlay {
+    /// Non-empty per-protocol overlay layers for this frame.
+    #[inline]
+    pub fn layers(&self) -> impl Iterator<Item = &OverlayLayer> {
+        self.layers.iter().filter(|l| !l.is_empty())
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_unbounded(&self) -> bool {
+        self.unbounded
+    }
 }
 
 /// Partial state of a `OSC 99` notification awaiting its body payload.
@@ -94,8 +159,7 @@ impl HostBridge {
     /// The compositor detects their removal declaratively via `sync_pixels`.
     #[inline]
     pub fn clear_pixels(&mut self) {
-        self.sixel.clear();
-        self.graphics.clear();
+        self.for_each_pixel_source(|src| src.clear());
     }
 
     /// DCS capture arm: measures the payload and re-arms the lifecycle with
@@ -150,8 +214,13 @@ impl HostBridge {
     /// Cell span writes gate forcing for BOTH pixel sources.
     #[inline]
     pub(super) fn note_span_write(&mut self, row: usize, start_col: usize, end_col: usize) {
-        self.sixel.note_span_write(row, start_col, end_col);
-        self.graphics.note_span_write(row, start_col, end_col);
+        self.for_each_pixel_source(|src| src.note_span_write(row, start_col, end_col));
+    }
+
+    #[inline]
+    fn for_each_pixel_source(&mut self, mut f: impl FnMut(&mut dyn PixelSource)) {
+        f(&mut self.sixel);
+        f(&mut self.graphics);
     }
 
     fn drain_matching(&mut self, mut pred: impl FnMut(&HostEvent) -> bool) -> Vec<HostEvent> {
@@ -188,21 +257,18 @@ impl HostBridge {
     /// scroll's wholesale row damage overwrites host pixels.
     #[inline]
     pub(super) fn disarm_pixels(&mut self) {
-        self.sixel.disarm();
-        self.graphics.clear();
+        self.for_each_pixel_source(|src| src.disarm());
     }
 
     /// Drains per-frame pane-local pixel overlay state (rects + touched rows)
     /// across both Sixel and Kitty/iTerm2 graphics sources.
     #[inline]
     pub fn take_pixel_overlay(&mut self) -> PixelOverlay {
+        let (sixel_layer, sixel_unbounded) = self.sixel.take_layer();
+        let (gfx_layer, gfx_unbounded) = self.graphics.take_layer();
         PixelOverlay {
-            sixel: (self.sixel.overlay(), self.sixel.take_touched_rows()),
-            graphics: (
-                self.graphics.snapshot_rects(),
-                self.graphics.take_touched_rows(),
-            ),
-            unbounded: self.sixel.is_unbounded() || self.graphics.has_unbounded(),
+            layers: [sixel_layer, gfx_layer],
+            unbounded: sixel_unbounded || gfx_unbounded,
         }
     }
 

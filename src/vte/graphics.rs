@@ -25,7 +25,7 @@
 
 use crate::layout::bsp::{CellPx, GridPos, GridSize, Rect};
 use crate::term::damage::DamageTracker;
-use crate::layout::geom::{PxExtent, cells, nonneg_u8, nonneg_u32, param_count};
+use crate::layout::geom::{PxExtent, nonneg_u8, nonneg_u32, param_count};
 
 /// Max simultaneously-tracked image placements per pane. Kitty clients
 /// animate hundreds of frames but only a handful of live ids at a time;
@@ -188,19 +188,36 @@ impl GraphicsState {
             return;
         }
         for s in &self.slots {
-            if s.id == 0 {
-                continue;
-            }
-            let ov = s.rect;
-            if row >= ov.y as usize
-                && (cells(row)) < ov.bottom()
-                && start_col < ov.right() as usize
-                && end_col > ov.x as usize
-            {
+            if s.id != 0 && crate::vte::host::rect_overlaps_span(s.rect, row, start_col, end_col) {
                 self.touched_rows.mark_row(row);
                 return;
             }
         }
+    }
+}
+
+impl crate::vte::host::PixelSource for GraphicsState {
+    #[inline]
+    fn clear(&mut self) {
+        GraphicsState::clear(self);
+    }
+
+    #[inline]
+    fn disarm(&mut self) {
+        GraphicsState::clear(self);
+    }
+
+    #[inline]
+    fn note_span_write(&mut self, row: usize, start_col: usize, end_col: usize) {
+        GraphicsState::note_span_write(self, row, start_col, end_col);
+    }
+
+    #[inline]
+    fn take_layer(&mut self) -> (crate::vte::host::OverlayLayer, bool) {
+        (
+            crate::vte::host::OverlayLayer::new(self.snapshot_rects(), self.take_touched_rows()),
+            self.has_unbounded(),
+        )
     }
 }
 
@@ -223,6 +240,12 @@ impl RectList {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len == 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn as_slice(&self) -> &[Rect] {
+        &self.items[..self.len as usize]
     }
 
     /// The live rects, in insertion order.

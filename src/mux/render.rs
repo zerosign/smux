@@ -84,12 +84,12 @@ fn highlight_selection(pane: &Pane, clipped: Rect, compositor: &mut Compositor, 
     }
 }
 
-fn reemit_strips<'a>(
+fn reemit_strips(
     compositor: &mut Compositor,
     clipped: Rect,
     max_rows: usize,
     touched: &crate::term::damage::DamageTracker,
-    rects: impl IntoIterator<Item = &'a Rect> + Copy,
+    rects: &[Rect],
 ) {
     for r in touched {
         if r >= max_rows {
@@ -136,29 +136,16 @@ fn compose_pane(
         let overlay = pane.grid.host_mut().take_pixel_overlay();
         let to_screen =
             |r: Rect| Rect::new(clipped.x + r.x, clipped.y + r.y, r.width, r.height).clip(clipped);
-        if let Some(ov) = overlay.sixel.0 {
-            reemit_strips(compositor, clipped, max_rows, &overlay.sixel.1, &[ov]);
-            let sr = to_screen(ov);
-            if sr.width > 0 && sr.height > 0 {
-                screen_pixels.push(sr);
-            }
-        }
-        if !overlay.graphics.0.is_empty() {
-            reemit_strips(
-                compositor,
-                clipped,
-                max_rows,
-                &overlay.graphics.1,
-                &overlay.graphics.0,
-            );
-            for &r in &overlay.graphics.0 {
+        for layer in overlay.layers() {
+            reemit_strips(compositor, clipped, max_rows, layer.touched(), layer.rects());
+            for &r in layer.rects() {
                 let sr = to_screen(r);
                 if sr.width > 0 && sr.height > 0 {
                     screen_pixels.push(sr);
                 }
             }
         }
-        if overlay.unbounded {
+        if overlay.is_unbounded() {
             screen_pixels.push(clipped);
         }
     }
