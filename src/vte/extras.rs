@@ -147,31 +147,6 @@ impl<V: Copy> RowEntries<V> {
     }
 
     #[inline]
-    fn remove(&mut self, col: usize) -> usize {
-        match self {
-            Self::Sparse(v) => {
-                let Ok(col_u16) = u16::try_from(col) else {
-                    return 0;
-                };
-                if let Some(pos) = v.iter().position(|(c, _)| *c == col_u16) {
-                    v.swap_remove(pos);
-                    1
-                } else {
-                    0
-                }
-            }
-            Self::Dense { cells, count } => {
-                if col < cells.len() && cells[col].take().is_some() {
-                    *count -= 1;
-                    1
-                } else {
-                    0
-                }
-            }
-        }
-    }
-
-    #[inline]
     fn clear(&mut self) -> usize {
         match self {
             Self::Sparse(v) => {
@@ -249,25 +224,6 @@ impl<V: Copy> RowCellMap<V> {
         let delta = self.rows[phys_r].set(col, val);
         if delta > 0 {
             self.len += 1;
-        }
-    }
-
-    #[inline]
-    fn remove(&mut self, phys_r: usize, col: usize) {
-        if self.len == 0 {
-            return;
-        }
-        let Some(row) = self.rows.get_mut(phys_r) else {
-            return;
-        };
-        self.len -= row.remove(col);
-    }
-
-    #[inline]
-    fn sync(&mut self, phys_r: usize, col: usize, val: Option<V>) {
-        match val {
-            Some(v) => self.set(phys_r, col, v),
-            None => self.remove(phys_r, col),
         }
     }
 
@@ -506,16 +462,6 @@ impl CellExtras {
     pub fn clear_row_range(&mut self, phys_r: usize, range: std::ops::Range<usize>) {
         self.ul_colors.clear_range(phys_r, range.clone());
         self.hyperlink_cells.clear_range(phys_r, range);
-    }
-
-    #[inline]
-    pub fn record_cell(&mut self, phys_r: usize, col: usize) {
-        let ul = NonZeroU32::new(self.ul_color);
-        self.ul_colors.sync(phys_r, col, ul);
-        let link = self
-            .active_hyperlink
-            .and_then(|id| id.checked_add(1).and_then(NonZeroU16::new));
-        self.hyperlink_cells.sync(phys_r, col, link);
     }
 
     #[inline]

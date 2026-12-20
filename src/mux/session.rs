@@ -238,9 +238,9 @@ impl Session {
     pub fn apply_config(&mut self, cfg: crate::config::Config) {
         let (theme, tab_bar_pos, perf, keys, features) = cfg.take_parts();
         let scheme = if theme.name == "light" {
-            crate::vte::host::ColorScheme::Light
+            crate::vte::ColorScheme::Light
         } else {
-            crate::vte::host::ColorScheme::Dark
+            crate::vte::ColorScheme::Dark
         };
         self.theme = theme;
         self.workspace.apply_theme(scheme);
@@ -449,9 +449,9 @@ impl Session {
             return Err("unknown theme name");
         };
         let scheme = if theme.name == "light" {
-            crate::vte::host::ColorScheme::Light
+            crate::vte::ColorScheme::Light
         } else {
-            crate::vte::host::ColorScheme::Dark
+            crate::vte::ColorScheme::Dark
         };
         self.theme = theme;
         self.workspace.apply_theme(scheme);

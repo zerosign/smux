@@ -448,9 +448,6 @@ mod noop {
 
     impl SixelState {
         #[inline]
-        pub fn clear(&mut self) {}
-
-        #[inline]
         #[must_use]
         pub const fn overlay(&self) -> Option<Rect> {
             None

@@ -668,9 +668,10 @@ impl ScreenBuffer {
         &mut self.cells[start..start + self.width]
     }
 
+    #[cfg(test)]
     #[inline]
     #[must_use]
-    pub fn cell(&self, r: usize, c: usize) -> &TerminalCell {
+    pub(super) fn cell(&self, r: usize, c: usize) -> &TerminalCell {
         let start = self.row_start(r);
         &self.cells[start + c]
     }

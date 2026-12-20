@@ -142,11 +142,6 @@ impl CursorState {
     }
 
     #[inline]
-    pub fn advance_col(&mut self, delta: usize) {
-        self.pos.col += delta;
-    }
-
-    #[inline]
     pub fn advance_row(&mut self, delta: usize) {
         self.pos.row += delta;
     }

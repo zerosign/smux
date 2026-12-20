@@ -221,7 +221,7 @@ impl Workspace {
         any_pending
     }
 
-    pub fn apply_theme(&mut self, scheme: crate::vte::host::ColorScheme) {
+    pub fn apply_theme(&mut self, scheme: crate::vte::ColorScheme) {
         self.for_each_pane_mut(|_, pane| pane.apply_color_scheme(scheme));
     }
 

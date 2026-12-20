@@ -4,6 +4,7 @@ use crate::term::pen::Pen;
 
 use super::extras::CellExtras;
 
+#[cfg(test)]
 #[inline]
 #[must_use]
 pub fn xterm_256_to_rgb(idx: u8) -> u32 {

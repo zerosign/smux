@@ -17,7 +17,7 @@ use crate::mux::pane::Pane;
 use crate::mux::tab::TabPanes;
 use crate::mux::workspace::{PaneSlot, PaneVisit, Workspace};
 use crate::ui::sink::FrameBuffer;
-use crate::vte::host::HostEvent;
+use crate::vte::HostEvent;
 
 /// Session-level attention coordinator holding cross-frame watch history and policy.
 #[derive(Debug)]
@@ -109,11 +109,11 @@ impl Attention {
         workspace.for_each_pane_mut(|slot, pane| {
             let pane_label = match slot {
                 PaneSlot::Active { tab_id } => {
-                    if pane.grid.host().bell_latched() {
-                        if self.bell == BellMode::Watch && was_same_active {
-                            fb.write_str("\x07");
-                        }
-                        pane.grid.host_mut().take_bell_latch();
+                    if pane.grid.host_mut().take_bell_latch()
+                        && self.bell == BellMode::Watch
+                        && was_same_active
+                    {
+                        fb.write_str("\x07");
                     }
                     label(tab_id, pane)
                 }

@@ -1,13 +1,13 @@
 mod csi;
 mod cursor;
-pub mod dcs_apc;
-pub mod extras;
-pub mod graphics;
-pub mod host;
-pub mod modes;
-pub mod screen;
-pub mod sgr;
-pub mod sixel;
+mod dcs_apc;
+mod extras;
+mod graphics;
+mod host;
+mod modes;
+mod screen;
+mod sgr;
+mod sixel;
 mod text;
 
 #[cfg(test)]
@@ -16,27 +16,27 @@ mod tests;
 use crate::layout::bsp::{CellPx, GridPos, GridSize};
 use crate::layout::geom::ColSpan;
 use crate::mux::osc_7501::ProgramStatus;
-use crate::parser::TerminalHandler;
 use crate::term::cell::TerminalCell;
 use crate::term::cursor::CursorStyle;
+#[cfg(test)]
 use crate::term::pen::Pen;
 use crate::term::ring::Buffer;
 
 use cursor::{CharsetState, CursorState};
 use dcs_apc::DcsApcHandler;
 use extras::CellExtras;
-pub use host::{HostEvent, HostMirrors};
+pub use host::{ColorScheme, HostEvent, HostMirrors};
 use host::HostBridge;
 use modes::{ModeHandler, TerminalModes};
 use screen::{ScreenBuffer, ScreenMode, VS16};
 
 /// Zero-overhead static-dispatch sink for terminal query replies (`DSR`, `DA`, `DECRQM`, `OSC 52`, `XTGETTCAP`, Kitty).
-pub trait ReplySink {
+pub(super) trait ReplySink {
     fn write_reply(&mut self, data: &[u8]);
 }
 
 #[derive(Clone, Copy)]
-pub struct PtyReplyFd(pub i32);
+pub(super) struct PtyReplyFd(pub(super) i32);
 
 impl ReplySink for PtyReplyFd {
     #[inline]
@@ -103,14 +103,16 @@ impl PaneGrid {
     pub fn height(&self) -> usize {
         self.screen.height()
     }
+    #[cfg(test)]
     #[inline]
     #[must_use]
-    pub fn scroll_top(&self) -> usize {
+    pub(super) fn scroll_top(&self) -> usize {
         self.screen.scroll_top()
     }
+    #[cfg(test)]
     #[inline]
     #[must_use]
-    pub fn scroll_bottom(&self) -> usize {
+    pub(super) fn scroll_bottom(&self) -> usize {
         self.screen.scroll_bottom()
     }
     #[inline]
@@ -133,9 +135,10 @@ impl PaneGrid {
     pub fn cursor_style(&self) -> CursorStyle {
         self.cursor.style()
     }
+    #[cfg(test)]
     #[inline]
     #[must_use]
-    pub fn cursor_pen(&self) -> Pen {
+    pub(super) fn cursor_pen(&self) -> Pen {
         self.cursor.pen()
     }
     #[cfg(test)]
@@ -210,50 +213,40 @@ impl PaneGrid {
 
     #[inline]
     #[must_use]
-    pub const fn cell_px(&self) -> CellPx {
+    pub(super) fn cell_px(&self) -> CellPx {
         self.cell_px
     }
 
     #[inline]
     #[must_use]
-    pub fn grid_pixels(&self) -> (usize, usize) {
+    pub(super) fn grid_pixels(&self) -> (usize, usize) {
         self.cell_px.grid_pixels(self.screen.size())
     }
 
     #[inline]
     #[must_use]
-    pub fn cpr_coords(&self) -> (usize, usize) {
+    pub(super) fn cpr_coords(&self) -> (usize, usize) {
         self.cursor.cpr_coords(self.screen.last_col())
     }
 
     #[inline]
-    pub fn sync_pen_flags(&mut self) {
-        self.cursor.pen_mut().sync_template(self.extras.pen_flags());
-    }
-
-    #[inline]
-    pub fn clear_row_extras(&mut self, phys_r: usize) {
+    pub(super) fn clear_row_extras(&mut self, phys_r: usize) {
         self.extras.clear_row(phys_r);
     }
 
     #[inline]
-    pub fn clear_row_extras_range(&mut self, phys_r: usize, range: std::ops::Range<usize>) {
+    pub(super) fn clear_row_extras_range(&mut self, phys_r: usize, range: std::ops::Range<usize>) {
         self.extras.clear_row_range(phys_r, range);
     }
 
     #[inline]
     #[must_use]
-    pub fn needs_cell_extras(&self, phys_r: usize) -> bool {
+    pub(super) fn needs_cell_extras(&self, phys_r: usize) -> bool {
         self.extras.needs_cell_sync(phys_r)
     }
 
     #[inline]
-    pub fn record_cell_extras(&mut self, phys_r: usize, col: usize) {
-        self.extras.record_cell(phys_r, col);
-    }
-
-    #[inline]
-    pub fn sync_row_extras_range(&mut self, phys_r: usize, range: std::ops::Range<usize>) {
+    pub(super) fn sync_row_extras_range(&mut self, phys_r: usize, range: std::ops::Range<usize>) {
         self.extras.sync_row_range(phys_r, range);
     }
 
@@ -267,24 +260,10 @@ impl PaneGrid {
         }
     }
 
-    #[inline]
-    pub fn mark_row_wide(&mut self, row: usize) {
-        self.screen.mark_row_wide(row);
-    }
-
-    #[inline]
-    pub fn clear_all_wide(&mut self) {
-        self.screen.clear_all_wide();
-    }
-
-    #[inline]
-    pub fn clear_row_wide(&mut self, row: usize) {
-        self.screen.clear_row_wide(row);
-    }
-
+    #[cfg(test)]
     #[inline]
     #[must_use]
-    pub fn is_row_wide(&self, row: usize) -> bool {
+    pub(super) fn is_row_wide(&self, row: usize) -> bool {
         self.screen.is_row_wide(row)
     }
 
@@ -347,37 +326,44 @@ impl PaneGrid {
 
     #[inline]
     #[must_use]
-    pub fn row_start(&self, r: usize) -> usize {
-        self.screen.row_start(r)
-    }
-
-    #[inline]
-    pub fn reset_row_map(&mut self) {
-        self.screen.reset_row_map();
-    }
-
-    #[inline]
-    #[must_use]
     pub fn row_cells(&self, r: usize) -> &[TerminalCell] {
         self.screen.row_cells(r)
     }
 
+    #[cfg(test)]
     #[inline]
-    pub fn row_cells_mut(&mut self, r: usize) -> &mut [TerminalCell] {
+    pub(crate) fn row_cells_mut(&mut self, r: usize) -> &mut [TerminalCell] {
         self.screen.row_cells_mut(r)
     }
 
+    #[cfg(test)]
     #[inline]
     #[must_use]
-    pub fn cell(&self, r: usize, c: usize) -> &TerminalCell {
+    pub(super) fn cell(&self, r: usize, c: usize) -> &TerminalCell {
         self.screen.cell(r, c)
     }
 
-    pub fn normalize_rows(&mut self) {
-        self.screen.normalize_rows();
+    #[inline]
+    pub fn notify_focus(&self, focused: bool) {
+        if self.modes.focus_reporting() {
+            let seq: &[u8] = if focused { b"\x1b[I" } else { b"\x1b[O" };
+            write_pty_response(self.pty_master_fd, seq);
+        }
     }
 
-    pub fn resize(&mut self, new_size: GridSize, scrollback: &mut Buffer) {
+    pub fn set_color_scheme(&mut self, scheme: ColorScheme) {
+        self.host.set_color_scheme(scheme);
+        if self.modes.color_scheme_reporting() {
+            write_pty_response(self.pty_master_fd, scheme.dsr_notification());
+        }
+    }
+
+    pub fn resize(
+        &mut self,
+        new_size: GridSize,
+        scrollback: &mut Buffer,
+        viewport: &mut impl VteViewport,
+    ) {
         if new_size.is_empty() {
             return;
         }
@@ -385,11 +371,11 @@ impl PaneGrid {
             self.alt
                 .resize(&mut self.screen, &mut self.cursor, new_size, scrollback);
         self.extras.shift_rows_up(scroll_off);
+        viewport.sync_cursor(self.cursor.pos());
 
-        if self.modes.in_band_resize() && self.pty_master_fd >= 0 {
+        if self.modes.in_band_resize() {
             let seq = format!("\x1b[48;{};{};0;0t", new_size.height, new_size.width);
-            let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(self.pty_master_fd) };
-            let _ = rustix::io::write(fd, seq.as_bytes());
+            write_pty_response(self.pty_master_fd, seq.as_bytes());
         }
     }
 
@@ -420,7 +406,7 @@ impl PaneGrid {
         self.cursor.set_visible(true);
     }
 
-    pub fn reset_to_initial_state(&mut self, viewport: &mut impl VteViewport) {
+    pub(super) fn reset_to_initial_state(&mut self, viewport: &mut impl VteViewport) {
         self.screen.reset_scroll_region();
         self.cursor.reset();
         viewport.sync_cursor(self.cursor.pos());
@@ -443,7 +429,7 @@ impl PaneGrid {
 
     #[inline]
     #[must_use]
-    pub fn erase_cell(&self) -> TerminalCell {
+    pub(super) fn erase_cell(&self) -> TerminalCell {
         TerminalCell {
             codepoint: 0,
             attr: 0,
@@ -455,7 +441,12 @@ impl PaneGrid {
     }
 
     #[inline]
-    pub fn erase_row_span(&mut self, row: usize, span: ColSpan, viewport: &mut impl VteViewport) {
+    pub(super) fn erase_row_span(
+        &mut self,
+        row: usize,
+        span: ColSpan,
+        viewport: &mut impl VteViewport,
+    ) {
         let empty = self.erase_cell();
         let Some(repaired) = self.screen.erase_row_span(row, span, empty) else {
             return;
@@ -498,7 +489,7 @@ impl PaneGrid {
     }
 
     #[inline]
-    pub fn scroll_up_region(
+    pub(super) fn scroll_up_region(
         &mut self,
         top: usize,
         bottom: usize,
@@ -523,7 +514,7 @@ impl PaneGrid {
     }
 
     #[inline]
-    pub fn delete_line_region(
+    pub(super) fn delete_line_region(
         &mut self,
         top: usize,
         bottom: usize,
@@ -540,7 +531,7 @@ impl PaneGrid {
     }
 
     #[inline]
-    pub fn scroll_down_region(
+    pub(super) fn scroll_down_region(
         &mut self,
         top: usize,
         bottom: usize,
@@ -557,7 +548,11 @@ impl PaneGrid {
     }
 
     #[inline]
-    pub fn scroll_up_one_line(&mut self, scrollback: &mut Buffer, viewport: &mut impl VteViewport) {
+    pub(super) fn scroll_up_one_line(
+        &mut self,
+        scrollback: &mut Buffer,
+        viewport: &mut impl VteViewport,
+    ) {
         let (top, bot) = self.screen.scroll_region();
         self.scroll_up_region(top, bot, 1, scrollback, viewport);
     }
@@ -595,12 +590,7 @@ impl<V: VteViewport> VteDispatcher<'_, V> {
     }
 
     #[inline]
-    pub fn print(&mut self, c: char) {
-        self.print_char(c);
-    }
-
-    #[inline]
-    pub fn sync_cursor(&mut self) {
+    pub(super) fn sync_cursor(&mut self) {
         self.viewport.sync_cursor(self.grid.cursor.pos());
     }
 
@@ -619,7 +609,7 @@ impl<V: VteViewport> VteDispatcher<'_, V> {
 
     /// Current value of a tracked DEC private mode (XTSAVE reads this).
     #[must_use]
-    pub fn dec_mode_value(&self, mode: u16) -> bool {
+    pub(super) fn dec_mode_value(&self, mode: u16) -> bool {
         match mode {
             25 => self.grid.cursor.is_visible(),
             47 | 1047 | 1049 => self.grid.alt.is_alternate(),
@@ -627,7 +617,7 @@ impl<V: VteViewport> VteDispatcher<'_, V> {
         }
     }
 
-    pub fn set_dec_mode(&mut self, mode: u16, enable: bool) {
+    pub(super) fn set_dec_mode(&mut self, mode: u16, enable: bool) {
         self.mode_handler().set_dec_mode(mode, enable);
         self.sync_cursor();
     }

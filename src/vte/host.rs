@@ -341,12 +341,12 @@ impl HostBridge {
     }
     #[inline]
     #[must_use]
-    pub const fn color_scheme(&self) -> ColorScheme {
+    pub(super) const fn color_scheme(&self) -> ColorScheme {
         self.color_scheme
     }
     #[inline]
-    pub fn color_scheme_mut(&mut self) -> &mut ColorScheme {
-        &mut self.color_scheme
+    pub(super) fn set_color_scheme(&mut self, scheme: ColorScheme) {
+        self.color_scheme = scheme;
     }
     #[inline]
     pub fn drain_events(&mut self) -> std::vec::Drain<'_, HostEvent> {

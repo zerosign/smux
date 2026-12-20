@@ -90,17 +90,11 @@ impl Pane {
 
     #[inline]
     pub fn notify_focus(&self, focused: bool) {
-        if self.grid.modes().focus_reporting() {
-            let seq: &[u8] = if focused { b"\x1b[I" } else { b"\x1b[O" };
-            let _ = rustix::io::write(&self.pty.master, seq);
-        }
+        self.grid.notify_focus(focused);
     }
 
-    pub fn apply_color_scheme(&mut self, scheme: crate::vte::host::ColorScheme) {
-        *self.grid.host_mut().color_scheme_mut() = scheme;
-        if self.grid.modes().color_scheme_reporting() {
-            let _ = rustix::io::write(&self.pty.master, scheme.dsr_notification());
-        }
+    pub fn apply_color_scheme(&mut self, scheme: crate::vte::ColorScheme) {
+        self.grid.set_color_scheme(scheme);
     }
 
     #[inline]
@@ -243,8 +237,7 @@ impl Pane {
             return;
         }
         let size = rect.grid_size();
-        self.grid.resize(size, &mut self.buffer);
-        self.viewport.sync_cursor(self.grid.cursor_pos());
+        self.grid.resize(size, &mut self.buffer, &mut self.viewport);
         self.clamp_scrollback();
         if let Some(cm) = &mut self.copy_mode {
             let clamped = size.clamp_pos(cm.cursor());

@@ -67,7 +67,7 @@ impl TestVte {
 
     fn resize(&mut self, cols: usize, rows: usize) {
         self.grid
-            .resize(GridSize::new(cols, rows), &mut self.scrollback);
+            .resize(GridSize::new(cols, rows), &mut self.scrollback, &mut self.viewport);
     }
 
     fn try_read_reply(&self) -> Result<Vec<u8>, rustix::io::Errno> {
@@ -638,7 +638,7 @@ fn test_vte_mode_2048_2031_996n_osc22_and_modify_other_keys(#[with(80, 24)] mut 
     vte_pipe.feed(b"\x1b[?996n");
     assert_eq!(vte_pipe.read_reply(), b"\x1b[?997;1n");
 
-    *vte_pipe.grid.host.color_scheme_mut() = crate::vte::host::ColorScheme::Light;
+    vte_pipe.grid.set_color_scheme(ColorScheme::Light);
     vte_pipe.feed(b"\x1b[?996n");
     assert_eq!(vte_pipe.read_reply(), b"\x1b[?997;2n");
 

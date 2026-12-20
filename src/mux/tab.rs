@@ -418,7 +418,7 @@ impl Tab {
         any_pending
     }
 
-    pub fn apply_theme(&mut self, scheme: crate::vte::host::ColorScheme) {
+    pub fn apply_theme(&mut self, scheme: crate::vte::ColorScheme) {
         for pane in self.panes.values_mut() {
             pane.apply_color_scheme(scheme);
         }
