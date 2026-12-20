@@ -35,11 +35,11 @@ daemons and session persistence in favor of low-latency tiling, tabs, and pane m
 
 ## How Fast Is It?
 
-Sequential `40×120` PTY benchmarks (`master` @ `13ff959`) and the historical `69e3241` 5-terminal Wayland matrix live in [BENCHMARKS.md](BENCHMARKS.md):
+Sequential `40×120` PTY benchmarks (`13ff959`) and the sandboxed `40×120` 5-terminal Wayland matrix (`c2dab04`) live in [BENCHMARKS.md](BENCHMARKS.md):
 
 - **Snappy typing & Neovim:** Raw key echo hits **47.0 µs** p50 (`tmux` `82.4 µs`, `zellij` `241.8 µs`), `60 MB` colored ASCII flood finishes in **0.647 s** (`zellij` `1.806 s`, `tmux` `2.462 s`), and interactive Neovim + LSP sits at **1,421.7 µs** p50 / **3,752.1 µs** p90 (`tmux` `1,597.4` / `5,539.8 µs`, `zellij` `4,204.5` / `6,085.0 µs`).
-- **Throughput:** Headless `vtebench` finishes `light_cells` in **3.0 ms** (`2.94 ms` mean vs `zellij` `3.63 ms`, `tmux` `29.12 ms`), `medium_cells` in **8.0 ms** (`zellij` `17.0 ms`, `tmux` `70.0 ms`), `sync_medium_cells` in **9.0 ms**, `unicode` in **8.0 ms**, and `dense_cells` in **20.0 ms** (`tmux` `246.0 ms`, `zellij` `13.0 ms`). Across `foot`, `alacritty`, `ghostty`, `kitty`, and `wezterm` at `69e3241`, `smux` led on every frame-diffable workload.
-- **Where it's still behind:** Regional `scrolling` sits at **281.0 ms** headless (`zellij` `242.5 ms`, `tmux` `337.0 ms`) due to row-movement L1D cache misses (`7.38%`), and `227×80` `vtebench` A/B checks show `cursor_motion` (`+36.3%`) and `medium_cells` (`+12.2%`) regressions vs the pre-refactor `/usr/bin/smux` binary.
+- **Throughput:** Headless `vtebench` finishes `light_cells` in **3.0 ms** (`2.94 ms` mean vs `zellij` `3.63 ms`, `tmux` `29.12 ms`), `medium_cells` in **8.0 ms** (`zellij` `17.0 ms`, `tmux` `70.0 ms`), `sync_medium_cells` in **9.0 ms**, `unicode` in **8.0 ms**, and `dense_cells` in **20.0 ms** (`tmux` `246.0 ms`, `zellij` `13.0 ms`). Across `foot`, `alacritty`, `ghostty`, `kitty`, and `wezterm` at `40×120` (`c2dab04`), `smux` leads all multiplexers on `cursor_motion` (`8.16–8.79 ms`), `dense_cells` (`19.90–23.11 ms`), `light_cells` (`3.02–3.48 ms`), `medium_cells` (`8.51–9.59 ms`), and `sync_medium_cells` (`8.93–9.86 ms`).
+- **Where it's still behind:** Regional `scrolling` sits at **281.0 ms** headless and **277.85–290.00 ms** across the 5 Wayland terminals (`zellij` `242.5 ms` headless / `246.64–264.38 ms` Wayland) due to row-movement L1D cache misses (`7.38%`), and `227×80` `vtebench` A/B checks show `cursor_motion` (`+36.3%`) and `medium_cells` (`+12.2%`) regressions vs the pre-refactor `/usr/bin/smux` binary.
 
 ## Documentation Index
 
