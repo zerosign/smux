@@ -1,5 +1,3 @@
-use std::simd::prelude::SimdUint;
-
 use crate::layout::bsp::{GridPos, GridSize};
 use crate::term::cell::{TerminalCell, pair_closed_cols};
 use crate::term::ring::Buffer;
@@ -244,7 +242,7 @@ impl ScreenBuffer {
 
     /// Writes `chunk` of 7-bit ASCII bytes starting at `(row, start_col)`, breaking
     /// wide pairs only when the target span overlaps existing wide cells/extras.
-    pub(super) fn write_ascii_slice(
+    pub(super) fn write_ascii(
         &mut self,
         row: usize,
         start_col: usize,
@@ -275,54 +273,12 @@ impl ScreenBuffer {
             }
         } else {
             let mut cell = template;
-            let mut offset = 0;
-            let dst = &mut self.cells[start_idx..end_idx];
-            while offset + 4 <= to_write {
-                let cps =
-                    std::simd::Simd::<u8, 4>::from_slice(&chunk[offset..offset + 4]).cast::<u32>();
-                let mut c0 = cell;
-                let mut c1 = cell;
-                let mut c2 = cell;
-                let mut c3 = cell;
-                c0.codepoint = cps[0];
-                c1.codepoint = cps[1];
-                c2.codepoint = cps[2];
-                c3.codepoint = cps[3];
-                dst[offset] = c0;
-                dst[offset + 1] = c1;
-                dst[offset + 2] = c2;
-                dst[offset + 3] = c3;
-                offset += 4;
-            }
-            while offset < to_write {
-                cell.codepoint = u32::from(chunk[offset]);
-                dst[offset] = cell;
-                offset += 1;
+            for (dst_cell, &b) in self.cells[start_idx..end_idx].iter_mut().zip(chunk) {
+                cell.codepoint = u32::from(b);
+                *dst_cell = cell;
             }
         }
         true
-    }
-
-    #[inline]
-    pub(super) fn stamp_ascii_if_plain(
-        &mut self,
-        row: usize,
-        col: usize,
-        cell: TerminalCell,
-    ) -> bool {
-        if row >= self.height || col + 1 >= self.width {
-            return false;
-        }
-        let idx = self.row_start(row) + col;
-        let Some(existing) = self.cells.get(idx) else {
-            return false;
-        };
-        if existing.flags == 0 && existing.width <= 1 {
-            self.cells[idx] = cell;
-            true
-        } else {
-            false
-        }
     }
 
     /// Writes one printable cell (single-width or 2-column wide pair) at `(row, col)`.
