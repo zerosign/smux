@@ -1,7 +1,6 @@
-use crate::layout::bsp::{GridSize, SplitAxis};
+use crate::layout::bsp::SplitAxis;
 use crate::mux::session::Session;
 use crate::mux::workspace::{FocusMatch, PaneVisit};
-use crate::ui::theme::Theme;
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -342,83 +341,44 @@ impl Session {
     }
 
     fn cmd_split_pane(&mut self, axis: SplitAxis) -> String {
-        let new_pane_id = self.workspace.next_pane_id();
-        let tab_id = self.workspace.active_tab().id;
-        let (active_w, active_h) = self.active_pane_size();
-        let size = axis.second_pane_size(GridSize::new(active_w as usize, active_h as usize));
-        let cwd = self.active_pane_cwd();
-        match crate::mux::pty::open_pty(size) {
-            Ok(pair) => {
-                let child_pid = match crate::mux::pty::spawn_login_shell(
-                    pair.slave,
-                    &self.host.sock_path,
-                    new_pane_id,
-                    tab_id,
-                    cwd.as_deref(),
-                ) {
-                    Ok(pid) => pid,
-                    Err(e) => return format!(r#"{{"status":"error","message":"{e}"}}"#),
-                };
-                match self.split_pane(child_pid, axis, pair.master) {
-                    Ok(id) => format!(r#"{{"status":"ok","pane_id":{id}}}"#),
-                    Err(e) => format!(r#"{{"status":"error","message":"{e}"}}"#),
-                }
-            }
+        match self.spawn_split(axis) {
+            Ok(id) => format!(r#"{{"status":"ok","pane_id":{id}}}"#),
             Err(e) => format!(r#"{{"status":"error","message":"{e}"}}"#),
         }
     }
 
     fn cmd_focus(&mut self, query: &str) -> String {
-        let Some(hit) = self.workspace.find_focus_target(query) else {
-            return format!(r#"{{"status":"error","message":"target '{query}' not found"}}"#);
-        };
-        let (tab_idx, reply) = match hit {
-            FocusMatch::Pane { pane_id, tab_id, tab_idx } => (
-                tab_idx,
-                format!(r#"{{"status":"ok","focused_pane":{pane_id},"tab_id":{tab_id}}}"#),
-            ),
-            FocusMatch::Tab { tab_id, tab_idx } => {
-                (tab_idx, format!(r#"{{"status":"ok","focused_tab":{tab_id}}}"#))
+        match self.focus_target(query) {
+            Ok(FocusMatch::Pane { pane_id, tab_id, .. }) => {
+                format!(r#"{{"status":"ok","focused_pane":{pane_id},"tab_id":{tab_id}}}"#)
             }
-            FocusMatch::Process { pane_id, tab_id, tab_idx, process } => (
-                tab_idx,
-                format!(
-                    r#"{{"status":"ok","focused_pane":{pane_id},"process":"{process}","tab_id":{tab_id}}}"#
-                ),
+            Ok(FocusMatch::Tab { tab_id, .. }) => {
+                format!(r#"{{"status":"ok","focused_tab":{tab_id}}}"#)
+            }
+            Ok(FocusMatch::Process {
+                pane_id,
+                tab_id,
+                process,
+                ..
+            }) => format!(
+                r#"{{"status":"ok","focused_pane":{pane_id},"process":"{process}","tab_id":{tab_id}}}"#
             ),
-        };
-        self.switch_tab(tab_idx);
-        self.close_switcher();
-        self.needs_render = true;
-        reply
+            Err(msg) => format!(r#"{{"status":"error","message":"{msg}"}}"#),
+        }
     }
 
     fn cmd_set_theme(&mut self, name: &str) -> String {
-        let Some(t) = Theme::from_name(name) else {
-            return r#"{"status":"error","message":"unknown theme name"}"#.to_string();
-        };
-        let scheme = if t.name == "light" {
-            crate::vte::host::ColorScheme::Light
-        } else {
-            crate::vte::host::ColorScheme::Dark
-        };
-        self.theme = t;
-        self.workspace.apply_theme(scheme);
-        self.invalidate_all();
-        self.needs_render = true;
-        format!(r#"{{"status":"ok","theme":"{}"}}"#, self.theme.name)
+        match self.set_theme(name) {
+            Ok(theme_name) => format!(r#"{{"status":"ok","theme":"{theme_name}"}}"#),
+            Err(msg) => format!(r#"{{"status":"error","message":"{msg}"}}"#),
+        }
     }
 
     fn cmd_close_tab(&mut self, tab_id: Option<u32>) -> String {
-        if self.workspace.tab_count() <= 1 {
-            return r#"{"status":"error","message":"cannot close last tab"}"#.to_string();
+        match self.close_tab_by_id(tab_id) {
+            Ok(()) => r#"{"status":"ok"}"#.to_string(),
+            Err(msg) => format!(r#"{{"status":"error","message":"{msg}"}}"#),
         }
-        let target_id = tab_id.unwrap_or_else(|| self.workspace.active_tab().id);
-        if let Some(pos) = self.workspace.tab_idx_by_id(target_id) {
-            self.close_tab(pos);
-            return r#"{"status":"ok"}"#.to_string();
-        }
-        r#"{"status":"error","message":"tab not found"}"#.to_string()
     }
 
     fn cmd_list_stashed(&self) -> String {
@@ -453,20 +413,15 @@ impl Session {
                 Err(e) => format!(r#"{{"status":"error","message":"{e}"}}"#),
             },
             ControlCommand::RenameTab { title } => {
-                self.workspace.rename_active_tab(title.clone());
-                self.tab_bar.mark_dirty();
-                self.needs_render = true;
-                self.update_window_title();
+                self.rename_active_tab(title.clone());
                 format!(r#"{{"status":"ok","title":"{title}"}}"#)
             }
             ControlCommand::SelectTab { tab_id } => {
-                if let Some(target_id) = tab_id
-                    && let Some(pos) = self.workspace.tab_idx_by_id(target_id)
-                {
-                    self.switch_tab(pos);
-                    return r#"{"status":"ok"}"#.to_string();
+                if tab_id.is_some_and(|id| self.select_tab_by_id(id)) {
+                    r#"{"status":"ok"}"#.to_string()
+                } else {
+                    r#"{"status":"error","message":"tab not found"}"#.to_string()
                 }
-                r#"{"status":"error","message":"tab not found"}"#.to_string()
             }
             ControlCommand::CloseTab { tab_id } => self.cmd_close_tab(tab_id),
             ControlCommand::ChooseTree => {

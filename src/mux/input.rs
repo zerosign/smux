@@ -5,8 +5,7 @@ use crate::input::copy_mode::CopyInput;
 use crate::input::mouse::{
     MouseButton, MouseEvent, MouseEventKind, parse_sgr_mouse, virtualize_mouse_for_pane,
 };
-use crate::layout::bsp::{GridSize, ResizeDirection, SplitAxis};
-use crate::mux::pty::{open_pty, spawn_login_shell};
+use crate::layout::bsp::{ResizeDirection, SplitAxis};
 use crate::mux::session::{InteractionMode, Session, SplitDragState};
 use crate::ui::switcher::{PaneSwitcher, PaneSwitcherEntry, PaneSwitcherTarget, SwitcherInput};
 use crate::ui::tabbar::TabBarAction;
@@ -383,11 +382,10 @@ impl Session {
                     }
                 };
                 if !new_title.is_empty() {
-                    self.workspace.rename_active_tab(new_title);
-                    self.tab_bar.mark_dirty();
-                    self.update_window_title();
+                    self.rename_active_tab(new_title);
+                } else {
+                    self.needs_render = true;
                 }
-                self.needs_render = true;
             }
             b"\x1b" => {
                 self.interaction = InteractionMode::Normal;
@@ -450,29 +448,14 @@ impl Session {
         }
     }
 
-    fn spawn_split(&mut self, axis: SplitAxis) -> io::Result<()> {
-        let (active_w, active_h) = self.active_pane_size();
-        let size = axis.second_pane_size(GridSize::new(active_w as usize, active_h as usize));
-        let cwd = self.active_pane_cwd();
-        if let Ok(pair) = open_pty(size) {
-            let tab_id = self.workspace.active_tab().id;
-            let new_id = self.workspace.next_pane_id();
-            let child_pid = spawn_login_shell(
-                pair.slave,
-                &self.host.sock_path,
-                new_id,
-                tab_id,
-                cwd.as_deref(),
-            )?;
-            let _ = self.split_pane(child_pid, axis, pair.master);
-        }
-        Ok(())
-    }
-
     fn execute_action(&mut self, action: Action) -> io::Result<()> {
         match action {
-            Action::SplitVertical => self.spawn_split(SplitAxis::Vertical)?,
-            Action::SplitHorizontal => self.spawn_split(SplitAxis::Horizontal)?,
+            Action::SplitVertical => {
+                let _ = self.spawn_split(SplitAxis::Vertical);
+            }
+            Action::SplitHorizontal => {
+                let _ = self.spawn_split(SplitAxis::Horizontal);
+            }
             Action::NewTab => {
                 let _ = self.new_tab(None);
             }
@@ -491,19 +474,7 @@ impl Session {
             }
             Action::Detach => self.should_exit = true,
             Action::SelectTab(idx) => self.switch_tab(idx as usize),
-            Action::FocusNextPane => {
-                let was_zoomed = self.workspace.is_zoomed();
-                if let Some((prev_id, next_id)) = self.workspace.focus_next_pane() {
-                    self.update_pane_focus(prev_id, next_id);
-                    let effect = if was_zoomed {
-                        super::session::LayoutEffect::TabGeometry(self.workspace.active_tab_idx())
-                    } else {
-                        super::session::LayoutEffect::ChromeOnly
-                    };
-                    self.apply_layout_effect(effect);
-                    log::debug!("Switched active pane focus to {next_id}");
-                }
-            }
+            Action::FocusNextPane => self.focus_next_pane(),
             Action::FocusPaneLeft => self.focus_direction(-1, 0),
             Action::FocusPaneRight => self.focus_direction(1, 0),
             Action::FocusPaneUp => self.focus_direction(0, -1),

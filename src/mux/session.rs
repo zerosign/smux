@@ -243,6 +243,33 @@ impl Session {
         self.layout().chrome
     }
 
+    fn create_pane(
+        &mut self,
+        pane_id: u32,
+        child_pid: u32,
+        pty_master: OwnedFd,
+        rect: Rect,
+    ) -> io::Result<Pane> {
+        let viewport = Viewport::new(rect.x, rect.y, rect.width, rect.height);
+        let mut pane = Pane::new(pane_id, child_pid, pty_master, viewport, 2000)?;
+        pane.set_cell_px(self.cell_px);
+        self.register_pane(&mut pane)?;
+        Ok(pane)
+    }
+
+    fn spawn_shell(&self, pane_id: u32, tab_id: u32, size: GridSize) -> io::Result<(u32, OwnedFd)> {
+        let pair = crate::mux::pty::open_pty(size)?;
+        let cwd = self.active_pane_cwd();
+        let child_pid = crate::mux::pty::spawn_login_shell(
+            pair.slave,
+            &self.host.sock_path,
+            pane_id,
+            tab_id,
+            cwd.as_deref(),
+        )?;
+        Ok((child_pid, pair.master))
+    }
+
     /// Creates a new tab and, when a control socket is configured, spawns a login shell pane in it.
     ///
     /// # Errors
@@ -258,25 +285,11 @@ impl Session {
         let workspace = self.workspace_rect();
 
         if !self.host.sock_path.is_empty() {
-            let pty_pair = crate::mux::pty::open_pty(workspace.grid_size())?;
             let pane_id = self.workspace.alloc_pane_id();
-
-            let cwd = self.active_pane_cwd();
-            let child_pid = crate::mux::pty::spawn_login_shell(
-                pty_pair.slave,
-                &self.host.sock_path,
-                pane_id,
-                new_tab_id,
-                cwd.as_deref(),
-            )?;
-            let viewport =
-                Viewport::new(workspace.x, workspace.y, workspace.width, workspace.height);
-            let rect = workspace;
-            let mut pane = Pane::new(pane_id, child_pid, pty_pair.master, viewport, 2000)?;
-            pane.set_cell_px(self.cell_px);
-            self.register_pane(&mut pane)?;
-
-            tab.place_initial_pane(pane, rect);
+            let (child_pid, master) =
+                self.spawn_shell(pane_id, new_tab_id, workspace.grid_size())?;
+            let pane = self.create_pane(pane_id, child_pid, master, workspace)?;
+            tab.place_initial_pane(pane, workspace);
         }
 
         let tab_idx = self.workspace.push_tab(tab);
@@ -284,6 +297,76 @@ impl Session {
 
         log::debug!("Created new tab id {new_tab_id} (idx {tab_idx})");
         Ok(new_tab_id)
+    }
+
+    pub fn rename_active_tab(&mut self, title: String) {
+        self.workspace.rename_active_tab(title);
+        self.tab_bar.mark_dirty();
+        self.update_window_title();
+        self.needs_render = true;
+    }
+
+    pub fn select_tab_by_id(&mut self, tab_id: u32) -> bool {
+        let Some(pos) = self.workspace.tab_idx_by_id(tab_id) else {
+            return false;
+        };
+        self.switch_tab(pos);
+        true
+    }
+
+    /// Closes `tab_id` (or active tab when `None`).
+    ///
+    /// # Errors
+    /// Returns an error string when only one tab remains or `tab_id` does not exist.
+    pub fn close_tab_by_id(&mut self, tab_id: Option<u32>) -> Result<(), &'static str> {
+        if self.workspace.tab_count() <= 1 {
+            return Err("cannot close last tab");
+        }
+        let target_id = tab_id.unwrap_or_else(|| self.workspace.active_tab().id);
+        let Some(pos) = self.workspace.tab_idx_by_id(target_id) else {
+            return Err("tab not found");
+        };
+        self.close_tab(pos);
+        Ok(())
+    }
+
+    /// Switches active UI theme palette and notifies panes supporting color-scheme reporting.
+    ///
+    /// # Errors
+    /// Returns an error string if `name` is not a built-in theme name.
+    pub fn set_theme(&mut self, name: &str) -> Result<&'static str, &'static str> {
+        let Some(theme) = Theme::from_name(name) else {
+            return Err("unknown theme name");
+        };
+        let scheme = if theme.name == "light" {
+            crate::vte::host::ColorScheme::Light
+        } else {
+            crate::vte::host::ColorScheme::Dark
+        };
+        self.theme = theme;
+        self.workspace.apply_theme(scheme);
+        self.invalidate_all();
+        self.needs_render = true;
+        Ok(self.theme.name)
+    }
+
+    /// Resolves and focuses a pane/tab matching `query` (by ID, title, or process name).
+    ///
+    /// # Errors
+    /// Returns an error string if no target matches `query`.
+    pub fn focus_target(&mut self, query: &str) -> Result<crate::mux::workspace::FocusMatch, String> {
+        let Some(hit) = self.workspace.find_focus_target(query) else {
+            return Err(format!("target '{query}' not found"));
+        };
+        let tab_idx = match &hit {
+            crate::mux::workspace::FocusMatch::Pane { tab_idx, .. }
+            | crate::mux::workspace::FocusMatch::Tab { tab_idx, .. }
+            | crate::mux::workspace::FocusMatch::Process { tab_idx, .. } => *tab_idx,
+        };
+        self.switch_tab(tab_idx);
+        self.close_switcher();
+        self.needs_render = true;
+        Ok(hit)
     }
 
     pub fn copy_to_clipboard(&mut self, text: &str) {
@@ -473,16 +556,26 @@ impl Session {
         viewport: Viewport,
     ) -> io::Result<u32> {
         let pane_id = self.workspace.alloc_pane_id();
-
         let rect = viewport.bound();
-        let mut pane = Pane::new(pane_id, child_pid, pty_master, viewport, 2000)?;
-        pane.set_cell_px(self.cell_px);
-        self.register_pane(&mut pane)?;
+        let pane = self.create_pane(pane_id, child_pid, pty_master, rect)?;
 
         let _ = self.workspace.insert_pane_in_active_tab(pane, rect);
         self.invalidate_all();
 
         Ok(pane_id)
+    }
+
+    /// Opens a PTY + login shell and splits the active pane along `axis`.
+    ///
+    /// # Errors
+    /// Returns an `io::Error` if PTY creation, login-shell spawning, or split fails.
+    pub fn spawn_split(&mut self, axis: SplitAxis) -> io::Result<u32> {
+        let (active_w, active_h) = self.active_pane_size();
+        let size = axis.second_pane_size(GridSize::new(active_w as usize, active_h as usize));
+        let tab_id = self.workspace.active_tab().id;
+        let new_id = self.workspace.next_pane_id();
+        let (child_pid, master) = self.spawn_shell(new_id, tab_id, size)?;
+        self.split_pane(child_pid, axis, master)
     }
 
     /// Splits the active pane along `axis` and inserts a new pane for `pty_master`.
@@ -497,11 +590,7 @@ impl Session {
     ) -> io::Result<u32> {
         let new_pane_id = self.workspace.alloc_pane_id();
         let r2 = self.workspace.split_pane_tree(new_pane_id, axis)?;
-
-        let viewport = Viewport::new(r2.x, r2.y, r2.width, r2.height);
-        let mut new_pane = Pane::new(new_pane_id, child_pid, pty_master, viewport, 2000)?;
-        new_pane.set_cell_px(self.cell_px);
-        self.register_pane(&mut new_pane)?;
+        let new_pane = self.create_pane(new_pane_id, child_pid, pty_master, r2)?;
 
         self.workspace.insert_split_pane(new_pane);
         // Both the split target and the new pane got new cell rects.
@@ -517,16 +606,28 @@ impl Session {
         }
     }
 
+    fn finish_pane_focus(&mut self, prev_id: u32, next_id: u32, was_zoomed: bool) {
+        self.update_pane_focus(prev_id, next_id);
+        let effect = if was_zoomed {
+            LayoutEffect::TabGeometry(self.workspace.active_tab_idx())
+        } else {
+            LayoutEffect::ChromeOnly
+        };
+        self.apply_layout_effect(effect);
+    }
+
+    pub fn focus_next_pane(&mut self) {
+        let was_zoomed = self.workspace.is_zoomed();
+        if let Some((prev_id, next_id)) = self.workspace.focus_next_pane() {
+            self.finish_pane_focus(prev_id, next_id, was_zoomed);
+            log::debug!("Switched active pane focus to {next_id}");
+        }
+    }
+
     pub fn focus_direction(&mut self, dir_x: i32, dir_y: i32) {
         let was_zoomed = self.workspace.is_zoomed();
         if let Some((prev_id, id)) = self.workspace.focus_direction(dir_x, dir_y) {
-            self.update_pane_focus(prev_id, id);
-            let effect = if was_zoomed {
-                LayoutEffect::TabGeometry(self.workspace.active_tab_idx())
-            } else {
-                LayoutEffect::ChromeOnly
-            };
-            self.apply_layout_effect(effect);
+            self.finish_pane_focus(prev_id, id, was_zoomed);
         }
     }
 
