@@ -41,6 +41,63 @@ pub(super) fn wide_spacer_for(primary: &TerminalCell) -> TerminalCell {
 /// VTE-facing name for the one width oracle in `cell.rs`.
 pub use crate::term::cell::char_cells as fast_char_width;
 
+/// Non-empty row slice ready to accept printable cells at `(row, col)` with `avail > 0`.
+#[derive(Clone, Copy)]
+pub(super) struct ReadyLine {
+    row: usize,
+    col: usize,
+    avail: usize,
+}
+
+impl ReadyLine {
+    #[inline]
+    pub(super) const fn avail(self) -> usize {
+        self.avail
+    }
+}
+
+/// Non-empty written cell span on `row` whose post-write side effects (`extras`, `cursor`, `host`,
+/// `viewport`) must be committed.
+pub(super) struct WrittenSpan {
+    row: usize,
+    start_col: usize,
+    end_col: usize,
+    anchor_col: usize,
+    last_ch: Option<char>,
+}
+
+impl WrittenSpan {
+    #[inline]
+    pub(super) const fn row(&self) -> usize {
+        self.row
+    }
+
+    #[inline]
+    pub(super) const fn range(&self) -> std::ops::Range<usize> {
+        self.start_col..self.end_col
+    }
+
+    #[inline]
+    pub(super) const fn start_col(&self) -> usize {
+        self.start_col
+    }
+
+    #[inline]
+    pub(super) const fn end_col(&self) -> usize {
+        self.end_col
+    }
+
+    #[inline]
+    pub(super) const fn anchor_col(&self) -> usize {
+        self.anchor_col
+    }
+
+    #[inline]
+    pub(super) const fn last_ch(&self) -> Option<char> {
+        self.last_ch
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct SavedPrimaryGrid {
     cells: Vec<TerminalCell>,
@@ -240,22 +297,34 @@ impl ScreenBuffer {
         extras.try_append_grapheme(&mut self.cells, self.width, c)
     }
 
-    /// Writes `chunk` of 7-bit ASCII bytes starting at `(row, start_col)`, breaking
-    /// wide pairs only when the target span overlaps existing wide cells/extras.
+    /// Proves `(row, col)` is strictly inside visible bounds with `avail > 0` columns remaining.
+    #[inline]
+    pub(super) fn ready_line(&self, row: usize, col: usize) -> Option<ReadyLine> {
+        if row < self.height && col < self.width {
+            Some(ReadyLine {
+                row,
+                col,
+                avail: self.width - col,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Writes up to `line.avail` bytes of printable 7-bit ASCII onto `line.row`, returning
+    /// the resulting [`WrittenSpan`] and the byte count consumed.
     pub(super) fn write_ascii(
         &mut self,
-        row: usize,
-        start_col: usize,
-        chunk: &[u8],
+        line: ReadyLine,
+        text: &[u8],
         template: TerminalCell,
-    ) -> bool {
-        let start_idx = self.row_start(row) + start_col;
-        let to_write = chunk.len();
+    ) -> (WrittenSpan, usize) {
+        let to_write = text.len().min(line.avail);
+        debug_assert!(to_write > 0);
+        let chunk = &text[..to_write];
+        let start_idx = self.row_start(line.row) + line.col;
         let end_idx = start_idx + to_write;
-        if end_idx > self.cells.len() {
-            return false;
-        }
-        let has_wide = self.is_row_wide(row) && {
+        let has_wide = self.is_row_wide(line.row) && {
             (start_idx > 0 && self.cells[start_idx].is_wide_spacer())
                 || (end_idx < self.cells.len() && self.cells[end_idx - 1].width == 2)
                 || self.cells[start_idx..end_idx]
@@ -278,28 +347,33 @@ impl ScreenBuffer {
                 *dst_cell = cell;
             }
         }
-        true
+
+        let end_col = line.col + to_write;
+        (
+            WrittenSpan {
+                row: line.row,
+                start_col: line.col,
+                end_col,
+                anchor_col: end_col - 1,
+                last_ch: Some(chunk[to_write - 1] as char),
+            },
+            to_write,
+        )
     }
 
-    /// Writes one printable cell (single-width or 2-column wide pair) at `(row, col)`.
+    /// Writes one printable cell (single-width or 2-column wide pair) onto `line`.
     #[inline]
-    pub(super) fn write_printed_cell(
+    pub(super) fn write_cell(
         &mut self,
-        row: usize,
-        col: usize,
+        line: ReadyLine,
         mut cell: TerminalCell,
         char_w: usize,
-    ) -> bool {
-        if row >= self.height || col >= self.width {
-            return false;
-        }
-        let idx = self.row_start(row) + col;
-        if idx >= self.cells.len() {
-            return false;
-        }
+    ) -> WrittenSpan {
+        let idx = self.row_start(line.row) + line.col;
+        let last_ch = char::from_u32(cell.codepoint);
         if char_w == 2 {
             if self.place_wide_pair(idx, cell) {
-                self.mark_row_wide(row);
+                self.mark_row_wide(line.row);
             } else {
                 // Degenerate 1-column row: plain overwrite fallback.
                 self.break_pair_at(idx);
@@ -311,35 +385,80 @@ impl ScreenBuffer {
             self.break_pair_at(idx);
             self.cells[idx] = cell;
         }
-        true
+        WrittenSpan {
+            row: line.row,
+            start_col: line.col,
+            end_col: line.col + char_w,
+            anchor_col: line.col,
+            last_ch,
+        }
     }
 
-    /// Writes one single-width or 2-column wide pair inside a UTF-8 row chunk.
-    #[inline]
-    pub(super) fn write_utf8_cell(
+    /// Consumes a prefix of `chars` onto `line` until hitting an extender, width-0 char, or right margin.
+    pub(super) fn write_utf8_row(
         &mut self,
-        row: usize,
-        col: usize,
-        mut cell: TerminalCell,
-        wide: bool,
-        row_wide: &mut bool,
-    ) -> bool {
-        if wide {
-            cell.width = 2;
-            if self.place_wide_pair_at(row, col, cell) {
-                self.mark_row_wide(row);
-                *row_wide = true;
-                return true;
+        line: ReadyLine,
+        chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+        template: TerminalCell,
+    ) -> (Option<WrittenSpan>, Option<char>) {
+        let mut row_wide = self.is_row_wide(line.row);
+        let end_col = line.col + line.avail;
+        let mut col = line.col;
+        let mut last_ch = None;
+        let mut anchor_col = line.col;
+        let mut fallback = None;
+
+        while col < end_col {
+            let Some(&c) = chars.peek() else {
+                break;
+            };
+            if c == VS16 || is_grapheme_extender(c) {
+                fallback = chars.next();
+                break;
             }
-            return false;
+            let w = fast_char_width(c);
+            if w == 0 {
+                fallback = chars.next();
+                break;
+            }
+            if w == 2 && col + 1 >= end_col {
+                break;
+            }
+            chars.next();
+            let mut cell = template;
+            cell.codepoint = c as u32;
+            let placed = if w == 2 {
+                cell.width = 2;
+                let ok = self.place_wide_pair_at(line.row, col, cell);
+                if ok {
+                    self.mark_row_wide(line.row);
+                    row_wide = true;
+                }
+                ok
+            } else {
+                cell.width = 1;
+                if row_wide {
+                    self.break_pair_at_col(line.row, col);
+                }
+                let idx = self.row_start(line.row) + col;
+                self.cells[idx] = cell;
+                true
+            };
+            if placed {
+                last_ch = Some(c);
+                anchor_col = col;
+                col += w;
+            }
         }
-        cell.width = 1;
-        if *row_wide {
-            self.break_pair_at_col(row, col);
-        }
-        let idx = self.row_start(row) + col;
-        self.cells[idx] = cell;
-        true
+
+        let span = (col > line.col).then_some(WrittenSpan {
+            row: line.row,
+            start_col: line.col,
+            end_col: col,
+            anchor_col,
+            last_ch,
+        });
+        (span, fallback)
     }
 
     /// Clears a single trailing cell left behind when a wide character wraps past the right margin.

@@ -211,7 +211,6 @@ impl PaneGrid {
     #[inline]
     pub(super) fn set_charset(&mut self, slot: u8, byte: u8) {
         self.charset.set_slot_from_byte(slot, byte);
-        self.update_fast_ascii_flag();
     }
 
     #[inline]
@@ -492,7 +491,6 @@ impl<V: VteViewport> VteDispatcher<'_, V> {
             b'h' | b'l' if !is_private => {
                 if params.used().contains(&4) {
                     self.grid.modes.set_insert_mode(action == b'h');
-                    self.grid.update_fast_ascii_flag();
                 }
             }
             _ => return false,

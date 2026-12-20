@@ -61,13 +61,20 @@ pub(super) fn write_pty_response(pty_master_fd: i32, data: &[u8]) {
     PtyReplyFd(pty_master_fd).write_reply(data);
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TextMode {
+    /// US-ASCII active charset and insert mode disabled: contiguous bulk row slicing allowed.
+    Bulk,
+    /// Non-ASCII G0/G1 charset or insert mode enabled: requires per-character handling.
+    PerChar,
+}
+
 pub struct PaneGrid {
     screen: ScreenBuffer,
     cursor: CursorState,
     charset: CharsetState,
     alt: ScreenMode,
     pty_master_fd: i32,
-    fast_ascii_eligible: bool,
     last_graphic_char: Option<char>,
     modes: TerminalModes,
     extras: CellExtras,
@@ -187,7 +194,6 @@ impl PaneGrid {
             charset: CharsetState::default(),
             alt: ScreenMode::Primary,
             pty_master_fd,
-            fast_ascii_eligible: true,
             last_graphic_char: None,
             modes: TerminalModes::default(),
             extras: CellExtras::default(),
@@ -251,8 +257,13 @@ impl PaneGrid {
     }
 
     #[inline]
-    pub fn update_fast_ascii_flag(&mut self) {
-        self.fast_ascii_eligible = self.charset.is_ascii() && !self.modes.blocks_fast_ascii();
+    #[must_use]
+    pub(super) fn text_mode(&self) -> TextMode {
+        if self.charset.is_ascii() && !self.modes.blocks_fast_ascii() {
+            TextMode::Bulk
+        } else {
+            TextMode::PerChar
+        }
     }
 
     #[inline]
@@ -411,7 +422,6 @@ impl PaneGrid {
         }
         self.modes.reset_foreground_child();
         self.cursor.set_visible(true);
-        self.update_fast_ascii_flag();
     }
 
     pub fn reset_to_initial_state(&mut self, viewport: &mut impl VteViewport) {
@@ -425,7 +435,6 @@ impl PaneGrid {
         self.extras.clear_all();
         self.host.clear_on_reset();
         self.last_graphic_char = None;
-        self.update_fast_ascii_flag();
         viewport.mark_all(self.screen.height());
     }
 
@@ -434,7 +443,6 @@ impl PaneGrid {
         self.cursor.soft_reset();
         self.charset.reset();
         self.modes.reset_soft();
-        self.update_fast_ascii_flag();
     }
 
     #[inline]
