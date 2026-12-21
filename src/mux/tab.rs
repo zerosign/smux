@@ -454,6 +454,8 @@ impl TabPanes for Tab {
 pub struct Tabs {
     items: Vec<Tab>,
     active_idx: usize,
+    /// Tab ID active immediately before the current tab (for `last-tab` toggle).
+    prev_active_id: Option<u32>,
     /// Monotonic tab id allocator (id 1 is the initial tab).
     next_id: u32,
 }
@@ -470,6 +472,7 @@ impl Tabs {
         Self {
             items: vec![Tab::new(1, "#1".to_string())],
             active_idx: 0,
+            prev_active_id: None,
             next_id: 2,
         }
     }
@@ -665,6 +668,9 @@ impl Tabs {
     }
 
     pub fn push_and_activate(&mut self, tab: Tab) -> usize {
+        if let Some(cur) = self.items.get(self.active_idx) {
+            self.prev_active_id = Some(cur.id);
+        }
         let idx = self.push(tab);
         self.active_idx = idx;
         idx
@@ -674,10 +680,22 @@ impl Tabs {
         self.items[self.active_idx].title = title;
     }
 
+    #[must_use]
+    pub fn last_idx(&self) -> Option<usize> {
+        let target_id = self.prev_active_id?;
+        self.idx_by_id(target_id)
+            .filter(|&idx| idx != self.active_idx)
+    }
+
     /// Switches `active_idx` to `idx`, returning `(prev_pane_id, next_pane_id)`.
     pub fn switch(&mut self, idx: usize) -> Option<(u32, u32)> {
         if idx >= self.items.len() {
             return None;
+        }
+        if idx != self.active_idx
+            && let Some(cur) = self.items.get(self.active_idx)
+        {
+            self.prev_active_id = Some(cur.id);
         }
         let prev_pane = self.items.get(self.active_idx).map_or(0, |t| t.active_pane_id);
         self.active_idx = idx;
@@ -691,6 +709,9 @@ impl Tabs {
             return None;
         }
         let tab = self.items.remove(idx);
+        if self.prev_active_id == Some(tab.id) {
+            self.prev_active_id = None;
+        }
         let new_idx = if self.active_idx > idx {
             self.active_idx - 1
         } else if self.active_idx >= self.items.len() {
@@ -698,6 +719,12 @@ impl Tabs {
         } else {
             self.active_idx
         };
+        if idx == self.active_idx {
+            self.active_idx = new_idx;
+            if self.prev_active_id == Some(self.items[new_idx].id) {
+                self.prev_active_id = None;
+            }
+        }
         Some((tab, new_idx))
     }
 }

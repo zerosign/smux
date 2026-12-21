@@ -535,6 +535,12 @@ impl Session {
         }
     }
 
+    pub fn switch_last_tab(&mut self) {
+        if let Some(idx) = self.workspace.last_tab_idx() {
+            self.switch_tab(idx);
+        }
+    }
+
     /// Sets the outer terminal emulator window title via OSC 2.
     /// Emits `\x1b]2;smux: <title> (<tty>)\x07`, which Wayland and X11 compositors
     /// (Niri, Sway, Hyprland, River, `KWin`) display in window switchers (srun).
@@ -547,13 +553,22 @@ impl Session {
         if self.workspace.tab_count() <= 1 {
             return false;
         }
+        let was_active = idx == self.workspace.active_tab_idx();
         let Some((tab, new_idx)) = self.workspace.remove_tab(idx) else {
             return false;
         };
         for (_, pane) in tab.into_panes() {
             self.unregister_pane(&pane);
         }
-        self.switch_tab(new_idx);
+        if was_active {
+            let next_pane = self.workspace.active_tab().active_pane_id();
+            self.update_pane_focus(0, next_pane);
+            self.invalidate_all();
+            self.update_window_title();
+        } else {
+            self.workspace.switch_tab(new_idx);
+            self.apply_layout_effect(LayoutEffect::ChromeOnly);
+        }
         log::debug!("Closed tab idx {idx}, new active tab idx {new_idx}");
         true
     }

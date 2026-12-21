@@ -29,6 +29,7 @@ pub enum Action {
     ForceClosePane,
     NextTab,
     PrevTab,
+    LastTab,
     SelectTab(u8),
     FocusNextPane,
     FocusPaneLeft,
@@ -456,6 +457,7 @@ pub fn parse_action_name(name: &str) -> Option<Action> {
         "force-close-pane" => Action::ForceClosePane,
         "next-tab" => Action::NextTab,
         "prev-tab" => Action::PrevTab,
+        "last-tab" => Action::LastTab,
         "focus-left" => Action::FocusPaneLeft,
         "focus-right" => Action::FocusPaneRight,
         "focus-up" => Action::FocusPaneUp,
@@ -544,6 +546,7 @@ pub fn default_bindings() -> Vec<(Vec<u8>, Action)> {
     add("C-b C-n", Action::NextTab);
     add("C-b p", Action::PrevTab);
     add("C-b C-p", Action::PrevTab);
+    add("C-b Tab", Action::LastTab);
     add("C-b w", Action::ChooseTree);
     add("C-b W", Action::ChooseTree);
     add("C-b C-w", Action::ChooseTree);
@@ -734,6 +737,7 @@ mod tests {
     #[case::resize_left(b"\x02H", Action::ResizePaneLeft)]
     #[case::rename_tab(b"\x02,", Action::RenameTab)]
     #[case::select_tab_0(b"\x020", Action::SelectTab(0))]
+    #[case::last_tab_cb_tab(b"\x02\t", Action::LastTab)]
     #[case::choose_tree_ctrl_w(b"\x02\x17", Action::ChooseTree)]
     #[case::next_tab_ctrl_n(b"\x02\x0e", Action::NextTab)]
     fn test_prefix_char_bindings(
@@ -895,6 +899,7 @@ mod tests {
         );
         assert_eq!(parse_action_name("send-prefix"), None);
         assert_eq!(parse_action_name("choose-tree"), Some(Action::ChooseTree));
+        assert_eq!(parse_action_name("last-tab"), Some(Action::LastTab));
     }
 
     #[test]

@@ -62,6 +62,7 @@ KEYBINDINGS:
     Ctrl+B c                Create new tab
     Ctrl+B &                Close active tab
     Ctrl+B n / p            Next / Previous tab
+    Ctrl+B Tab              Switch to previously active tab
     Ctrl+B 0..9             Switch to tab by index
     Ctrl+B Arrows           Navigate active pane focus (Up / Down / Left / Right)
     Ctrl+B Ctrl+Arrows      Navigate active pane focus (Up / Down / Left / Right)
@@ -99,7 +100,7 @@ CONFIG:
     (Up Down Left Right Home End PgUp PgDn Delete Insert Enter Tab Esc
     Space Backspace) or a single character. Actions: split-vertical,
     split-horizontal, new-tab, close-tab, close-pane, force-close-pane,
-    next-tab, prev-tab, select-tab-<0-9>, focus-left/right/up/down,
+    next-tab, prev-tab, last-tab, select-tab-<0-9>, focus-left/right/up/down,
     focus-next-pane, resize-left/right/up/down, toggle-zoom, copy-mode,
     paste-buffer, rename-tab, detach, choose-tree, redraw, stash-pane,
     toggle-split, swap-pane. Malformed entries warn at startup and are skipped.

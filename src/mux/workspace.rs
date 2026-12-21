@@ -168,6 +168,11 @@ impl Workspace {
         self.tabs.switch(idx)
     }
 
+    #[must_use]
+    pub fn last_tab_idx(&self) -> Option<usize> {
+        self.tabs.last_idx()
+    }
+
     /// Removes tab `idx` when multiple tabs exist, returning `(removed_tab, new_active_idx)`.
     pub fn remove_tab(&mut self, idx: usize) -> Option<(Tab, usize)> {
         self.tabs.remove(idx)

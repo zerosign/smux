@@ -2121,4 +2121,26 @@ mod attention_tests {
             "badge-only must still surface inactive bell attention, got {tabs_json}"
         );
     }
+
+    #[rstest]
+    fn last_tab_toggles_and_handles_tab_removal(mut session_80x24: TestSession) {
+        let session = &mut session_80x24.session;
+        let _ = session.new_tab(Some("#2")).unwrap();
+        let _ = session.new_tab(Some("#3")).unwrap();
+        assert_eq!(session.workspace.active_tab_idx(), 2);
+
+        // Switching to #1 sets prev to #3; last-tab toggles back and forth.
+        session.switch_tab(0);
+        assert_eq!(session.workspace.active_tab_idx(), 0);
+        session.switch_last_tab();
+        assert_eq!(session.workspace.active_tab_idx(), 2);
+        session.switch_last_tab();
+        assert_eq!(session.workspace.active_tab_idx(), 0);
+
+        // Closing the previously active tab (#3) clears stale last-tab target safely.
+        assert!(session.close_tab(2));
+        assert_eq!(session.workspace.active_tab_idx(), 0);
+        session.switch_last_tab();
+        assert_eq!(session.workspace.active_tab_idx(), 0);
+    }
 }

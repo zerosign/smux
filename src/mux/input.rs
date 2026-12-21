@@ -416,6 +416,7 @@ impl Session {
             }
             Action::NextTab => self.switch_tab(self.workspace.next_tab_idx()),
             Action::PrevTab => self.switch_tab(self.workspace.prev_tab_idx()),
+            Action::LastTab => self.switch_last_tab(),
             Action::ClosePane => {
                 let target = self.workspace.active_tab().active_pane_id();
                 self.remove_pane(target);
