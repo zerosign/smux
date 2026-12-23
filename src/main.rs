@@ -116,12 +116,14 @@ fn run_event_loop(event_loop: &mut EventLoop<Session>, session: &mut Session) ->
             .dispatch(timeout, session)
             .map_err(|e| io::Error::other(e.to_string()))?;
 
+        let now = std::time::Instant::now();
+        session.flush_expired_esc(now);
+
         if session.should_exit() {
             log::info!("Session should_exit is true, exiting event loop");
             break;
         }
 
-        let now = std::time::Instant::now();
         match session.evaluate_render(now) {
             Some(FlushMode::Immediate) => session.finish_render(now)?,
             Some(FlushMode::BatchDebounced) => {

@@ -152,6 +152,8 @@ pub struct Session {
     spawn_shells: bool,
     /// Timestamp of the last stdin input, used for hybrid idle `epoll_wait` timeout.
     pub(crate) last_input_at: Option<std::time::Instant>,
+    /// Start timestamp for a pending `Esc` (`0x1b`) prefix awaiting `ESCAPE_TIMEOUT`.
+    pub(crate) esc_pending_since: Option<std::time::Instant>,
     pub(crate) cell_px: CellPx,
     pub(crate) keys: KeyEngine,
 }
@@ -219,6 +221,7 @@ impl Session {
             features: crate::config::FeaturePolicy::default(),
             spawn_shells,
             last_input_at: None,
+            esc_pending_since: None,
             cell_px: CellPx::DEFAULT,
             keys: KeyEngine::default(),
         }
@@ -248,6 +251,7 @@ impl Session {
         self.perf = perf;
         self.scheduler.apply_config(perf);
         self.keys = keys;
+        self.esc_pending_since = None;
         self.features = features;
         self.attention.set_policy(
             features.bell(),
@@ -291,18 +295,43 @@ impl Session {
 
     /// Computes the next `epoll_wait` dispatch timeout and resets the PTY yield flag.
     pub fn next_dispatch_timeout(&mut self) -> Option<std::time::Duration> {
+        const ESCAPE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(20);
         let recently_active = self
             .last_input_at
             .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(200));
-        let timeout = if self.pty_yielded {
+        let base = if self.pty_yielded {
             Some(std::time::Duration::ZERO)
         } else if self.needs_render || recently_active {
             Some(self.perf.batch_debounce())
         } else {
             None
         };
+        let esc = self
+            .esc_pending_since
+            .map(|t| ESCAPE_TIMEOUT.saturating_sub(t.elapsed()));
+        let timeout = match (base, esc) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
         self.pty_yielded = false;
         timeout
+    }
+
+    /// Flushes a lone buffered `Esc` (`0x1b`) prefix to the active pane once
+    /// `escape-time` (20 ms) elapses, so `Esc` followed by `p`/`1..9` in Vim/Neovim
+    /// never triggers `A-*` tab/pane bindings.
+    pub fn flush_expired_esc(&mut self, now: std::time::Instant) {
+        const ESCAPE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(20);
+        let Some(since) = self.esc_pending_since else {
+            return;
+        };
+        if now.saturating_duration_since(since) >= ESCAPE_TIMEOUT {
+            self.esc_pending_since = None;
+            if let Some(bytes) = self.keys.flush_pending_esc() {
+                self.write_esc_bytes(&bytes);
+            }
+        }
     }
 
     /// Evaluates whether a pending render should run now or wait for coalescing.

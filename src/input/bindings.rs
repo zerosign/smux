@@ -170,6 +170,23 @@ impl KeyEngine {
         self.pending_buf.clear();
     }
 
+    #[inline]
+    #[must_use]
+    pub fn has_pending_esc(&self) -> bool {
+        self.node != ROOT && self.pending_buf.first() == Some(&0x1b)
+    }
+
+    /// Flushes a buffered app-owned `Esc` prefix after `escape-time` expires,
+    /// returning the raw bytes to forward unless an action was already matched.
+    pub fn flush_pending_esc(&mut self) -> Option<Vec<u8>> {
+        if self.has_pending_esc() && self.pending_action.is_none() {
+            self.node = ROOT;
+            Some(std::mem::take(&mut self.pending_buf))
+        } else {
+            None
+        }
+    }
+
     /// True when the chunk contains a byte that starts any bound sequence;
     /// used to skip the atomic PTY-write fast path.
     #[inline]
@@ -831,6 +848,11 @@ mod tests {
                 InputEvent::PassThrough(b'A'),
             ]
         );
+        assert!(e.is_idle());
+        // Standalone Esc is app-owned and flushes cleanly after escape-time.
+        assert_eq!(drive(&mut e, b"\x1b"), vec![]);
+        assert!(e.has_pending_esc());
+        assert_eq!(e.flush_pending_esc(), Some(vec![0x1b]));
         assert!(e.is_idle());
         // The actual bound form works.
         assert_eq!(

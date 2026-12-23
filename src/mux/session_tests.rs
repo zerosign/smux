@@ -2143,4 +2143,33 @@ mod attention_tests {
         session.switch_last_tab();
         assert_eq!(session.workspace.active_tab_idx(), 0);
     }
+
+    #[rstest]
+    fn esc_timeout_prevents_alt_binding_false_trigger(mut session_80x24: TestSession) {
+        let cfg = crate::config::Config::from_toml(
+            Some("[keys]\n\"A-p\" = \"prev-tab\"\n\"A-1\" = \"select-tab-0\"\n"),
+            None,
+        );
+        let session = &mut session_80x24.session;
+        session.apply_config(cfg);
+        let _ = session.new_tab(Some("#2")).unwrap();
+        assert_eq!(session.workspace.active_tab_idx(), 1);
+
+        // Standalone Esc arms the escape timer without switching tabs.
+        session.handle_stdin(b"\x1b").unwrap();
+        assert!(session.keys.has_pending_esc());
+        assert!(session.esc_pending_since.is_some());
+
+        // Simulating elapsed escape-time flushes Esc and keeps subsequent 'p' on tab #2.
+        let past = std::time::Instant::now() - std::time::Duration::from_millis(25);
+        session.esc_pending_since = Some(past);
+        session.handle_stdin(b"p").unwrap();
+        assert_eq!(session.workspace.active_tab_idx(), 1);
+        assert!(session.keys.is_idle());
+        assert!(session.esc_pending_since.is_none());
+
+        // Simultaneous Alt+p in one read still fires prev-tab cleanly.
+        session.handle_stdin(b"\x1bp").unwrap();
+        assert_eq!(session.workspace.active_tab_idx(), 0);
+    }
 }

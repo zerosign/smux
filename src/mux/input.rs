@@ -365,7 +365,7 @@ impl Session {
     }
 
     fn handle_scrollback_input(&mut self, bytes: &[u8]) {
-        self.keys.reset();
+        self.reset_keys();
         let outcome = match self.workspace.active_pane_mut() {
             Some(pane) => pane.route_copy_input(bytes),
             None => CopyInput::Nothing,
@@ -392,7 +392,7 @@ impl Session {
                 true
             }
             InteractionMode::RenamingTab(_) => {
-                self.keys.reset();
+                self.reset_keys();
                 self.handle_tab_rename_input(bytes);
                 true
             }
@@ -476,6 +476,15 @@ impl Session {
         Ok(())
     }
 
+    fn reset_keys(&mut self) {
+        self.keys.reset();
+        self.esc_pending_since = None;
+    }
+
+    pub(super) fn write_esc_bytes(&mut self, bytes: &[u8]) {
+        self.write_active_pane(bytes);
+    }
+
     fn write_active_pane(&mut self, bytes: &[u8]) {
         if let Some((pane_id, cursor_key_mode)) = self
             .workspace
@@ -526,6 +535,8 @@ impl Session {
             .active_pane()
             .is_some_and(super::pane::Pane::is_scrolled_back);
 
+        self.flush_expired_esc(now);
+
         if !is_scrolled && self.keys.is_idle() && !self.keys.touches_root(bytes) {
             self.write_active_pane(bytes);
             return Ok(());
@@ -543,6 +554,11 @@ impl Session {
                 InputEvent::PassThrough(b) => pass_buf.push(b),
                 InputEvent::Execute(a) => exec_actions.push(a),
             });
+        }
+        if self.keys.has_pending_esc() {
+            self.esc_pending_since.get_or_insert(now);
+        } else {
+            self.esc_pending_since = None;
         }
         if !pass_buf.is_empty() {
             self.write_active_pane(&pass_buf);
