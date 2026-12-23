@@ -245,9 +245,13 @@ impl Session {
         } else {
             crate::vte::ColorScheme::Dark
         };
+        let pos_changed = self.tab_bar.position() != tab_bar_pos;
         self.theme = theme;
         self.workspace.set_color_scheme(scheme);
         self.tab_bar.set_position(tab_bar_pos);
+        if pos_changed {
+            self.workspace.resize_all(self.workspace_rect());
+        }
         self.perf = perf;
         self.scheduler.apply_config(perf);
         self.keys = keys;
@@ -283,6 +287,18 @@ impl Session {
     #[must_use]
     pub const fn batch_drain_iters(&self) -> usize {
         self.perf.batch_drain_iters
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn theme_name(&self) -> &'static str {
+        self.theme.name
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn tab_bar_position(&self) -> crate::ui::tabbar::TabBarPosition {
+        self.tab_bar.position()
     }
 
     /// Clones the paste-flush timer descriptor so the event loop can arm it.

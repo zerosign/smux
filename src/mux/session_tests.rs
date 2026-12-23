@@ -2172,4 +2172,31 @@ mod attention_tests {
         session.handle_stdin(b"\x1bp").unwrap();
         assert_eq!(session.workspace.active_tab_idx(), 0);
     }
+
+    #[rstest]
+    fn apply_config_updates_theme_and_relayouts_tab_bar_position(mut session_80x24: TestSession) {
+        let _p1 = session_80x24.add_nb_pane(430);
+        let session = &mut session_80x24.session;
+
+        let cfg = crate::config::Config::from_toml(
+            Some("theme = \"light\"\n[ui]\ntab-bar-position = \"top\"\n"),
+            None,
+        );
+        session.apply_config(cfg);
+        assert_eq!(session.theme.name, "light");
+        assert_eq!(session.tab_bar.position(), crate::ui::tabbar::TabBarPosition::Top);
+        assert_eq!(session.workspace.active_pane().unwrap().bound().y, 1);
+
+        let cfg_bottom = crate::config::Config::from_toml(
+            Some("theme = \"nord\"\n[ui]\ntab-bar-position = \"bottom\"\n"),
+            None,
+        );
+        session.apply_config(cfg_bottom);
+        assert_eq!(session.theme.name, "nord");
+        assert_eq!(
+            session.tab_bar.position(),
+            crate::ui::tabbar::TabBarPosition::Bottom
+        );
+        assert_eq!(session.workspace.active_pane().unwrap().bound().y, 0);
+    }
 }

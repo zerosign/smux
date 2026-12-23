@@ -191,6 +191,37 @@ fn register_aux_sources(
             .map_err(|e| io::Error::other(e.to_string()))?;
     }
 
+    // Register hot-reload inotify watcher for smux.toml/keybinds.toml/foot.ini
+    if let Some((cfg_fd, mut watcher)) =
+        crate::config::ConfigWatcher::open(crate::config::Config::watch_targets())
+    {
+        let cfg_source = Generic::new(cfg_fd, Interest::READ, Mode::Level);
+        loop_handle
+            .insert_source(cfg_source, move |_readiness, fd, session| {
+                use std::os::fd::AsFd;
+                if watcher.poll_changed(fd.as_fd()) {
+                    match crate::config::Config::try_load() {
+                        Ok(cfg) => {
+                            for w in cfg.warnings() {
+                                log::warn!("config reload: {w}");
+                            }
+                            session.apply_config(cfg);
+                            log::info!(
+                                "Reloaded config (theme={}, tab_bar={:?})",
+                                session.theme_name(),
+                                session.tab_bar_position()
+                            );
+                        }
+                        Err(errs) => {
+                            log::warn!("Skipping invalid config reload: {}", errs.join("; "));
+                        }
+                    }
+                }
+                Ok(PostAction::Continue)
+            })
+            .map_err(|e| io::Error::other(e.to_string()))?;
+    }
+
     // Register SignalFd for SIGWINCH (window resize), SIGCHLD (child exit), SIGINT, SIGTERM
     let signals = Signals::new(&[
         Signal::SIGWINCH,
