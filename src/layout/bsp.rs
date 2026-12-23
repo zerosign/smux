@@ -902,6 +902,7 @@ impl<T: Copy + Eq> BspArena<T> {
         if node_id >= self.nodes.len() {
             return;
         }
+        
         if let BspNode::Split {
             axis,
             left,
@@ -1161,6 +1162,7 @@ mod tests {
         let (r1, r2) = arena
             .split(1, 2, SplitAxis::Horizontal, SplitRatio::HALF)
             .unwrap();
+            
         assert_eq!(r1, Rect::new(0, 0, 120, 20));
         assert_eq!(r2, Rect::new(0, 21, 120, 19));
         assert_eq!(arena.parent_split_axis(1), Some(SplitAxis::Horizontal));
