@@ -178,20 +178,17 @@ impl Config {
         xdg_config_base().map(|base| base.join("smux"))
     }
 
-    /// Config file paths watched for live hot-reload (`smux.toml`, `config.toml`,
-    /// `keybinds.toml`, and `foot/foot.ini`).
+    /// Config file paths watched for live hot-reload (`smux.toml`, `config.toml`, `keybinds.toml`).
     #[must_use]
     pub fn watch_targets() -> Vec<PathBuf> {
-        let mut out = Vec::new();
-        if let Some(dir) = Self::dir() {
-            out.push(dir.join("smux.toml"));
-            out.push(dir.join("config.toml"));
-            out.push(dir.join("keybinds.toml"));
-        }
-        if let Some(base) = xdg_config_base() {
-            out.push(base.join("foot").join("foot.ini"));
-        }
-        out
+        let Some(dir) = Self::dir() else {
+            return Vec::new();
+        };
+        vec![
+            dir.join("smux.toml"),
+            dir.join("config.toml"),
+            dir.join("keybinds.toml"),
+        ]
     }
 
     /// Loads `smux.toml` (or legacy `config.toml`), layers optional `keybinds.toml`,

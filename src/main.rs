@@ -191,7 +191,7 @@ fn register_aux_sources(
             .map_err(|e| io::Error::other(e.to_string()))?;
     }
 
-    // Register hot-reload inotify watcher for smux.toml/keybinds.toml/foot.ini
+    // Register hot-reload inotify watcher for smux.toml / config.toml / keybinds.toml
     if let Some((cfg_fd, mut watcher)) =
         crate::config::ConfigWatcher::open(crate::config::Config::watch_targets())
     {
