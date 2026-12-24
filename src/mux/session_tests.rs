@@ -2199,4 +2199,19 @@ mod attention_tests {
         );
         assert_eq!(session.workspace.active_pane().unwrap().bound().y, 0);
     }
+
+    #[rstest]
+    fn coalesced_mouse_and_keystrokes_in_one_read_are_not_dropped(mut session_80x24: TestSession) {
+        let (_p1, pane_r) = session_80x24.add_pane_nb_write(440, Viewport::new(0, 1, 80, 23));
+        let session = &mut session_80x24.session;
+
+        // SGR mouse move/click + keystrokes coalesced in one stdin chunk must
+        // preserve every mouse event and every keystroke before/after it.
+        session
+            .handle_stdin(b"x\x1b[<0;10;10Ma\x1b[<0;10;10mb")
+            .unwrap();
+        let mut buf = [0u8; 32];
+        let n = rustix::io::read(&pane_r, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"xab");
+    }
 }

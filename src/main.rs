@@ -330,6 +330,18 @@ fn main() -> io::Result<()> {
         sock_path.display()
     );
 
+    // Load unified config once (smux.toml / config.toml + keybinds.toml + env)
+    // before entering raw mode so any warnings print cleanly first.
+    let cfg = crate::config::Config::load();
+    for w in cfg.warnings() {
+        eprintln!("smux: config: {w}");
+    }
+    session.apply_config(cfg);
+
+    // Enter Host Terminal Raw Mode (RAII Exit Guard) before spawning the shell
+    // so early host keystrokes are captured in raw mode immediately.
+    let _guard = TerminalGuard::enter_raw_mode()?;
+
     // Initial Login Shell — pane geometry comes from the same screen split
     // the renderer and the tab bar use (no local `rows - 1` / `base_y`).
     let workspace = session.workspace_rect();
@@ -345,12 +357,6 @@ fn main() -> io::Result<()> {
         Interest::READ,
         Mode::Level,
     );
-    // Load unified config once (smux.toml / config.toml + keybinds.toml + env).
-    let cfg = crate::config::Config::load();
-    for w in cfg.warnings() {
-        eprintln!("smux: config: {w}");
-    }
-    session.apply_config(cfg);
 
     loop_handle
         .insert_source(stdin_source, move |_readiness, fd, session| {
@@ -365,9 +371,6 @@ fn main() -> io::Result<()> {
         .map_err(|e| io::Error::other(e.to_string()))?;
 
     register_aux_sources(&loop_handle, &session, ipc_listener)?;
-
-    // Enter Host Terminal Raw Mode (RAII Exit Guard)
-    let _guard = TerminalGuard::enter_raw_mode()?;
 
     // Initial Render
     session.render_frame()?;

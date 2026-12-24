@@ -519,13 +519,30 @@ impl Session {
             None => raw,
         };
 
-        if self.features.mouse() && bytes.starts_with(b"\x1b[<") {
-            if let Some((mouse_evt, _)) = parse_sgr(bytes) {
-                self.handle_mouse(&mouse_evt);
-            }
-            return Ok(());
+        if !self.features.mouse() || !bytes.contains(&0x1b) {
+            return self.handle_key_bytes(bytes, now);
         }
 
+        let mut rest = bytes;
+        while let Some(pos) = rest.windows(3).position(|w| w == b"\x1b[<") {
+            if pos > 0 {
+                self.handle_key_bytes(&rest[..pos], now)?;
+            }
+            if let Some((mouse_evt, consumed)) = parse_sgr(&rest[pos..]) {
+                self.handle_mouse(&mouse_evt);
+                rest = &rest[pos + consumed..];
+            } else {
+                self.handle_key_bytes(&rest[pos..], now)?;
+                return Ok(());
+            }
+        }
+        if !rest.is_empty() {
+            self.handle_key_bytes(rest, now)?;
+        }
+        Ok(())
+    }
+
+    fn handle_key_bytes(&mut self, bytes: &[u8], now: std::time::Instant) -> io::Result<()> {
         if self.handle_interaction_input(bytes) {
             return Ok(());
         }
